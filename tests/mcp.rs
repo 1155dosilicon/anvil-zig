@@ -1,0 +1,803 @@
+//! Testes de ponta a ponta do servidor MCP (`anvil-zig mcp`): uma sessão
+//! por stdin/stdout com initialize, tools/list e tools/call, usando a
+//! toolchain real quando disponível.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::{json, Value};
+
+const BIN: &str = env!("CARGO_BIN_EXE_anvil-zig");
+
+fn toolchain_home() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("toolchain")
+}
+
+fn toolchain_available() -> bool {
+    toolchain_home().join("zig-0.17.1/zig").is_file()
+}
+
+/// Diretório temporário único com arquivos .zig de teste.
+fn zig_project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("anvil-zig-src-{}-{tag}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for (name, content) in files {
+        fs::write(dir.join(name), content).unwrap();
+    }
+    dir
+}
+
+/// Envia as mensagens (uma por linha), fecha o stdin e coleta as respostas.
+fn mcp_session(messages: &[Value], home: &Path) -> Vec<Value> {
+    let mut child = Command::new(BIN)
+        .arg("mcp")
+        .env("ANVIL_ZIG_HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for msg in messages {
+            writeln!(stdin, "{msg}").unwrap();
+        }
+    } // stdin fechado → EOF → servidor encerra
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str(l).unwrap_or_else(|e| panic!("linha não é JSON: {e}\n{l}"))
+        })
+        .collect()
+}
+
+fn initialize_msg() -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "teste-integracao", "version": "0"}
+        }
+    })
+}
+
+fn call_msg(id: u64, name: &str, arguments: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments}
+    })
+}
+
+/// Texto do primeiro conteúdo de um resultado de tools/call.
+fn tool_text(resp: &Value) -> &str {
+    resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("resultado sem conteúdo textual: {resp}"))
+}
+
+/// Diagnósticos embutidos no texto de um resultado de tools/call.
+fn tool_diags(resp: &Value) -> Value {
+    let text = tool_text(resp);
+    serde_json::from_str(text).unwrap_or_else(|e| panic!("texto não é JSON: {e}\n{text}"))
+}
+
+const OK_ZIG: &str = concat!(
+    "pub fn main() void {}\n",
+    "const std = @import(\"std\");\n",
+    "test \"ok\" {\n    try std.testing.expect(1 + 1 == 2);\n}\n",
+);
+const BAD_ZIG: &str = "pub fn main() void {\n    const x: u8 = 300;\n    _ = x;\n}\n";
+const BAD_TEST_ZIG: &str = concat!(
+    "const std = @import(\"std\");\n",
+    "test \"falha\" {\n    try std.testing.expect(1 + 1 == 3);\n}\n",
+);
+const UGLY_ZIG: &str = "const  x=1;\npub fn main() void {}\n";
+const SYNTAX_ERR_ZIG: &str = "pub fn main() void {\n    const x = ;\n}\n";
+// API do Zig 0.17.1: main recebe std.process.Init e a escrita usa
+// std.Io.File.writerStreaming (não existem std.posix.write/std.time.sleep).
+const RUN_OK_ZIG: &str = concat!(
+    "const std = @import(\"std\");\n",
+    "pub fn main(init: std.process.Init) !void {\n",
+    "    var buf: [64]u8 = undefined;\n",
+    "    var w = std.Io.File.stdout().writerStreaming(init.io, &buf);\n",
+    "    try w.interface.writeAll(\"ola stdout\\n\");\n",
+    "    try w.flush();\n",
+    "    var ebuf: [64]u8 = undefined;\n",
+    "    var ew = std.Io.File.stderr().writerStreaming(init.io, &ebuf);\n",
+    "    try ew.interface.writeAll(\"ola stderr\\n\");\n",
+    "    try ew.flush();\n",
+    "}\n",
+);
+const RUN_EXIT3_ZIG: &str = concat!(
+    "const std = @import(\"std\");\n",
+    "pub fn main() void {\n    std.process.exit(3);\n}\n",
+);
+const RUN_LOOP_ZIG: &str = "pub fn main() void {\n    while (true) {}\n}\n";
+
+#[test]
+fn sessao_completa_initialize_list_e_calls() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = zig_project(
+        "mcp-e2e",
+        &[("ok.zig", OK_ZIG), ("bad.zig", BAD_ZIG), ("badtest.zig", BAD_TEST_ZIG)],
+    );
+    let ok = dir.join("ok.zig");
+    let bad = dir.join("bad.zig");
+    let badtest = dir.join("badtest.zig");
+    let home = toolchain_home();
+
+    let messages = vec![
+        initialize_msg(),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        call_msg(3, "zig_doctor", json!({})),
+        call_msg(4, "zig_build", json!({"file": ok.to_str().unwrap()})),
+        call_msg(5, "zig_build", json!({"file": bad.to_str().unwrap()})),
+        call_msg(6, "zig_test", json!({"file": ok.to_str().unwrap()})),
+        call_msg(7, "zig_test", json!({"file": badtest.to_str().unwrap()})),
+        call_msg(8, "ferramenta_inexistente", json!({})),
+    ];
+    let responses = mcp_session(&messages, &home);
+    // A notificação não gera resposta: 9 mensagens → 8 respostas.
+    assert_eq!(responses.len(), 8, "respostas: {responses:?}");
+    for (i, resp) in responses.iter().enumerate() {
+        assert_eq!(resp["jsonrpc"], "2.0");
+        assert_eq!(resp["id"], (i + 1) as u64);
+    }
+
+    // initialize
+    let init = &responses[0]["result"];
+    assert_eq!(init["protocolVersion"], "2024-11-05");
+    assert_eq!(init["serverInfo"]["name"], "anvil-zig");
+    assert!(init["capabilities"]["tools"].is_object());
+
+    // tools/list
+    let tools = responses[1]["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        vec!["zig_doctor", "zig_build", "zig_test", "zig_fmt", "zig_run", "zig_search", "zig_langref", "zig_cards", "zig_notes", "zig_hover"]
+    );
+
+    // zig_doctor
+    let doctor = &responses[2];
+    assert_eq!(doctor["result"]["isError"], false, "resposta: {doctor}");
+    let text = tool_text(doctor);
+    assert!(text.contains("Zig 0.17.1"), "texto: {text}");
+    assert!(text.contains("ZLS 0.17.1"), "texto: {text}");
+
+    // zig_build ok
+    let build_ok = &responses[3];
+    assert_eq!(build_ok["result"]["isError"], false, "resposta: {build_ok}");
+    assert_eq!(tool_diags(build_ok), json!([]));
+
+    // zig_build com erro de compilação
+    let build_bad = &responses[4];
+    assert_eq!(build_bad["result"]["isError"], true, "resposta: {build_bad}");
+    let diags = tool_diags(build_bad);
+    let d = diags
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["message"].as_str().unwrap().contains("cannot represent"))
+        .unwrap_or_else(|| panic!("diagnóstico esperado ausente: {diags}"));
+    assert_eq!(d["file"].as_str().unwrap(), bad.to_str().unwrap());
+    assert_eq!(d["line"].as_u64(), Some(2));
+
+    // zig_test ok
+    let test_ok = &responses[5];
+    assert_eq!(test_ok["result"]["isError"], false, "resposta: {test_ok}");
+    assert_eq!(tool_diags(test_ok), json!([]));
+
+    // zig_test com falha de teste
+    let test_bad = &responses[6];
+    assert_eq!(test_bad["result"]["isError"], true, "resposta: {test_bad}");
+    let diags = tool_diags(test_bad);
+    let diags = diags.as_array().unwrap();
+    assert_eq!(diags.len(), 1, "diags: {diags:?}");
+    assert_eq!(diags[0]["file"].as_str().unwrap(), badtest.to_str().unwrap());
+    assert_eq!(diags[0]["line"].as_u64(), Some(3));
+    assert!(diags[0]["message"].as_str().unwrap().contains("TestUnexpectedResult"));
+
+    // ferramenta desconhecida → erro de protocolo -32602
+    assert_eq!(responses[7]["error"]["code"], -32602);
+
+    // Nenhum artefato deixado ao lado dos fontes.
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sem_toolchain_calls_reportam_erro_mas_servidor_continua() {
+    let home = std::env::temp_dir().join(format!("anvil-zig-ausente-mcp-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_doctor", json!({})),
+        call_msg(3, "zig_build", json!({"file": "x.zig"})),
+        call_msg(4, "zig_search", json!({"name": "ArrayList"})),
+        call_msg(5, "zig_langref", json!({"term": "comptime"})),
+        call_msg(6, "zig_hover", json!({"file": "x.zig", "line": 0, "column": 0})),
+        json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}),
+    ];
+    let responses = mcp_session(&messages, &home);
+    assert_eq!(responses.len(), 7);
+    assert!(responses[0]["result"]["serverInfo"].is_object());
+    for resp in &responses[1..6] {
+        assert_eq!(resp["result"]["isError"], true, "resposta: {resp}");
+        assert!(tool_text(resp).contains("Toolchain não encontrada"), "resposta: {resp}");
+    }
+    // O servidor não morre com a falha: continua respondendo.
+    assert_eq!(responses[6]["result"], json!({}));
+}
+
+#[test]
+fn arquivo_inexistente_vira_resultado_de_erro() {
+    if !toolchain_available() {
+        return;
+    }
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_test", json!({"file": "/tmp/nao-existe-anvil-zig/mcp.zig"})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 2);
+    let resp = &responses[1];
+    assert_eq!(resp["result"]["isError"], true, "resposta: {resp}");
+    assert!(tool_text(resp).contains("Arquivo não encontrado"), "resposta: {resp}");
+}
+
+#[test]
+fn zig_fmt_formata_no_lugar_e_reporta_erro_de_sintaxe() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = zig_project("mcp-fmt", &[("ugly.zig", UGLY_ZIG), ("broken.zig", SYNTAX_ERR_ZIG)]);
+    let ugly = dir.join("ugly.zig");
+    let broken = dir.join("broken.zig");
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_fmt", json!({"file": ugly.to_str().unwrap()})),
+        call_msg(3, "zig_fmt", json!({"file": ugly.to_str().unwrap()})),
+        call_msg(4, "zig_fmt", json!({"file": broken.to_str().unwrap()})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 4);
+
+    // Primeira chamada: arquivo reescrito no lugar.
+    let first = &responses[1];
+    assert_eq!(first["result"]["isError"], false, "resposta: {first}");
+    let payload = tool_diags(first);
+    assert_eq!(payload["changed"], true);
+    assert_eq!(payload["diagnostics"], json!([]));
+    let formatted = fs::read_to_string(&ugly).unwrap();
+    assert!(formatted.contains("const x = 1;"), "conteúdo: {formatted}");
+
+    // Segunda chamada: nada a mudar.
+    let second = &responses[2];
+    assert_eq!(second["result"]["isError"], false, "resposta: {second}");
+    assert_eq!(tool_diags(second)["changed"], false);
+
+    // Erro de sintaxe: isError com diagnóstico localizado, arquivo intacto.
+    let bad = &responses[3];
+    assert_eq!(bad["result"]["isError"], true, "resposta: {bad}");
+    let payload = tool_diags(bad);
+    assert_eq!(payload["changed"], false);
+    let diags = payload["diagnostics"].as_array().unwrap();
+    assert!(!diags.is_empty(), "payload: {payload}");
+    assert_eq!(diags[0]["file"].as_str().unwrap(), broken.to_str().unwrap());
+    assert_eq!(diags[0]["line"].as_u64(), Some(2));
+    assert_eq!(fs::read_to_string(&broken).unwrap(), SYNTAX_ERR_ZIG);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zig_run_captura_saida_e_codigo_de_saida() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = zig_project("mcp-run", &[("ok.zig", RUN_OK_ZIG), ("exit3.zig", RUN_EXIT3_ZIG)]);
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_run", json!({"file": dir.join("ok.zig").to_str().unwrap()})),
+        call_msg(3, "zig_run", json!({"file": dir.join("exit3.zig").to_str().unwrap()})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 3);
+
+    let ok = &responses[1];
+    assert_eq!(ok["result"]["isError"], false, "resposta: {ok}");
+    let payload = tool_diags(ok);
+    assert_eq!(payload["exit_code"], 0);
+    assert_eq!(payload["timed_out"], false);
+    assert_eq!(payload["stdout"], "ola stdout\n");
+    assert_eq!(payload["stderr"], "ola stderr\n");
+    assert_eq!(payload["diagnostics"], json!([]));
+
+    let exit3 = &responses[2];
+    assert_eq!(exit3["result"]["isError"], true, "resposta: {exit3}");
+    let payload = tool_diags(exit3);
+    assert_eq!(payload["exit_code"], 3);
+    assert_eq!(payload["timed_out"], false);
+
+    // Nenhum artefato deixado ao lado dos fontes.
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zig_run_timeout_mata_programa_em_loop() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = zig_project("mcp-run-timeout", &[("loop.zig", RUN_LOOP_ZIG)]);
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_run", json!({
+            "file": dir.join("loop.zig").to_str().unwrap(),
+            "timeout_ms": 500
+        })),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 2);
+    let resp = &responses[1];
+    assert_eq!(resp["result"]["isError"], true, "resposta: {resp}");
+    let payload = tool_diags(resp);
+    assert_eq!(payload["timed_out"], true);
+    assert_eq!(payload["exit_code"], Value::Null);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zig_run_erro_de_compilacao_e_arquivo_inexistente() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = zig_project("mcp-run-bad", &[("bad.zig", BAD_ZIG)]);
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_run", json!({"file": dir.join("bad.zig").to_str().unwrap()})),
+        call_msg(3, "zig_run", json!({"file": "/tmp/nao-existe-anvil-zig/run.zig"})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 3);
+
+    let bad = &responses[1];
+    assert_eq!(bad["result"]["isError"], true, "resposta: {bad}");
+    let payload = tool_diags(bad);
+    assert_eq!(payload["exit_code"], Value::Null);
+    let diags = payload["diagnostics"].as_array().unwrap();
+    assert!(
+        diags.iter().any(|d| d["message"].as_str().unwrap().contains("cannot represent")),
+        "diags: {diags:?}"
+    );
+
+    let missing = &responses[2];
+    assert_eq!(missing["result"]["isError"], true, "resposta: {missing}");
+    assert!(tool_text(missing).contains("Arquivo não encontrado"), "resposta: {missing}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zig_search_encontra_arraylist_na_lib_std() {
+    if !toolchain_available() {
+        return;
+    }
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_search", json!({"name": "ArrayList"})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 2);
+    let resp = &responses[1];
+    assert_eq!(resp["result"]["isError"], false, "resposta: {resp}");
+    let payload = tool_diags(resp);
+    assert_eq!(payload["truncated"], false);
+    let matches = payload["matches"].as_array().unwrap();
+    assert!(!matches.is_empty(), "payload: {payload}");
+
+    // Todas as ocorrências são declarações pub com o nome exato.
+    for m in matches {
+        assert!(m["file"].as_str().unwrap().contains("/lib/std/"), "match: {m}");
+        assert!(m["line"].as_u64().unwrap() >= 1);
+        assert!(m["signature"].as_str().unwrap().contains("ArrayList"), "match: {m}");
+        assert!(m["signature"].as_str().unwrap().starts_with("pub "), "match: {m}");
+    }
+
+    // A declaração canônica em std.zig, com assinatura e doc completos.
+    let canon = matches
+        .iter()
+        .find(|m| m["file"].as_str().unwrap().ends_with("/lib/std/std.zig"))
+        .unwrap_or_else(|| panic!("std.zig ausente nas ocorrências: {matches:?}"));
+    assert_eq!(canon["signature"], "pub fn ArrayList(comptime T: type) type");
+    let doc = canon["doc"].as_str().unwrap_or_else(|| panic!("doc ausente: {canon}"));
+    assert!(doc.contains("contiguous, growable list"), "doc: {doc}");
+    assert!(doc.contains("allocator"), "doc: {doc}");
+}
+
+#[test]
+fn zig_search_nome_desconhecido_devolve_lista_vazia() {
+    if !toolchain_available() {
+        return;
+    }
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_search", json!({"name": "NaoExisteAnvilZig"})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 2);
+    let resp = &responses[1];
+    assert_eq!(resp["result"]["isError"], false, "resposta: {resp}");
+    let payload = tool_diags(resp);
+    assert_eq!(payload["matches"], json!([]));
+    assert_eq!(payload["truncated"], false);
+}
+
+#[test]
+fn zig_langref_encontra_comptime_em_texto_puro() {
+    if !toolchain_available() {
+        return;
+    }
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_langref", json!({"term": "comptime"})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 2);
+    let resp = &responses[1];
+    assert_eq!(resp["result"]["isError"], false, "resposta: {resp}");
+    let text = tool_text(resp);
+    // Texto puro: não é JSON e não contém tags HTML.
+    assert!(serde_json::from_str::<Value>(text).is_err(), "texto: {text}");
+    assert!(!text.contains("<p>"), "texto: {text}");
+    assert!(!text.contains("<span"), "texto: {text}");
+    // A seção canônica de comptime, com título e âncora.
+    assert!(text.contains("== comptime (#comptime) =="), "texto: {text}");
+    assert!(text.contains("compile-time"), "texto: {text}");
+}
+
+#[test]
+fn zig_langref_termo_desconhecido_nao_e_erro() {
+    if !toolchain_available() {
+        return;
+    }
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_langref", json!({"term": "NaoExisteAnvilZig"})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 2);
+    let resp = &responses[1];
+    assert_eq!(resp["result"]["isError"], false, "resposta: {resp}");
+    assert!(tool_text(resp).contains("Nenhum trecho encontrado"), "resposta: {resp}");
+}
+
+#[test]
+fn zig_langref_term_ausente_ou_vazio_vira_32602() {
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_langref", json!({})),
+        call_msg(3, "zig_langref", json!({"term": "   "})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 3);
+    assert_eq!(responses[1]["error"]["code"], -32602);
+    assert_eq!(responses[2]["error"]["code"], -32602);
+}
+
+#[test]
+fn zig_build_com_api_antiga_traz_ficha() {
+    if !toolchain_available() {
+        return;
+    }
+    let old_fs = concat!(
+        "const std = @import(\"std\");\n",
+        "pub fn main() !void {\n",
+        "    const file = try std.fs.cwd().createFile(\"anvil-card.txt\", .{});\n",
+        "    defer file.close();\n",
+        "    _ = try file.write(\"oi\");\n",
+        "}\n",
+    );
+    let dir = zig_project("build-card", &[("old_fs.zig", old_fs)]);
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_build", json!({"file": dir.join("old_fs.zig").to_str().unwrap()})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 2);
+    let resp = &responses[1];
+    assert_eq!(resp["result"]["isError"], true, "resposta: {resp}");
+    let payload = tool_diags(resp);
+    assert!(payload.is_object(), "payload: {payload}");
+    let diags = payload["diagnostics"].as_array().unwrap();
+    assert!(!diags.is_empty());
+    assert!(diags[0]["message"].as_str().unwrap().contains("cwd"));
+    let cards = payload["cards"].as_array().unwrap();
+    // O erro 'fs' has no member named 'cwd' casa várias fichas (fs-cwd,
+    // buffered-reader, fs-file-write, fs-makepath, fs-read-file-alloc):
+    // todas as que casam o trigger vêm, na ordem de CARDS, sem repetição.
+    assert!(!cards.is_empty(), "payload: {payload}");
+    assert_eq!(cards[0]["id"], "fs-cwd");
+    let ids: Vec<&str> = cards.iter().map(|c| c["id"].as_str().unwrap()).collect();
+    let mut sorted = ids.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(ids.len(), sorted.len(), "fichas repetidas: {ids:?}");
+    let fs_cwd = cards.iter().find(|c| c["id"] == "fs-cwd").unwrap();
+    assert!(fs_cwd["before"].as_str().unwrap().contains("std.fs.cwd"));
+    assert!(fs_cwd["after"].as_str().unwrap().contains("std.Io.Dir.cwd"));
+    assert!(!fs_cwd["explanation"].as_str().unwrap().is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zig_test_com_api_antiga_traz_ficha() {
+    if !toolchain_available() {
+        return;
+    }
+    let old_gpa = concat!(
+        "const std = @import(\"std\");\n",
+        "test \"gpa antigo\" {\n",
+        "    var gpa = std.heap.GeneralPurposeAllocator(.{}){};\n",
+        "    defer _ = gpa.deinit();\n",
+        "}\n",
+    );
+    let dir = zig_project("test-card", &[("old_gpa.zig", old_gpa)]);
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_test", json!({"file": dir.join("old_gpa.zig").to_str().unwrap()})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 2);
+    let resp = &responses[1];
+    assert_eq!(resp["result"]["isError"], true, "resposta: {resp}");
+    let payload = tool_diags(resp);
+    assert!(payload.is_object(), "payload: {payload}");
+    assert!(!payload["diagnostics"].as_array().unwrap().is_empty());
+    let cards = payload["cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 1, "payload: {payload}");
+    assert_eq!(cards[0]["id"], "heap-gpa");
+    assert!(cards[0]["after"].as_str().unwrap().contains("DebugAllocator"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zig_build_falha_sem_ficha_mantem_array_de_diagnosticos() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = zig_project("build-nocard", &[("syntax.zig", SYNTAX_ERR_ZIG)]);
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_build", json!({"file": dir.join("syntax.zig").to_str().unwrap()})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 2);
+    let resp = &responses[1];
+    assert_eq!(resp["result"]["isError"], true, "resposta: {resp}");
+    let payload = tool_diags(resp);
+    assert!(payload.is_array(), "payload: {payload}");
+    assert!(!payload.as_array().unwrap().is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zig_cards_devolve_fichas_mesmo_sem_toolchain() {
+    let home = std::env::temp_dir().join(format!("anvil-zig-ausente-cards-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_cards", json!({})),
+    ];
+    let responses = mcp_session(&messages, &home);
+    assert_eq!(responses.len(), 2);
+    let resp = &responses[1];
+    assert_eq!(resp["result"]["isError"], false, "resposta: {resp}");
+    let cards = tool_diags(resp);
+    let arr = cards.as_array().unwrap();
+    assert!(arr.len() >= 30, "esperadas >= 30 fichas, vieram {}", arr.len());
+    let ids: Vec<&str> = arr.iter().map(|c| c["id"].as_str().unwrap()).collect();
+    // As cinco originais continuam primeiras, na ordem.
+    assert_eq!(&ids[..5], &["fs-cwd", "process-args", "heap-gpa", "thread-sleep", "child-run"]);
+    let mut sorted = ids.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(ids.len(), sorted.len(), "ids repetidos: {ids:?}");
+    for card in arr {
+        let before = card["before"].as_str().unwrap();
+        let after = card["after"].as_str().unwrap();
+        assert!(!before.is_empty() && !after.is_empty());
+        let id = card["id"].as_str().unwrap();
+        if id.starts_with("build-") {
+            assert!(before.contains("build") && after.contains("build"), "ficha {id}");
+            // Nas fichas build-zon-* a mudança está no build.zon (arquivos
+            // extras): o build.zig pode ser idêntico nos dois lados.
+        } else {
+            assert_ne!(before, after, "ficha {id}");
+            assert!(before.contains("main") && after.contains("main"), "ficha {id}");
+        }
+        assert!(!card["explanation"].as_str().unwrap().is_empty());
+        // R6: origem nas notas oficiais ou na lib/std.
+        let source = card["source"].as_str().unwrap();
+        assert!(
+            source.starts_with("notas oficiais ") || source.contains("lib/std/"),
+            "source inválido: {source}"
+        );
+    }
+}
+
+#[test]
+fn zig_hover_devolve_assinatura_e_doc_do_zls() {
+    if !toolchain_available() || !toolchain_home().join("zls-0.17.1/zls").is_file() {
+        return;
+    }
+    let src = concat!(
+        "const std = @import(\"std\");\n",
+        "/// Soma dois numeros.\n",
+        "pub fn soma(a: u32, b: u32) u32 {\n",
+        "    return a + b;\n",
+        "}\n",
+    );
+    let dir = zig_project("hover", &[("soma.zig", src)]);
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_hover", json!({
+            "file": dir.join("soma.zig").to_str().unwrap(),
+            "line": 2, "column": 7,
+        })),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 2);
+    let resp = &responses[1];
+    assert_eq!(resp["result"]["isError"], false, "resposta: {resp}");
+    let text = tool_text(resp);
+    assert!(text.contains("fn soma(a: u32, b: u32) u32"), "texto: {text}");
+    assert!(text.contains("Soma dois numeros."), "texto: {text}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zig_hover_parametros_invalidos_viram_32602() {
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_hover", json!({"file": "x.zig"})),
+        call_msg(3, "zig_hover", json!({"file": "x.zig", "line": -1, "column": 0})),
+        call_msg(4, "zig_hover", json!({"file": "x.zig", "line": 0, "column": "a"})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 4);
+    for resp in &responses[1..] {
+        assert_eq!(resp["error"]["code"], -32602, "resposta: {resp}");
+    }
+}
+
+#[test]
+fn mcp_com_argumento_extra_sai_com_2() {
+    let out = Command::new(BIN)
+        .args(["mcp", "extra"])
+        .env("ANVIL_ZIG_HOME", toolchain_home())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Uso: anvil-zig mcp"), "stderr: {stderr}");
+}
+
+#[test]
+fn initialize_traz_instructions_com_guia_curto() {
+    let responses = mcp_session(&[initialize_msg()], &toolchain_home());
+    assert_eq!(responses.len(), 1);
+    let instructions = responses[0]["result"]["instructions"]
+        .as_str()
+        .unwrap_or_else(|| panic!("instructions ausente: {}", responses[0]));
+    let len = instructions.chars().count();
+    assert!(len <= 2500, "instructions com {len} caracteres");
+    assert!(instructions.contains("zig_build"));
+    assert!(instructions.contains("zig_cards"));
+    assert!(instructions.contains("Writergate"));
+}
+
+#[test]
+fn zig_notes_encontra_writergate_com_versao_em_texto_puro() {
+    // Notas embutidas: funciona mesmo sem toolchain instalada.
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_notes", json!({"term": "writergate"})),
+        call_msg(3, "zig_notes", json!({"term": "fingerprint"})),
+        call_msg(4, "zig_notes", json!({"term": "NaoExisteAnvilZig"})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 4);
+
+    let resp = &responses[1];
+    assert_eq!(resp["result"]["isError"], false, "resposta: {resp}");
+    let text = tool_text(resp);
+    assert!(text.contains("== Zig 0.15.1:"), "texto: {text}");
+    assert!(text.to_lowercase().contains("writergate"));
+    assert!(!text.contains("<p>"), "texto: {text}");
+
+    let resp = &responses[2];
+    assert_eq!(resp["result"]["isError"], false, "resposta: {resp}");
+    assert!(tool_text(resp).contains("== Zig 0.16.0:"), "resposta: {resp}");
+
+    let resp = &responses[3];
+    assert_eq!(resp["result"]["isError"], false, "resposta: {resp}");
+    assert!(tool_text(resp).contains("Nenhum trecho encontrado"));
+}
+
+#[test]
+fn zig_notes_sem_term_ou_vazio_retorna_32602() {
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_notes", json!({})),
+        call_msg(3, "zig_notes", json!({"term": ""})),
+        call_msg(4, "zig_notes", json!({"term": 42})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 4);
+    for resp in &responses[1..] {
+        assert_eq!(resp["error"]["code"], -32602, "resposta: {resp}");
+        assert!(resp["error"]["message"].as_str().unwrap().contains("term"));
+    }
+}
+
+#[test]
+fn zig_search_nome_extinto_devolve_a_ficha() {
+    if !toolchain_available() {
+        return;
+    }
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_search", json!({"name": "argsAlloc"})),
+        call_msg(3, "zig_search", json!({"name": "GeneralPurposeAllocator"})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 3);
+    for (resp, id) in [(&responses[1], "process-args"), (&responses[2], "heap-gpa")] {
+        assert_eq!(resp["result"]["isError"], false, "resposta: {resp}");
+        let payload = tool_diags(resp);
+        assert_eq!(payload["matches"], json!([]), "payload: {payload}");
+        let cards = payload["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), 1, "payload: {payload}");
+        assert_eq!(cards[0]["id"], id);
+        assert!(!cards[0]["before"].as_str().unwrap().is_empty());
+        assert!(!cards[0]["after"].as_str().unwrap().is_empty());
+        assert!(!cards[0]["source"].as_str().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn zig_search_sem_ficha_sugere_nomes_parecidos() {
+    if !toolchain_available() {
+        return;
+    }
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_search", json!({"name": "ArrayLst"})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 2);
+    let resp = &responses[1];
+    assert_eq!(resp["result"]["isError"], false, "resposta: {resp}");
+    let payload = tool_diags(resp);
+    assert_eq!(payload["matches"], json!([]));
+    assert_eq!(payload["cards"], json!([]));
+    let suggestions = payload["suggestions"].as_array().unwrap();
+    assert!(!suggestions.is_empty(), "payload: {payload}");
+    assert!(suggestions.len() <= 10);
+    assert!(
+        suggestions.iter().any(|s| s == "ArrayList"),
+        "suggestions: {suggestions:?}"
+    );
+}

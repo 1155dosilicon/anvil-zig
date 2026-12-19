@@ -1,0 +1,14 @@
+[package]
+name = "anvil-zig"
+version = "0.1.0"
+edition = "2021"
+description = "Ferramenta de apoio ao desenvolvimento Zig (Linux)"
+license = "MIT"
+
+[[bin]]
+name = "anvil-zig"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

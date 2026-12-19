@@ -1,0 +1,1354 @@
+// anvil-zig: modulo-verificado
+//! Fichas "antes -> agora" das APIs que mudaram no Zig 0.17.1, tiradas das
+//! notas de versão oficiais (0.15.1, 0.16.0, 0.17.0) e conferidas na lib/std.
+//!
+//! Cada ficha traz um trecho antigo (que não compila mais), o trecho novo
+//! equivalente (que compila), uma explicação curta e a origem da mudança
+//! (`source`). Os dois lados de cada ficha são verificados contra o Zig
+//! instalado pelo teste `dois_lados_de_cada_ficha_com_o_zig_instalado`, em
+//! paralelo com no máximo 4 compilações ao mesmo tempo. Fichas reprovadas
+//! ficam fora e são listadas em FICHAS-PENDENTES.md.
+//!
+//! Os `triggers` casam mensagens de erro do compilador com a ficha
+//! correspondente (usado por `zig_build`/`zig_test` e `zig_search`).
+//! Fichas de projeto (`Kind::Build`) trazem o build.zig em before/after e
+//! os demais arquivos (build.zig.zon, main.zig) em extra_before/extra_after.
+
+use std::path::Path;
+use std::process::{Command, ExitCode};
+
+use serde::Serialize;
+
+use crate::toolchain::Toolchain;
+
+/// Como a ficha é verificada: arquivo único (`zig build-exe`) ou projeto
+/// completo (`zig build`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Exe,
+    Build,
+}
+
+/// Uma ficha de migração: o que falha, o que funciona, por quê e de onde.
+#[derive(Debug, Clone, Serialize)]
+pub struct Card {
+    pub id: &'static str,
+    /// Trecho antigo: precisa falhar ao compilar no Zig 0.17.1.
+    pub before: &'static str,
+    /// Trecho novo: precisa compilar no Zig 0.17.1.
+    pub after: &'static str,
+    /// Explicação curta da mudança.
+    pub explanation: &'static str,
+    /// Origem da mudança: versão das notas oficiais e/ou arquivo da lib/std.
+    pub source: &'static str,
+    /// Subcadeias de mensagens de erro do Zig que identificam esta ficha.
+    /// Não aparecem no JSON público.
+    #[serde(skip)]
+    pub triggers: &'static [&'static str],
+    /// Forma de verificação (não aparece no JSON público).
+    #[serde(skip)]
+    pub kind: Kind,
+    /// Arquivos extras do projeto "antes" (ex.: build.zig.zon, main.zig).
+    #[serde(skip)]
+    pub extra_before: &'static [(&'static str, &'static str)],
+    /// Arquivos extras do projeto "agora".
+    #[serde(skip)]
+    pub extra_after: &'static [(&'static str, &'static str)],
+}
+
+/// Base para as fichas de arquivo único: só os campos próprios variam.
+const BASE: Card = Card {
+    id: "",
+    before: "",
+    after: "",
+    explanation: "",
+    source: "",
+    triggers: &[],
+    kind: Kind::Exe,
+    extra_before: &[],
+    extra_after: &[],
+};
+
+/// Fichas das APIs migradas no Zig 0.17.1 (38 no total).
+pub const CARDS: &[Card] = &[
+    Card {
+        id: "fs-cwd",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    const file = try std.fs.cwd().createFile("anvil-card.txt", .{});
+    defer file.close();
+    _ = try file.write("oi");
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const file = try std.Io.Dir.cwd().createFile(io, "anvil-card.txt", .{});
+    defer file.close(io);
+    try file.writeStreamingAll(io, "oi");
+}
+"#,
+        explanation: "std.fs.cwd() saiu de cena: o diretório atual agora é std.Io.Dir.cwd(), \
+e as operações de arquivo recebem um std.Io (init.io no main) como primeiro argumento; \
+close e escrita também recebem io.",
+        source: "notas oficiais 0.16.0 (fs migrado para Io); lib/std/Io/Dir.zig",
+        triggers: &["struct 'fs' has no member named 'cwd'"],
+        ..BASE
+    },
+    Card {
+        id: "process-args",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    const args = try std.process.argsAlloc(std.heap.page_allocator);
+    defer std.process.argsFree(std.heap.page_allocator, args);
+    std.debug.print("{d} args\n", .{args.len});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    var it = std.process.Args.Iterator.init(init.minimal.args);
+    while (it.next()) |arg| {
+        _ = arg;
+    }
+}
+"#,
+        explanation: "std.process.argsAlloc/argsFree não existem mais: o main recebe \
+std.process.Init e os argumentos vêm de init.minimal.args, percorridos com \
+std.process.Args.Iterator (sem alocação manual no Linux).",
+        source: "notas oficiais 0.16.0 (Juicy Main); lib/std/process.zig",
+        triggers: &[
+            "has no member named 'argsAlloc'",
+            "has no member named 'argsFree'",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "heap-gpa",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const alloc = gpa.allocator();
+    const buf = try alloc.alloc(u8, 8);
+    alloc.free(buf);
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const alloc = gpa.allocator();
+    const buf = try alloc.alloc(u8, 8);
+    alloc.free(buf);
+}
+"#,
+        explanation: "std.heap.GeneralPurposeAllocator foi renomeado para \
+std.heap.DebugAllocator; inicialize com `= .init` (em vez de `(.{}){}`) e \
+continue usando .allocator() e .deinit(), que devolve std.heap.Check.",
+        source: "lib/std/heap.zig (DebugAllocator)",
+        triggers: &["has no member named 'GeneralPurposeAllocator'"],
+        ..BASE
+    },
+    Card {
+        id: "thread-sleep",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    std.Thread.sleep(1_000_000);
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    try std.Io.sleep(init.io, .fromMilliseconds(1), .awake);
+}
+"#,
+        explanation: "std.Thread.sleep foi removido: dormir agora é uma operação de \
+Io — std.Io.sleep(io, duração, relógio), com duração em std.Io.Duration \
+(.fromMilliseconds) e relógio .awake (monotônico) ou .real.",
+        source: "notas oficiais 0.16.0 (I/O as an Interface); lib/std/Io.zig",
+        triggers: &["struct 'Thread' has no member named 'sleep'"],
+        ..BASE
+    },
+    Card {
+        id: "child-run",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    const result = try std.process.Child.run(.{
+        .allocator = std.heap.page_allocator,
+        .argv = &.{ "echo", "oi" },
+    });
+    _ = result;
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    const result = try std.process.run(init.gpa, init.io, .{
+        .argv = &.{ "echo", "oi" },
+    });
+    init.gpa.free(result.stdout);
+    init.gpa.free(result.stderr);
+}
+"#,
+        explanation: "std.process.Child.run virou std.process.run(gpa, io, opções): \
+o alocador sai das opções e vira o primeiro argumento, io é o segundo, e o \
+resultado (term/stdout/stderr) pertence ao chamador, que deve liberá-lo.",
+        source: "notas oficiais 0.16.0; lib/std/process.zig",
+        triggers: &[
+            "struct 'process.Child' has no member named 'run'",
+            "struct 'Child' has no member named 'run'",
+        ],
+        ..BASE
+    },    Card {
+        id: "array-hash-map",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    var m = std.StringArrayHashMap(u32).init(std.heap.page_allocator);
+    defer m.deinit();
+    try m.put("a", 1);
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    var m: std.array_hash_map.String(u32) = .empty;
+    defer m.deinit(init.gpa);
+    try m.put(init.gpa, "a", 1);
+}
+"#,
+        explanation: "std.StringArrayHashMap/AutoArrayHashMap foram removidos: use std.array_hash_map.Auto/String/Custom na forma unmanaged — inicialize com .empty e passe o alocador em put/deinit.",
+        source: "notas oficiais 0.16.0; lib/std/array_hash_map.zig",
+        triggers: &["has no member named 'StringArrayHashMap'", "has no member named 'AutoArrayHashMap'"],
+        ..BASE
+    },
+    Card {
+        id: "array-mult",
+        before: r#"pub fn main() void {
+    const a = [_]u8{1} ** 3;
+    _ = a;
+}
+"#,
+        after: r#"pub fn main() void {
+    const a = [_]u8{ 1, 1, 1 };
+    _ = a;
+}
+"#,
+        explanation: "A sintaxe de multiplicação de arrays (a ** b) foi removida em favor de @splat; para repetir um elemento, use @splat ou liste os elementos explicitamente.",
+        source: "notas oficiais 0.17.0 (Array Multiplication Syntax Removed)",
+        triggers: &["binary operator '*' has whitespace on one side, but not the other"],
+        ..BASE
+    },
+    Card {
+        id: "arraylist",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    var list = std.ArrayList(u8).init(std.heap.page_allocator);
+    defer list.deinit();
+    try list.append('a');
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(init.gpa);
+    try list.append(init.gpa, 'a');
+}
+"#,
+        explanation: "std.ArrayList agora é unmanaged: inicialize com .empty e passe o alocador em cada operação (append, deinit, toOwnedSlice); ArrayListUnmanaged virou alias deprecated.",
+        source: "notas oficiais 0.15.1 (contêineres unmanaged); lib/std/array_list.zig",
+        triggers: &["array_list.Aligned"],
+        ..BASE
+    },
+    Card {
+        id: "arraylist-bounded",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    var stack = std.BoundedArray(i32, 8){};
+    try stack.append(1);
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() !void {
+    var buf: [8]i32 = undefined;
+    var stack: std.ArrayList(i32) = .initBuffer(&buf);
+    try stack.appendBounded(1);
+}
+"#,
+        explanation: "std.BoundedArray foi removido: para um limite fixo use std.ArrayList(T).initBuffer(&buf) com appendBounded, ou receba um buffer do chamador.",
+        source: "notas oficiais 0.15.1 (Removal of BoundedArray)",
+        triggers: &["has no member named 'BoundedArray'"],
+        ..BASE
+    },
+    Card {
+        id: "ascii-find",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    const i = std.ascii.indexOfIgnoreCase("AbC", "b");
+    std.debug.print("{?d}\n", .{i});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() void {
+    const i = std.ascii.findIgnoreCase("AbC", "b");
+    std.debug.print("{?d}\n", .{i});
+}
+"#,
+        explanation: "std.ascii.indexOfIgnoreCase* virou findIgnoreCase*, alinhando com std.mem.find*.",
+        source: "notas oficiais 0.17.0",
+        triggers: &["has no member named 'indexOfIgnoreCase'"],
+        ..BASE
+    },
+    Card {
+        id: "buffered-reader",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    const file = try std.fs.cwd().openFile("anvil-card.txt", .{});
+    defer file.close();
+    var br = std.io.bufferedReader(file.reader());
+    const line = try br.reader().readUntilDelimiterOrEofAlloc(std.heap.page_allocator, '\n', 4096);
+    _ = line;
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const file = try std.Io.Dir.cwd().openFile(io, "anvil-card.txt", .{});
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var fr = file.reader(io, &buf);
+    const line = try fr.interface.takeDelimiterExclusive('\n');
+    _ = line;
+}
+"#,
+        explanation: "std.io.bufferedReader foi removido (Writergate): o buffer agora vive na interface — file.reader(io, &buf) devolve um File.Reader cujo .interface é um Io.Reader.",
+        source: "notas oficiais 0.15.1 (Writergate) e 0.16.0 (I/O as an Interface)",
+        triggers: &["has no member named 'bufferedReader'", "struct 'fs' has no member named 'cwd'"],
+        ..BASE
+    },
+    Card {
+        id: "child-spawn",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    var child = std.process.Child.init(&.{"true"}, std.heap.page_allocator);
+    try child.spawn();
+    _ = try child.wait();
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    var child = try std.process.spawn(init.io, .{ .argv = &.{"true"} });
+    _ = try child.wait(init.io);
+}
+"#,
+        explanation: "std.process.Child.init/spawn/wait sem io saíram: use std.process.spawn(io, .{ .argv = ... }) e child.wait(io)/kill(io).",
+        source: "notas oficiais 0.16.0; lib/std/process.zig",
+        triggers: &["struct 'process.Child' has no member named 'init'"],
+        ..BASE
+    },
+    Card {
+        id: "fixed-buffer-stream",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    var fbs = std.io.fixedBufferStream("oi");
+    const r = fbs.reader();
+    var buf: [2]u8 = undefined;
+    _ = try r.readAll(&buf);
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() !void {
+    var r: std.Io.Reader = .fixed("oi");
+    var buf: [2]u8 = undefined;
+    try r.readSliceAll(&buf);
+}
+"#,
+        explanation: "std.io.fixedBufferStream foi removido: use std.Io.Reader.fixed(bytes)/std.Io.Writer.fixed(buf), interfaces prontas sobre um buffer fixo.",
+        source: "notas oficiais 0.15.1 (Writergate); lib/std/Io/Reader.zig",
+        triggers: &["has no member named 'fixedBufferStream'", "struct 'std' has no member named 'io'"],
+        ..BASE
+    },
+    Card {
+        id: "fs-file-read",
+        before: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const file = try std.Io.Dir.cwd().openFile(io, "anvil-card.txt", .{});
+    defer file.close(io);
+    var buf: [16]u8 = undefined;
+    const n = try file.read(&buf);
+    _ = n;
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const file = try std.Io.Dir.cwd().openFile(io, "anvil-card.txt", .{});
+    defer file.close(io);
+    var buf: [16]u8 = undefined;
+    const n = try file.readStreaming(io, &.{&buf});
+    _ = n;
+}
+"#,
+        explanation: "Io.File não tem mais read/readAll: use readStreaming(io, &.{&buf})/readStreamingAll, ou file.reader(io, &buf) para leitura com buffer.",
+        source: "notas oficiais 0.16.0; lib/std/Io/File.zig",
+        triggers: &["no field or member function named 'read' in 'Io.File'"],
+        ..BASE
+    },
+    Card {
+        id: "fs-file-write",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    const file = try std.fs.cwd().createFile("anvil-card.txt", .{});
+    var bw = std.io.bufferedWriter(file.writer());
+    try bw.writer().print("oi {d}\n", .{7});
+    try bw.flush();
+    file.close();
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const file = try std.Io.Dir.cwd().createFile(io, "anvil-card.txt", .{});
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var fw = file.writer(io, &buf);
+    const w = &fw.interface;
+    try w.print("oi {d}\n", .{7});
+    try w.flush();
+}
+"#,
+        explanation: "Escrita com buffer: std.io.bufferedWriter saiu; file.writer(io, &buf) devolve um File.Writer com buffer próprio — imprima pelo .interface (print/flush).",
+        source: "notas oficiais 0.15.1 (Writergate) e 0.16.0 (I/O as an Interface)",
+        triggers: &["has no member named 'bufferedWriter'", "struct 'fs' has no member named 'cwd'"],
+        ..BASE
+    },
+    Card {
+        id: "fs-makepath",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    try std.fs.cwd().makePath("anvil-a/b");
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    try std.Io.Dir.cwd().createDirPath(init.io, "anvil-a/b");
+}
+"#,
+        explanation: "std.fs.cwd().makePath virou std.Io.Dir.cwd().createDirPath(io, caminho).",
+        source: "notas oficiais 0.16.0; lib/std/Io/Dir.zig",
+        triggers: &["has no member named 'makePath'", "struct 'fs' has no member named 'cwd'"],
+        ..BASE
+    },
+    Card {
+        id: "fs-read-file-alloc",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    const data = try std.fs.cwd().readFileAlloc(std.heap.page_allocator, "anvil-card.txt", 1024);
+    defer std.heap.page_allocator.free(data);
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    const data = try std.Io.Dir.cwd().readFileAlloc(init.io, "anvil-card.txt", init.gpa, .limited(1024));
+    defer init.gpa.free(data);
+}
+"#,
+        explanation: "readFileAlloc mudou de assinatura: Dir.readFileAlloc(dir, io, caminho, gpa, limite), com limite em Io.Limit (.limited(n)).",
+        source: "notas oficiais 0.16.0; lib/std/Io/Dir.zig",
+        triggers: &["struct 'fs' has no member named 'cwd'"],
+        ..BASE
+    },
+    Card {
+        id: "heap-stack-fallback",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    var sf = std.heap.stackFallback(64, std.heap.page_allocator);
+    const a = sf.get();
+    _ = a;
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() void {
+    var buf: [64]u8 align(16) = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&buf, std.heap.page_allocator);
+    const a = bfa.allocator();
+    _ = a;
+}
+"#,
+        explanation: "std.heap.stackFallback foi removido: use std.heap.BufferFirstAllocator.init(&buf, fallback), que esgota o buffer fixo antes de cair no alocador de reserva.",
+        source: "notas oficiais 0.17.0; lib/std/heap.zig",
+        triggers: &["has no member named 'stackFallback'"],
+        ..BASE
+    },
+    Card {
+        id: "heap-threadsafe",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    var ts: std.heap.ThreadSafeAllocator = .{ .child_allocator = std.heap.page_allocator };
+    const a = ts.allocator();
+    _ = a;
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() void {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    _ = a;
+}
+"#,
+        explanation: "std.heap.ThreadSafeAllocator foi removido (anti-pattern): os alocadores modernos já são thread-safe sem mutex — use-os diretamente, como ArenaAllocator ou page_allocator.",
+        source: "notas oficiais 0.16.0 (heap.ThreadSafe Allocator Removed)",
+        triggers: &["has no member named 'ThreadSafeAllocator'"],
+        ..BASE
+    },
+    Card {
+        id: "http-client",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    var client: std.http.Client = .{ .allocator = std.heap.page_allocator };
+    client.deinit();
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    var client: std.http.Client = .{ .allocator = init.gpa, .io = init.io };
+    client.deinit();
+}
+"#,
+        explanation: "std.http.Client agora exige o campo .io além de .allocator: var client: std.http.Client = .{ .allocator = gpa, .io = io }.",
+        source: "notas oficiais 0.16.0; lib/std/http/Client.zig",
+        triggers: &["missing struct field: io"],
+        ..BASE
+    },
+    Card {
+        id: "json-stringify",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    const s = try std.json.stringifyAlloc(std.heap.page_allocator, .{ .x = 1 }, .{});
+    defer std.heap.page_allocator.free(s);
+    std.debug.print("{s}\n", .{s});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    const s = try std.json.Stringify.valueAlloc(init.gpa, .{ .x = 1 }, .{});
+    defer init.gpa.free(s);
+    std.debug.print("{s}\n", .{s});
+}
+"#,
+        explanation: "std.json.stringifyAlloc foi removido (Writergate): use std.json.Stringify.valueAlloc(gpa, valor, opções) ou std.json.fmt com {f} para imprimir.",
+        source: "notas oficiais 0.15.1 (Writergate); lib/std/json/Stringify.zig",
+        triggers: &["has no member named 'stringifyAlloc'"],
+        ..BASE
+    },
+    Card {
+        id: "net-connect",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    const stream = try std.net.tcpConnectToHost(std.heap.page_allocator, "127.0.0.1", 8080);
+    stream.close();
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    const addr = try std.Io.net.IpAddress.parseLiteral("127.0.0.1:8080");
+    const stream = try addr.connect(init.io, .{ .mode = .stream });
+    stream.close(init.io);
+}
+"#,
+        explanation: "std.net saiu: TCP agora é std.Io.net — IpAddress.parseLiteral(\"host:porta\") e addr.connect(io, .{ .mode = .stream }); close também recebe io.",
+        source: "notas oficiais 0.16.0 (I/O as an Interface); lib/std/Io/net.zig",
+        triggers: &["struct 'std' has no member named 'net'", "has no member named 'tcpConnectToHost'"],
+        ..BASE
+    },
+    Card {
+        id: "net-listen",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    const addr = try std.net.Address.parseIp("127.0.0.1", 8080);
+    var server = try addr.listen(.{});
+    server.deinit();
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    const addr = try std.Io.net.IpAddress.parseLiteral("127.0.0.1:8080");
+    var server = try addr.listen(init.io, .{});
+    server.deinit(init.io);
+}
+"#,
+        explanation: "std.net.Address.parseIp/listen virou std.Io.net.IpAddress.parseLiteral + addr.listen(io, opções); accept/deinit/close recebem io.",
+        source: "notas oficiais 0.16.0 (I/O as an Interface); lib/std/Io/net.zig",
+        triggers: &["struct 'std' has no member named 'net'", "has no member named 'parseIp'"],
+        ..BASE
+    },
+    Card {
+        id: "process-cwd-path",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try std.process.getCwd(&buf);
+    _ = n;
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try std.process.currentPath(init.io, &buf);
+    _ = n;
+}
+"#,
+        explanation: "std.process.getCwd virou std.process.currentPath(io, buf)/currentPathAlloc(io, gpa); max_path_bytes agora é std.Io.Dir.max_path_bytes.",
+        source: "notas oficiais 0.16.0; lib/std/process.zig",
+        triggers: &["has no member named 'getCwd'"],
+        ..BASE
+    },
+    Card {
+        id: "process-env",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    const home = try std.process.getEnvVarOwned(std.heap.page_allocator, "HOME");
+    defer std.heap.page_allocator.free(home);
+    std.debug.print("{s}\n", .{home});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    const home = init.environ_map.get("HOME") orelse "?";
+    std.debug.print("{s}\n", .{home});
+}
+"#,
+        explanation: "std.process.getEnvVarOwned saiu: com o main 'juicy' (std.process.Init), o ambiente já vem em init.environ_map — use .get(\"VAR\").",
+        source: "notas oficiais 0.16.0 (Juicy Main); lib/std/process.zig",
+        triggers: &["has no member named 'getEnvVarOwned'"],
+        ..BASE
+    },
+    Card {
+        id: "stdin-read",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    var buf: [64]u8 = undefined;
+    const n = try std.io.getStdIn().read(&buf);
+    _ = n;
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    var buf: [64]u8 = undefined;
+    const n = try std.Io.File.stdin().readStreaming(init.io, &.{&buf});
+    _ = n;
+}
+"#,
+        explanation: "std.io.getStdIn() virou std.Io.File.stdin(); leitura direta com readStreaming(io, &.{&buf}) ou stdin().reader(io, &buf).",
+        source: "notas oficiais 0.15.1 (Writergate) e 0.16.0 (I/O as an Interface)",
+        triggers: &["has no member named 'getStdIn'", "struct 'std' has no member named 'io'"],
+        ..BASE
+    },
+    Card {
+        id: "stdout-print",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    const stdout = std.io.getStdOut().writer();
+    try stdout.print("oi {d}\n", .{7});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    var buf: [256]u8 = undefined;
+    var fw = std.Io.File.stdout().writer(init.io, &buf);
+    const w = &fw.interface;
+    try w.print("oi {d}\n", .{7});
+    try w.flush();
+}
+"#,
+        explanation: "std.io.getStdOut().writer() saiu: use std.Io.File.stdout().writer(io, &buf) e imprima pelo .interface (print/flush); std.debug.print continua funcionando.",
+        source: "notas oficiais 0.15.1 (Writergate) e 0.16.0 (I/O as an Interface)",
+        triggers: &["has no member named 'getStdOut'", "struct 'std' has no member named 'io'"],
+        ..BASE
+    },
+    Card {
+        id: "thread-mutex",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    var m: std.Thread.Mutex = .{};
+    m.lock();
+    defer m.unlock();
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    var m: std.Io.Mutex = .init;
+    try m.lock(init.io);
+    defer m.unlock(init.io);
+}
+"#,
+        explanation: "std.Thread.Mutex virou std.Io.Mutex: inicialize com .init e use lock(io)/unlock(io) — sincronização agora depende de Io.",
+        source: "notas oficiais 0.16.0; lib/std/Io.zig",
+        triggers: &["struct 'Thread' has no member named 'Mutex'"],
+        ..BASE
+    },
+    Card {
+        id: "thread-pool",
+        before: r#"const std = @import("std");
+fn work(_: usize) void {}
+pub fn main() !void {
+    var pool: std.Thread.Pool = undefined;
+    try pool.init(.{ .allocator = std.heap.page_allocator });
+    defer pool.deinit();
+    var wg: std.Thread.WaitGroup = .{};
+    pool.spawnWg(&wg, work, .{1});
+    wg.wait();
+}
+"#,
+        after: r#"const std = @import("std");
+fn work(_: usize) void {}
+pub fn main(init: std.process.Init) !void {
+    var g: std.Io.Group = .init;
+    g.async(init.io, work, .{1});
+    try g.await(init.io);
+}
+"#,
+        explanation: "std.Thread.Pool/WaitGroup foram removidos: use std.Io.Group — g.async(io, fn, args) agenda e g.await(io) espera; o Io decide o paralelismo.",
+        source: "notas oficiais 0.16.0; lib/std/Io.zig",
+        triggers: &["struct 'Thread' has no member named 'Pool'", "struct 'Thread' has no member named 'WaitGroup'"],
+        ..BASE
+    },
+    Card {
+        id: "time-timer",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    var timer = try std.time.Timer.start();
+    const ns = timer.read();
+    _ = ns;
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    const start = std.Io.Timestamp.now(init.io, .awake);
+    const elapsed = start.durationTo(std.Io.Timestamp.now(init.io, .awake));
+    _ = elapsed;
+}
+"#,
+        explanation: "std.time.Timer foi removido: meça intervalos com std.Io.Timestamp.now(io, .awake) e start.durationTo(agora).",
+        source: "notas oficiais 0.16.0; lib/std/Io.zig",
+        triggers: &["struct 'time' has no member named 'Timer'"],
+        ..BASE
+    },
+    Card {
+        id: "time-timestamp",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    const ts = std.time.timestamp();
+    std.debug.print("{d}\n", .{ts});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    const ts = std.Io.Timestamp.now(init.io, .real);
+    std.debug.print("{d}\n", .{ts.nanoseconds});
+}
+"#,
+        explanation: "std.time.timestamp/milliTimestamp viraram std.Io.Timestamp.now(io, .real), com campos .nanoseconds/.seconds.",
+        source: "notas oficiais 0.16.0; lib/std/Io.zig",
+        triggers: &["struct 'time' has no member named 'timestamp'", "has no member named 'milliTimestamp'"],
+        ..BASE
+    },
+    Card {
+        id: "type-int",
+        before: r#"const std = @import("std");
+const T = std.meta.Int(.unsigned, 10);
+pub fn main() void {
+    const x: T = 5;
+    std.debug.print("{d}\n", .{x});
+}
+"#,
+        after: r#"const T = @Int(.unsigned, 10);
+pub fn main() void {
+    const x: T = 5;
+    std.debug.print("{d}\n", .{x});
+}
+const std = @import("std");
+"#,
+        explanation: "std.meta.Int foi removido: use o builtin @Int(.unsigned/.signed, bits).",
+        source: "notas oficiais 0.16.0 (@Type dividido em builtins)",
+        triggers: &["struct 'meta' has no member named 'Int'"],
+        ..BASE
+    },
+    Card {
+        id: "type-reify",
+        before: r#"const T = @Type(.{ .int = .{ .signedness = .unsigned, .bits = 10 } });
+pub fn main() void {
+    const x: T = 5;
+    _ = x;
+}
+"#,
+        after: r#"const T = @Int(.unsigned, 10);
+pub fn main() void {
+    const x: T = 5;
+    _ = x;
+}
+"#,
+        explanation: "@Type foi dividido em builtins específicos: @Int, @Struct, @Enum, @Union, @Pointer, @Fn, @Tuple, @EnumLiteral.",
+        source: "notas oficiais 0.16.0 (@Type dividido em builtins)",
+        triggers: &["invalid builtin function: '@Type'"],
+        ..BASE
+    },
+    Card {
+        id: "type-tuple",
+        before: r#"const std = @import("std");
+const T = std.meta.Tuple(&.{ u32, u8 });
+pub fn main() void {
+    const t: T = .{ 1, 2 };
+    std.debug.print("{d}\n", .{t[0]});
+}
+"#,
+        after: r#"const T = @Tuple(&.{ u32, u8 });
+pub fn main() void {
+    const t: T = .{ 1, 2 };
+    std.debug.print("{d}\n", .{t[0]});
+}
+const std = @import("std");
+"#,
+        explanation: "std.meta.Tuple foi removido: use o builtin @Tuple(&.{ tipos }).",
+        source: "notas oficiais 0.16.0 (@Type dividido em builtins)",
+        triggers: &["struct 'meta' has no member named 'Tuple'"],
+        ..BASE
+    },
+    Card {
+        id: "zon-parse",
+        before: r#"const std = @import("std");
+const Cfg = struct { name: []const u8, port: u16 };
+pub fn main() !void {
+    var diag: std.zon.parse.Diagnostics = undefined;
+    defer diag.deinit(std.heap.page_allocator);
+    const cfg = try std.zon.parse.fromSliceAlloc(Cfg, std.heap.page_allocator,
+        ".{ .name = \"x\", .port = 80 }", &diag, .{});
+    defer std.zon.parse.free(std.heap.page_allocator, cfg);
+}
+"#,
+        after: r#"const std = @import("std");
+const Cfg = struct { name: []const u8, port: u16 };
+pub fn main(init: std.process.Init) !void {
+    var diag: std.zon.parse.Diagnostics = undefined;
+    const cfg = std.zon.parse.fromSlice(Cfg, .{
+        .gpa = init.gpa,
+        .arena = init.arena.allocator(),
+        .source = ".{ .name = \"x\", .port = 80 }",
+        .diagnostics = &diag,
+    }) catch |err| switch (err) {
+        error.ParseZon => diag.fatal("cfg.zon"),
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    _ = cfg;
+}
+"#,
+        explanation: "std.zon.parse.fromSliceAlloc saiu: use fromSlice(T, .{ .gpa, .arena, .source, .diagnostics }) e trate error.ParseZon com diag.fatal(arquivo).",
+        source: "notas oficiais 0.17.0; lib/std/zon.zig",
+        triggers: &["has no member named 'fromSliceAlloc'"],
+        ..BASE
+    },
+    Card {
+        id: "build-root-module",
+        before: r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const exe = b.addExecutable(.{
+        .name = "demo",
+        .root_source_file = b.path("main.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    b.installArtifact(exe);
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const exe = b.addExecutable(.{
+        .name = "demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("main.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    b.installArtifact(exe);
+}
+"#,
+        explanation: "root_source_file foi removido de addExecutable e amigos: crie o módulo com b.createModule(.{ .root_source_file, .target, .optimize }) e passe-o em .root_module.",
+        source: "notas oficiais 0.15.1 (Removed Deprecated Implicit Root Module)",
+        triggers: &["no field named 'root_source_file'"],
+        kind: Kind::Build,
+        extra_before: &[("build.zig.zon", r#".{
+    .name = .demo,
+    .version = "0.0.0",
+    .fingerprint = 0xd642dfa0649c3741,
+    .paths = .{ "build.zig", "build.zig.zon", "main.zig" },
+}
+"#), ("main.zig", r#"pub fn main() void {}
+"#)],
+        extra_after: &[("build.zig.zon", r#".{
+    .name = .demo,
+    .version = "0.0.0",
+    .fingerprint = 0xd642dfa0649c3741,
+    .paths = .{ "build.zig", "build.zig.zon", "main.zig" },
+}
+"#), ("main.zig", r#"pub fn main() void {}
+"#)],
+        ..BASE
+    },
+    Card {
+        id: "build-zon-fingerprint",
+        before: r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const exe = b.addExecutable(.{
+        .name = "demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("main.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    b.installArtifact(exe);
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const exe = b.addExecutable(.{
+        .name = "demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("main.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    b.installArtifact(exe);
+}
+"#,
+        explanation: "build.zig.zon agora exige o campo fingerprint (u64): o próprio zig build sugere o valor no erro; name+fingerprint identificam o projeto na árvore de dependências.",
+        source: "notas oficiais 0.16.0",
+        triggers: &["missing top-level 'fingerprint' field", "invalid fingerprint"],
+        kind: Kind::Build,
+        extra_before: &[("build.zig.zon", r#".{
+    .name = .demo,
+    .version = "0.0.0",
+    .paths = .{ "build.zig", "build.zig.zon", "main.zig" },
+}
+"#), ("main.zig", r#"pub fn main() void {}
+"#)],
+        extra_after: &[("build.zig.zon", r#".{
+    .name = .demo,
+    .version = "0.0.0",
+    .fingerprint = 0xd642dfa0649c3741,
+    .paths = .{ "build.zig", "build.zig.zon", "main.zig" },
+}
+"#), ("main.zig", r#"pub fn main() void {}
+"#)],
+        ..BASE
+    },
+    Card {
+        id: "build-zon-name",
+        before: r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const exe = b.addExecutable(.{
+        .name = "demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("main.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    b.installArtifact(exe);
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const exe = b.addExecutable(.{
+        .name = "demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("main.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    b.installArtifact(exe);
+}
+"#,
+        explanation: "O campo name de build.zig.zon agora é um enum literal (.demo), não uma string (\"demo\").",
+        source: "notas oficiais 0.16.0",
+        triggers: &["expected enum literal"],
+        kind: Kind::Build,
+        extra_before: &[("build.zig.zon", r#".{
+    .name = "demo",
+    .version = "0.0.0",
+    .fingerprint = 0xd642dfa0649c3741,
+    .paths = .{ "build.zig", "build.zig.zon", "main.zig" },
+}
+"#), ("main.zig", r#"pub fn main() void {}
+"#)],
+        extra_after: &[("build.zig.zon", r#".{
+    .name = .demo,
+    .version = "0.0.0",
+    .fingerprint = 0xd642dfa0649c3741,
+    .paths = .{ "build.zig", "build.zig.zon", "main.zig" },
+}
+"#), ("main.zig", r#"pub fn main() void {}
+"#)],
+        ..BASE
+    },
+];
+
+/// Fichas cujos triggers casam alguma mensagem de diagnóstico.
+/// Mantém a ordem de `CARDS` e devolve cada ficha no máximo uma vez.
+pub fn matching_cards(diags: &[crate::diagnostics::Diagnostic]) -> Vec<&'static Card> {
+    CARDS
+        .iter()
+        .filter(|card| {
+            diags
+                .iter()
+                .any(|d| card.triggers.iter().any(|t| d.message.contains(t)))
+        })
+        .collect()
+}
+
+/// Resultado da verificação de uma ficha contra um Zig instalado.
+#[derive(Debug)]
+pub struct CardCheck {
+    /// O trecho antigo falhou ao compilar.
+    pub before_failed: bool,
+    /// O erro do trecho antigo casa algum trigger da ficha.
+    pub trigger_matched: bool,
+    /// O trecho novo compilou.
+    pub after_compiled: bool,
+    pub before_stderr: String,
+    pub after_stderr: String,
+}
+
+fn first_error_line(stderr: &str) -> String {
+    stderr
+        .lines()
+        .find(|l| l.contains("error:"))
+        .unwrap_or(stderr.lines().next().unwrap_or(""))
+        .chars()
+        .take(200)
+        .collect()
+}
+
+impl CardCheck {
+    /// Problemas encontrados (vazio = ficha válida nesse Zig).
+    pub fn problems(&self) -> Vec<String> {
+        let mut p = Vec::new();
+        if !self.before_failed {
+            p.push("o trecho antigo compila (não serve)".to_string());
+        } else if !self.trigger_matched {
+            p.push(format!(
+                "erro do antes não casa os triggers: {}",
+                first_error_line(&self.before_stderr)
+            ));
+        }
+        if !self.after_compiled {
+            p.push(format!(
+                "o trecho novo não compila: {}",
+                first_error_line(&self.after_stderr)
+            ));
+        }
+        p
+    }
+}
+
+/// Roda o Zig com os argumentos dados; devolve (sucesso, stderr).
+fn run_zig(
+    zig: &Path,
+    args: &[String],
+    cwd: &Path,
+    global_cache: &Path,
+) -> Result<(bool, String), String> {
+    let out = Command::new(zig)
+        .args(args)
+        .current_dir(cwd)
+        .env("ZIG_GLOBAL_CACHE_DIR", global_cache)
+        .output()
+        .map_err(|e| format!("falha ao executar {}: {e}", zig.display()))?;
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+/// Verifica os dois lados de uma ficha com o Zig da toolchain dada:
+/// o "antes" precisa falhar (com erro que casa um trigger) e o "agora"
+/// compilar. `global_cache` é compartilhado entre verificações para
+/// reaproveitar a compilação da std. Usado pelo teste e por `update`.
+pub fn check_card(tc: &Toolchain, card: &Card, global_cache: &Path) -> Result<CardCheck, String> {
+    let dir = std::env::temp_dir().join(format!("anvil-card-{}-{}", std::process::id(), card.id));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", card.id))?;
+    let result = verify_sides(tc, card, &dir, global_cache);
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+fn verify_sides(
+    tc: &Toolchain,
+    card: &Card,
+    dir: &Path,
+    global_cache: &Path,
+) -> Result<CardCheck, String> {
+    let mut sides = Vec::new();
+    for (side, content, extras) in [
+        ("before", card.before, card.extra_before),
+        ("after", card.after, card.extra_after),
+    ] {
+        let (ok, stderr) = match card.kind {
+            Kind::Exe => {
+                let file = dir.join(format!("{side}.zig"));
+                std::fs::write(&file, content).map_err(|e| e.to_string())?;
+                run_zig(
+                    &tc.zig,
+                    &[
+                        "build-exe".to_string(),
+                        file.to_string_lossy().into_owned(),
+                        "--color".to_string(),
+                        "off".to_string(),
+                        "--cache-dir".to_string(),
+                        dir.join(format!("cache-{side}")).to_string_lossy().into_owned(),
+                        format!("-femit-bin={}", dir.join(format!("bin-{side}")).display()),
+                    ],
+                    dir,
+                    global_cache,
+                )?
+            }
+            Kind::Build => {
+                let proj = dir.join(side);
+                std::fs::create_dir_all(&proj).map_err(|e| e.to_string())?;
+                std::fs::write(proj.join("build.zig"), content).map_err(|e| e.to_string())?;
+                for (name, text) in extras {
+                    std::fs::write(proj.join(name), text).map_err(|e| e.to_string())?;
+                }
+                run_zig(
+                    &tc.zig,
+                    &[
+                        "build".to_string(),
+                        "--color".to_string(),
+                        "off".to_string(),
+                        "--cache-dir".to_string(),
+                        proj.join(".zig-cache").to_string_lossy().into_owned(),
+                    ],
+                    &proj,
+                    global_cache,
+                )?
+            }
+        };
+        sides.push((ok, stderr));
+    }
+    let (before_ok, before_stderr) = sides.remove(0);
+    let (after_ok, after_stderr) = sides.remove(0);
+    Ok(CardCheck {
+        before_failed: !before_ok,
+        trigger_matched: card
+            .triggers
+            .iter()
+            .any(|t| before_stderr.contains(t)),
+        after_compiled: after_ok,
+        before_stderr,
+        after_stderr,
+    })
+}
+
+/// Ponto de entrada do comando `cards` no CLI: imprime todas as fichas
+/// como JSON em stdout. Não precisa da toolchain (dados estáticos).
+pub fn run() -> ExitCode {
+    match serde_json::to_string_pretty(CARDS) {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("Falha ao serializar fichas: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pelo_menos_trinta_fichas_com_ids_unicos() {
+        assert!(CARDS.len() >= 30, "só {} fichas", CARDS.len());
+        let mut ids: Vec<&str> = CARDS.iter().map(|c| c.id).collect();
+        let n = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), n, "ids repetidos");
+        // As cinco fichas originais continuam no início, na ordem.
+        assert_eq!(
+            &CARDS[..5].iter().map(|c| c.id).collect::<Vec<_>>(),
+            &["fs-cwd", "process-args", "heap-gpa", "thread-sleep", "child-run"]
+        );
+    }
+
+    #[test]
+    fn fichas_tem_conteudo_nao_vazio_lados_diferentes_e_source() {
+        for card in CARDS {
+            assert!(!card.before.trim().is_empty(), "{}: before vazio", card.id);
+            assert!(!card.after.trim().is_empty(), "{}: after vazio", card.id);
+            assert!(!card.explanation.trim().is_empty(), "{}: explicação vazia", card.id);
+            assert!(!card.triggers.is_empty(), "{}: sem triggers", card.id);
+            // R6: origem nas notas oficiais ou na lib/std.
+            assert!(
+                card.source.contains("notas") || card.source.contains("lib/std"),
+                "{}: source inválido: {}",
+                card.id,
+                card.source
+            );
+            let differs = match card.kind {
+                Kind::Exe => card.before != card.after,
+                Kind::Build => {
+                    (card.before, card.extra_before) != (card.after, card.extra_after)
+                }
+            };
+            assert!(differs, "{}: lados iguais", card.id);
+        }
+    }
+
+    #[test]
+    fn json_publico_tem_apenas_os_cinco_campos() {
+        let json = serde_json::to_value(CARDS).unwrap();
+        for card in json.as_array().unwrap() {
+            let obj = card.as_object().unwrap();
+            let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+            keys.sort();
+            assert_eq!(keys, vec!["after", "before", "explanation", "id", "source"]);
+        }
+    }
+
+    fn diag(message: &str) -> crate::diagnostics::Diagnostic {
+        crate::diagnostics::Diagnostic {
+            file: "x.zig".into(),
+            line: 1,
+            column: 1,
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn cada_erro_verificado_casa_a_sua_ficha() {
+        let casos = [
+            ("root source file struct 'fs' has no member named 'cwd'", "fs-cwd"),
+            ("root source file struct 'process' has no member named 'argsAlloc'", "process-args"),
+            ("root source file struct 'heap' has no member named 'GeneralPurposeAllocator'", "heap-gpa"),
+            ("root source file struct 'Thread' has no member named 'sleep'", "thread-sleep"),
+            ("root source file struct 'process.Child' has no member named 'run'", "child-run"),
+            ("root source file struct 'std' has no member named 'StringArrayHashMap'", "array-hash-map"),
+            ("binary operator '*' has whitespace on one side, but not the other", "array-mult"),
+            ("struct 'array_list.Aligned(u8,null)' has no member named 'init'", "arraylist"),
+            ("root source file struct 'std' has no member named 'BoundedArray'", "arraylist-bounded"),
+            ("root source file struct 'ascii' has no member named 'indexOfIgnoreCase'", "ascii-find"),
+            ("root source file struct 'fs' has no member named 'cwd'", "buffered-reader"),
+            ("root source file struct 'process.Child' has no member named 'init'", "child-spawn"),
+            ("root source file struct 'std' has no member named 'io'", "fixed-buffer-stream"),
+            ("no field or member function named 'read' in 'Io.File'", "fs-file-read"),
+            ("root source file struct 'fs' has no member named 'cwd'", "fs-file-write"),
+            ("root source file struct 'fs' has no member named 'cwd'", "fs-makepath"),
+            ("root source file struct 'fs' has no member named 'cwd'", "fs-read-file-alloc"),
+            ("root source file struct 'heap' has no member named 'stackFallback'", "heap-stack-fallback"),
+            ("root source file struct 'heap' has no member named 'ThreadSafeAllocator'", "heap-threadsafe"),
+            ("missing struct field: io", "http-client"),
+            ("root source file struct 'json' has no member named 'stringifyAlloc'", "json-stringify"),
+            ("root source file struct 'std' has no member named 'net'", "net-connect"),
+            ("root source file struct 'std' has no member named 'net'", "net-listen"),
+            ("root source file struct 'process' has no member named 'getCwd'", "process-cwd-path"),
+            ("root source file struct 'process' has no member named 'getEnvVarOwned'", "process-env"),
+            ("root source file struct 'std' has no member named 'io'", "stdin-read"),
+            ("root source file struct 'std' has no member named 'io'", "stdout-print"),
+            ("root source file struct 'Thread' has no member named 'Mutex'", "thread-mutex"),
+            ("root source file struct 'Thread' has no member named 'Pool'", "thread-pool"),
+            ("root source file struct 'time' has no member named 'Timer'", "time-timer"),
+            ("root source file struct 'time' has no member named 'timestamp'", "time-timestamp"),
+            ("root source file struct 'meta' has no member named 'Int'", "type-int"),
+            ("invalid builtin function: '@Type'", "type-reify"),
+            ("root source file struct 'meta' has no member named 'Tuple'", "type-tuple"),
+            ("root source file struct 'zon.parse' has no member named 'fromSliceAlloc'", "zon-parse"),
+            ("no field named 'root_source_file' in struct 'Build.ExecutableOptions'", "build-root-module"),
+            ("missing top-level 'fingerprint' field; suggested value: 0xd642dfa086deb48d", "build-zon-fingerprint"),
+            ("expected enum literal", "build-zon-name"),
+        ];
+        assert_eq!(casos.len(), CARDS.len());
+        for (msg, id) in casos {
+            let cards = matching_cards(&[diag(msg)]);
+            assert!(
+                cards.iter().any(|c| c.id == id),
+                "mensagem não casa a ficha {id}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn erro_sem_relacao_nao_traz_ficha() {
+        assert!(matching_cards(&[]).is_empty());
+        assert!(matching_cards(&[diag("expected ';', found '}'")]).is_empty());
+        assert!(matching_cards(&[diag("use of undeclared identifier 'foo'")]).is_empty());
+        // Erro genérico de sintaxe (caso do usingnamespace, fora das fichas).
+        assert!(matching_cards(&[diag("expected ',' after field")]).is_empty());
+    }
+
+    #[test]
+    fn fichas_unicas_e_na_ordem_de_cards() {
+        let diags = [
+            diag("struct 'Thread' has no member named 'sleep'"),
+            diag("struct 'fs' has no member named 'cwd'"),
+            diag("struct 'fs' has no member named 'cwd'"),
+        ];
+        let ids: Vec<&str> = matching_cards(&diags).iter().map(|c| c.id).collect();
+        assert_eq!(ids[0], "fs-cwd");
+        assert!(ids.contains(&"thread-sleep"));
+        assert_eq!(ids.iter().filter(|&&id| id == "fs-cwd").count(), 1);
+    }
+
+    /// Compila os dois lados de cada ficha com o Zig instalado: o "antes"
+    /// precisa falhar (com erro que casa um trigger) e o "agora" compilar.
+    /// Roda em paralelo, no máximo 4 fichas ao mesmo tempo (R8). Pula
+    /// silenciosamente se a toolchain real não estiver disponível.
+    #[test]
+    fn dois_lados_de_cada_ficha_com_o_zig_instalado() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("toolchain");
+        let zig = root.join("zig-0.17.1/zig");
+        if !zig.is_file() {
+            return;
+        }
+        let tc = Toolchain {
+            root: root.clone(),
+            zig,
+            zls: root.join("zls-0.17.1/zls"),
+        };
+        let gcache = std::env::temp_dir().join(format!("anvil-cards-gcache-{}", std::process::id()));
+        std::fs::create_dir_all(&gcache).unwrap();
+        let problems = std::sync::Mutex::new(Vec::<String>::new());
+        let cards: &'static [Card] = CARDS;
+        let chunk = (cards.len() + 3) / 4;
+        let tc = &tc;
+        let gcache = &gcache;
+        let problems_ref = &problems;
+        std::thread::scope(|s| {
+            for group in cards.chunks(chunk) {
+                s.spawn(move || {
+                    for card in group {
+                        match check_card(tc, card, gcache) {
+                            Ok(check) => {
+                                for p in check.problems() {
+                                    problems_ref.lock().unwrap().push(format!("{}: {p}", card.id));
+                                }
+                            }
+                            Err(e) => problems_ref.lock().unwrap().push(format!("{}: {e}", card.id)),
+                        }
+                    }
+                });
+            }
+        });
+        let _ = std::fs::remove_dir_all(&gcache);
+        let problems = problems.into_inner().unwrap();
+        assert!(
+            problems.is_empty(),
+            "fichas reprovadas:\n{}",
+            problems.join("\n")
+        );
+    }
+}

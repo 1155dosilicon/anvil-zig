@@ -1,0 +1,625 @@
+//! Testes de integração do binário anvil-zig.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const BIN: &str = env!("CARGO_BIN_EXE_anvil-zig");
+
+/// Cria uma toolchain falsa em um diretório temporário único, com scripts
+/// que imitam `zig version` e `zls --version`.
+fn fake_toolchain(tag: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("anvil-zig-test-{}-{tag}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    for (dir, bin) in [("zig-0.17.1", "zig"), ("zls-0.17.1", "zls")] {
+        let d = root.join(dir);
+        fs::create_dir_all(&d).unwrap();
+        let script = d.join(bin);
+        fs::write(&script, "#!/bin/sh\necho 0.17.1\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    root
+}
+
+fn run_bin(args: &[&str], home: Option<&Path>) -> Output {
+    let mut cmd = Command::new(BIN);
+    cmd.args(args);
+    match home {
+        Some(home) => {
+            cmd.env("ANVIL_ZIG_HOME", home);
+        }
+        None => {
+            cmd.env_remove("ANVIL_ZIG_HOME");
+        }
+    }
+    cmd.output().unwrap()
+}
+
+#[test]
+fn doctor_mostra_versao_e_caminho() {
+    let home = fake_toolchain("ok");
+    let out = run_bin(&["doctor"], Some(&home));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Zig 0.17.1"), "stdout: {stdout}");
+    assert!(stdout.contains("ZLS 0.17.1"), "stdout: {stdout}");
+    assert!(stdout.contains(&home.join("zig-0.17.1/zig").display().to_string()));
+    assert!(stdout.contains(&home.join("zls-0.17.1/zls").display().to_string()));
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn sem_toolchain_sai_com_37() {
+    let home = std::env::temp_dir().join(format!("anvil-zig-ausente-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let out = run_bin(&["doctor"], Some(&home));
+    assert_eq!(out.status.code(), Some(37));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Toolchain não encontrada"), "stderr: {stderr}");
+}
+
+#[test]
+fn toolchain_parcial_tambem_sai_com_37() {
+    let home = fake_toolchain("parcial");
+    fs::remove_file(home.join("zls-0.17.1/zls")).unwrap();
+    let out = run_bin(&["doctor"], Some(&home));
+    assert_eq!(out.status.code(), Some(37));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("zls"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn comando_desconhecido_sai_com_2() {
+    let out = run_bin(&["nao-existe"], None);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Comando desconhecido"), "stderr: {stderr}");
+}
+
+#[test]
+fn sem_argumentos_mostra_uso() {
+    let out = run_bin(&[], None);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Uso: anvil-zig"), "stderr: {stderr}");
+}
+
+#[test]
+fn doctor_com_toolchain_real_do_repositorio() {
+    let home = Path::new(env!("CARGO_MANIFEST_DIR")).join("toolchain");
+    if !home.join("zig-0.17.1/zig").is_file() {
+        // Toolchain real não instalada neste ambiente; nada a verificar.
+        return;
+    }
+    let out = run_bin(&["doctor"], Some(&home));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Zig 0.17.1"), "stdout: {stdout}");
+    assert!(stdout.contains("ZLS 0.17.1"), "stdout: {stdout}");
+}
+
+fn real_toolchain() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("toolchain")
+}
+
+fn real_toolchain_available() -> bool {
+    real_toolchain().join("zig-0.17.1/zig").is_file()
+}
+
+#[test]
+fn search_encontra_arraylist_na_lib_std() {
+    if !real_toolchain_available() {
+        return;
+    }
+    let out = run_bin(&["search", "ArrayList"], Some(&real_toolchain()));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let payload: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(payload["truncated"], false);
+    let matches = payload["matches"].as_array().unwrap();
+    assert!(!matches.is_empty(), "payload: {payload}");
+    for m in matches {
+        assert!(m["file"].as_str().unwrap().contains("/lib/std/"), "match: {m}");
+        assert!(m["line"].as_u64().unwrap() >= 1);
+        assert!(m["signature"].as_str().unwrap().contains("ArrayList"), "match: {m}");
+        assert!(m["signature"].as_str().unwrap().starts_with("pub "), "match: {m}");
+    }
+    // A declaração canônica em std.zig, com assinatura e doc completos.
+    let canon = matches
+        .iter()
+        .find(|m| m["file"].as_str().unwrap().ends_with("/lib/std/std.zig"))
+        .unwrap_or_else(|| panic!("std.zig ausente nas ocorrências: {matches:?}"));
+    assert_eq!(canon["signature"], "pub fn ArrayList(comptime T: type) type");
+    assert!(canon["doc"].as_str().unwrap().contains("contiguous, growable list"));
+}
+
+#[test]
+fn search_nome_desconhecido_devolve_lista_vazia_com_sucesso() {
+    if !real_toolchain_available() {
+        return;
+    }
+    let out = run_bin(&["search", "NaoExisteAnvilZig"], Some(&real_toolchain()));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let payload: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(payload["matches"], serde_json::json!([]));
+    assert_eq!(payload["truncated"], false);
+}
+
+#[test]
+fn search_sem_argumento_sai_com_2() {
+    let out = run_bin(&["search"], None);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Uso: anvil-zig search <nome>"), "stderr: {stderr}");
+}
+
+#[test]
+fn search_sem_toolchain_sai_com_37() {
+    let home = std::env::temp_dir().join(format!("anvil-zig-ausente-search-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let out = run_bin(&["search", "ArrayList"], Some(&home));
+    assert_eq!(out.status.code(), Some(37));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Toolchain não encontrada"), "stderr: {stderr}");
+}
+
+/// Diretório temporário único com arquivos .zig de teste.
+fn zig_project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("anvil-zig-cli-{}-{tag}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for (name, content) in files {
+        fs::write(dir.join(name), content).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn fmt_formata_no_lugar_e_segunda_chamada_nao_muda() {
+    if !real_toolchain_available() {
+        return;
+    }
+    let ugly_src = "const  x=1;\npub fn main() void {}\n";
+    let dir = zig_project("fmt", &[("ugly.zig", ugly_src)]);
+    let ugly = dir.join("ugly.zig");
+    let arg = ugly.to_str().unwrap();
+
+    let out = run_bin(&["fmt", arg], Some(&real_toolchain()));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let payload: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(payload["changed"], true);
+    assert_eq!(payload["diagnostics"], serde_json::json!([]));
+    let formatted = fs::read_to_string(&ugly).unwrap();
+    assert!(formatted.contains("const x = 1;"), "conteúdo: {formatted}");
+
+    let out = run_bin(&["fmt", arg], Some(&real_toolchain()));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let payload: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(payload["changed"], false);
+    assert_eq!(payload["diagnostics"], serde_json::json!([]));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fmt_erro_de_sintaxe_sai_com_1_e_arquivo_intacto() {
+    if !real_toolchain_available() {
+        return;
+    }
+    let broken_src = "pub fn main() void {\n    const x = ;\n}\n";
+    let dir = zig_project("fmt-broken", &[("broken.zig", broken_src)]);
+    let broken = dir.join("broken.zig");
+    let out = run_bin(&["fmt", broken.to_str().unwrap()], Some(&real_toolchain()));
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let payload: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(payload["changed"], false);
+    let diags = payload["diagnostics"].as_array().unwrap();
+    assert!(!diags.is_empty(), "payload: {payload}");
+    assert_eq!(diags[0]["file"].as_str().unwrap(), broken.to_str().unwrap());
+    assert_eq!(diags[0]["line"].as_u64(), Some(2));
+    assert_eq!(fs::read_to_string(&broken).unwrap(), broken_src);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fmt_arquivo_inexistente_sai_com_2() {
+    if !real_toolchain_available() {
+        return;
+    }
+    let out = run_bin(&["fmt", "/tmp/nao-existe-anvil-zig/fmt.zig"], Some(&real_toolchain()));
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Arquivo não encontrado"), "stderr: {stderr}");
+}
+
+#[test]
+fn fmt_sem_argumento_sai_com_2() {
+    let out = run_bin(&["fmt"], None);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Uso: anvil-zig fmt <arquivo.zig>"), "stderr: {stderr}");
+}
+
+#[test]
+fn fmt_sem_toolchain_sai_com_37() {
+    let home = std::env::temp_dir().join(format!("anvil-zig-ausente-fmt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let out = run_bin(&["fmt", "x.zig"], Some(&home));
+    assert_eq!(out.status.code(), Some(37));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Toolchain não encontrada"), "stderr: {stderr}");
+}
+
+#[test]
+fn langref_encontra_comptime_em_texto_puro() {
+    if !real_toolchain_available() {
+        return;
+    }
+    let out = run_bin(&["langref", "comptime"], Some(&real_toolchain()));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // Texto puro: não é JSON e não contém tags HTML.
+    assert!(serde_json::from_str::<serde_json::Value>(&stdout).is_err());
+    assert!(!stdout.contains("<p>"), "stdout: {stdout}");
+    assert!(!stdout.contains("<span"), "stdout: {stdout}");
+    assert!(stdout.contains("== comptime (#comptime) =="), "stdout: {stdout}");
+    assert!(stdout.contains("compile-time"), "stdout: {stdout}");
+}
+
+#[test]
+fn langref_termo_desconhecido_sai_zero_com_aviso() {
+    if !real_toolchain_available() {
+        return;
+    }
+    let out = run_bin(&["langref", "NaoExisteAnvilZig"], Some(&real_toolchain()));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Nenhum trecho encontrado"), "stdout: {stdout}");
+}
+
+#[test]
+fn langref_sem_argumento_sai_com_2() {
+    let out = run_bin(&["langref"], None);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Uso: anvil-zig langref <termo>"), "stderr: {stderr}");
+}
+
+#[test]
+fn langref_sem_toolchain_sai_com_37() {
+    let home = std::env::temp_dir().join(format!("anvil-zig-ausente-langref-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let out = run_bin(&["langref", "comptime"], Some(&home));
+    assert_eq!(out.status.code(), Some(37));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Toolchain não encontrada"), "stderr: {stderr}");
+}
+
+#[test]
+fn cards_lista_as_fichas_verificadas_sem_toolchain() {
+    let out = run_bin(&["cards"], None);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let cards: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let arr = cards.as_array().unwrap();
+    assert!(arr.len() >= 30, "esperava >=30 fichas, veio {}", arr.len());
+    let ids: Vec<&str> = arr.iter().map(|c| c["id"].as_str().unwrap()).collect();
+    // As cinco originais continuam no início, na ordem.
+    assert_eq!(&ids[..5], &["fs-cwd", "process-args", "heap-gpa", "thread-sleep", "child-run"]);
+    for card in arr {
+        assert!(!card["before"].as_str().unwrap().is_empty());
+        assert!(!card["after"].as_str().unwrap().is_empty());
+        assert!(!card["explanation"].as_str().unwrap().is_empty());
+        // R6: toda ficha cita a origem.
+        let source = card["source"].as_str().unwrap();
+        assert!(
+            source.starts_with("notas oficiais ") || source.contains("lib/std/"),
+            "source inválido: {source}"
+        );
+    }
+}
+
+#[test]
+fn cards_com_argumento_extra_sai_com_2() {
+    let out = run_bin(&["cards", "extra"], None);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Uso: anvil-zig cards"), "stderr: {stderr}");
+}
+
+#[test]
+fn search_nome_extinto_devolve_a_ficha() {
+    if !real_toolchain_available() {
+        return;
+    }
+    for (name, id) in [
+        ("argsAlloc", "process-args"),
+        ("GeneralPurposeAllocator", "heap-gpa"),
+        ("getStdOut", "stdout-print"),
+    ] {
+        let out = run_bin(&["search", name], Some(&real_toolchain()));
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let payload: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(payload["matches"], serde_json::json!([]), "nome: {name}");
+        let cards = payload["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), 1, "nome: {name}, payload: {payload}");
+        assert_eq!(cards[0]["id"], id, "nome: {name}");
+        assert!(cards[0]["before"].as_str().unwrap().contains(name) || name == "getStdOut");
+        assert!(!cards[0]["after"].as_str().unwrap().is_empty());
+        assert!(!cards[0]["source"].as_str().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn search_sem_ficha_sugere_nomes_parecidos() {
+    if !real_toolchain_available() {
+        return;
+    }
+    let out = run_bin(&["search", "ArrayLst"], Some(&real_toolchain()));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let payload: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(payload["matches"], serde_json::json!([]));
+    assert_eq!(payload["cards"], serde_json::json!([]));
+    let suggestions = payload["suggestions"].as_array().unwrap();
+    assert!(!suggestions.is_empty(), "payload: {payload}");
+    assert!(suggestions.len() <= 10);
+    assert!(
+        suggestions.iter().any(|s| s == "ArrayList"),
+        "suggestions: {suggestions:?}"
+    );
+}
+
+#[test]
+fn notes_encontra_writergate_com_versao_em_texto_puro() {
+    // Notas embutidas: não precisa de toolchain.
+    let out = run_bin(&["notes", "writergate"], None);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(serde_json::from_str::<serde_json::Value>(&stdout).is_err());
+    assert!(stdout.contains("== Zig 0.15.1:"), "stdout: {stdout}");
+    assert!(stdout.to_lowercase().contains("writergate"), "stdout: {stdout}");
+    assert!(!stdout.contains("<p>"), "stdout: {stdout}");
+}
+
+#[test]
+fn notes_fingerprint_vem_da_versao_0160() {
+    let out = run_bin(&["notes", "fingerprint"], None);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("== Zig 0.16.0:"), "stdout: {stdout}");
+}
+
+#[test]
+fn notes_termo_desconhecido_sai_zero_com_aviso() {
+    let out = run_bin(&["notes", "NaoExisteAnvilZig"], None);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Nenhum trecho encontrado"), "stdout: {stdout}");
+}
+
+#[test]
+fn notes_sem_argumento_sai_com_2() {
+    let out = run_bin(&["notes"], None);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Uso: anvil-zig notes <termo>"), "stderr: {stderr}");
+}
+
+// ---------- update (item 17): servidor local + pasta temporária ----------
+
+/// Servidor HTTP local: uma requisição por arquivo registrado,
+/// respondida com o corpo correspondente ao caminho (Connection: close).
+fn spawn_http(
+    listener: std::net::TcpListener,
+    files: Vec<(String, Vec<u8>)>,
+) -> std::thread::JoinHandle<()> {
+    use std::io::{Read, Write};
+    std::thread::spawn(move || {
+        for _ in 0..files.len() {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&req).to_string();
+            let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let body = files
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map(|(_, b)| b.clone())
+                .unwrap_or_default();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.write_all(&body).unwrap();
+            stream.flush().unwrap();
+        }
+    })
+}
+
+fn serve_http(files: Vec<(String, Vec<u8>)>) -> (String, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let handle = spawn_http(listener, files);
+    (base, handle)
+}
+
+/// Tarball .tar.xz com um falso zig-<version>/zig que sempre tem sucesso
+/// (simula um Zig novo em que toda API antiga volta a compilar).
+fn make_zig_tarball(tag: &str, version: &str) -> (PathBuf, String) {
+    let base = std::env::temp_dir().join(format!("anvil-update-tar-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let inner = base.join(format!("zig-{version}"));
+    fs::create_dir_all(&inner).unwrap();
+    let zig = inner.join("zig");
+    fs::write(&zig, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&zig, fs::Permissions::from_mode(0o755)).unwrap();
+    let tar = base.join("zig.tar.xz");
+    let out = Command::new("tar")
+        .arg("-cJf")
+        .arg(&tar)
+        .arg("-C")
+        .arg(&base)
+        .arg(format!("zig-{version}"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "tar: {}", String::from_utf8_lossy(&out.stderr));
+    let sum = Command::new("sha256sum").arg(&tar).output().unwrap();
+    let sha = String::from_utf8_lossy(&sum.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+    (tar, sha)
+}
+
+fn run_update(args: &[&str], home: &Path, index_url: &str) -> Output {
+    Command::new(BIN)
+        .args(args)
+        .env("ANVIL_ZIG_HOME", home)
+        .env("ANVIL_ZIG_INDEX_URL", index_url)
+        .output()
+        .unwrap()
+}
+
+fn update_index_json(base_url: &str, version: &str, sha: &str) -> Vec<u8> {
+    let key = format!("{}-linux", std::env::consts::ARCH);
+    serde_json::to_vec(&serde_json::json!({
+        "master": {"version": "0.18.0-dev.1"},
+        "0.17.1": {key.clone(): {"tarball": format!("{base_url}/old.tar.xz"), "shasum": "x"}},
+        version: {key: {"tarball": format!("{base_url}/zig.tar.xz"), "shasum": sha}}
+    }))
+    .unwrap()
+}
+
+#[test]
+fn update_mostra_a_estavel_mais_nova_sem_baixar() {
+    let home = fake_toolchain("upd-check");
+    let index = update_index_json("http://local", "9.9.9", "x");
+    let (base, server) = serve_http(vec![("/index.json".into(), index)]);
+    let out = run_update(&["update"], &home, &format!("{base}/index.json"));
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let payload: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["current"], "0.17.1");
+    assert_eq!(payload["latest"], "9.9.9");
+    assert_eq!(payload["update_available"], true);
+    assert!(payload.get("applied").is_none(), "payload: {payload}");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn update_apply_sem_novidade_nao_instala_nada() {
+    let home = fake_toolchain("upd-same");
+    let key = format!("{}-linux", std::env::consts::ARCH);
+    let index = serde_json::to_vec(&serde_json::json!({
+        "master": {},
+        "0.17.1": {key: {"tarball": "http://local/zig.tar.xz", "shasum": "x"}}
+    }))
+    .unwrap();
+    let (base, server) = serve_http(vec![("/index.json".into(), index)]);
+    let out = run_update(&["update", "--apply"], &home, &format!("{base}/index.json"));
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let payload: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["update_available"], false);
+    assert_eq!(payload["applied"], false);
+    assert!(!home.join("zig-9.9.9").exists());
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn update_apply_instala_ao_lado_e_lista_fichas_vencidas() {
+    let home = fake_toolchain("upd-apply");
+    let (tar, sha) = make_zig_tarball("apply", "9.9.9");
+    let tar_bytes = fs::read(&tar).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let index = update_index_json(&base, "9.9.9", &sha);
+    let server = spawn_http(
+        listener,
+        vec![("/index.json".into(), index), ("/zig.tar.xz".into(), tar_bytes)],
+    );
+    let out = run_update(&["update", "--apply"], &home, &format!("{base}/index.json"));
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let payload: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["applied"], true, "payload: {payload}");
+    assert_eq!(payload["sha256"], sha);
+    let installed = home.join("zig-9.9.9");
+    assert_eq!(payload["installed"], installed.to_str().unwrap());
+    assert!(installed.join("zig").is_file());
+    // O falso Zig novo compila tudo: o "antes" de toda ficha volta a
+    // compilar, então todas as fichas vencem.
+    let expired = payload["expired_cards"].as_array().unwrap();
+    assert!(expired.len() >= 30, "expired: {expired:?}");
+    assert!(expired.iter().any(|c| c == "fs-cwd"));
+    assert_eq!(payload["check_errors"], serde_json::json!([]));
+    // A toolchain atual continua intacta, ao lado da nova.
+    assert!(home.join("zig-0.17.1/zig").is_file());
+    assert_eq!(
+        fs::read_to_string(home.join("zig-0.17.1/zig")).unwrap(),
+        "#!/bin/sh\necho 0.17.1\n"
+    );
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(tar.parent().unwrap());
+}
+
+#[test]
+fn update_apply_sha256_errado_nao_instala() {
+    let home = fake_toolchain("upd-badsha");
+    let (tar, _sha) = make_zig_tarball("badsha", "9.9.9");
+    let tar_bytes = fs::read(&tar).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let index = update_index_json(&base, "9.9.9", &"0".repeat(64));
+    let server = spawn_http(
+        listener,
+        vec![("/index.json".into(), index), ("/zig.tar.xz".into(), tar_bytes)],
+    );
+    let out = run_update(&["update", "--apply"], &home, &format!("{base}/index.json"));
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("sha256"), "stderr: {stderr}");
+    assert!(!home.join("zig-9.9.9").exists(), "instalou apesar do sha errado");
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(tar.parent().unwrap());
+}
+
+#[test]
+fn update_flag_desconhecida_sai_com_2() {
+    let home = fake_toolchain("upd-uso");
+    let out = run_bin(&["update", "--bogus"], Some(&home));
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Uso: anvil-zig update"));
+    let out = run_bin(&["update", "--apply", "extra"], Some(&home));
+    assert_eq!(out.status.code(), Some(2));
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn update_sem_toolchain_sai_com_37() {
+    let home = std::env::temp_dir().join(format!("anvil-zig-ausente-update-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let out = run_update(&["update"], &home, "http://127.0.0.1:1/index.json");
+    assert_eq!(out.status.code(), Some(37));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Toolchain não encontrada"));
+}

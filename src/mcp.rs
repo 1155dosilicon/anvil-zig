@@ -1,0 +1,787 @@
+//! Comando `mcp`: servidor MCP por stdio (JSON-RPC 2.0, uma mensagem por linha).
+//!
+//! Ferramentas expostas: `zig_doctor`, `zig_build`, `zig_test`, `zig_fmt`,
+//! `zig_run`, `zig_search` e `zig_langref`, reaproveitando `doctor::inspect`,
+//! `runner::{execute, fmt, run_exe}`, `search::search_std`, `langref::search`
+//! e `Toolchain`.
+//! O stdout é reservado ao protocolo; nada mais é impresso lá.
+
+use std::io::{self, BufRead, Write};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::cards;
+use crate::doctor::{self, DoctorError};
+use crate::langref::{self, LangrefError};
+use crate::lsp;
+use crate::notes;
+use crate::runner::{self, Mode, RunError, RunExeOutcome};
+use crate::search::{self, SearchError};
+use crate::toolchain::Toolchain;
+
+/// Versão do protocolo MCP oferecida quando o cliente não pede uma.
+const PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// Tempo limite padrão da execução do programa em `zig_run` (ms).
+const DEFAULT_TIMEOUT_MS: u64 = 7_300;
+/// Teto do tempo limite aceito em `zig_run` (ms), para não travar o servidor.
+const MAX_TIMEOUT_MS: u64 = 300_000;
+
+/// Definições devolvidas em `tools/list`.
+fn tool_definitions() -> Value {
+    let file_schema = json!({
+        "type": "object",
+        "properties": {
+            "file": {
+                "type": "string",
+                "description": "Caminho do arquivo .zig"
+            }
+        },
+        "required": ["file"],
+        "additionalProperties": false
+    });
+    json!([
+        {
+            "name": "zig_doctor",
+            "description": "Verifica a toolchain e mostra versão e caminho do Zig e do ZLS.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "zig_build",
+            "description": "Compila um arquivo .zig e devolve os diagnósticos como JSON (array vazio em caso de sucesso). Quando a falha corresponde a uma API que mudou no Zig 0.17.1, devolve {\"diagnostics\": [...], \"cards\": [...]} com fichas de migração 'antes -> agora'.",
+            "inputSchema": file_schema
+        },
+        {
+            "name": "zig_test",
+            "description": "Roda os testes de um arquivo .zig e devolve os diagnósticos como JSON (array vazio em caso de sucesso). Quando a falha corresponde a uma API que mudou no Zig 0.17.1, devolve {\"diagnostics\": [...], \"cards\": [...]} com fichas de migração 'antes -> agora'.",
+            "inputSchema": file_schema
+        },
+        {
+            "name": "zig_fmt",
+            "description": "Formata um arquivo .zig no lugar (`zig fmt`). Devolve JSON {\"changed\": bool, \"diagnostics\": [...]}: changed indica se o arquivo foi reescrito; erros de sintaxe viram diagnósticos.",
+            "inputSchema": file_schema
+        },
+        {
+            "name": "zig_run",
+            "description": "Compila e executa um arquivo .zig, com tempo limite e stdout/stderr capturados. Devolve JSON {\"exit_code\", \"timed_out\", \"stdout\", \"stderr\", \"diagnostics\"}; se a compilação falhar, exit_code é null e diagnostics traz os erros de compilação.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": {
+                        "type": "string",
+                        "description": "Caminho do arquivo .zig a compilar e rodar."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_TIMEOUT_MS,
+                        "description": "Tempo limite da execução do programa em milissegundos (padrão 7300). A compilação não conta."
+                    }
+                },
+                "required": ["file"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "zig_search",
+            "description": "Procura uma declaração pub pelo nome exato na biblioteca padrão do Zig instalado (lib/std). Devolve JSON {\"matches\": [{\"file\", \"line\", \"signature\", \"doc\"}], \"truncated\", \"cards\", \"suggestions\"}: até 50 ocorrências; doc é o comentário /// acima da declaração ou null. Se o nome não existe mais (extinto), 'cards' traz a ficha de migração antes->agora; sem ficha, 'suggestions' traz até 10 nomes parecidos da lib/std.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Nome exato da declaração (ex.: ArrayList). Identificador Zig simples, sem qualificação."
+                    }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "zig_langref",
+            "description": "Procura um termo na referência da linguagem Zig (doc/langref.html), sem diferenciar maiúsculas. Devolve os trechos das seções correspondentes em texto puro (título, âncora e corpo); seções cujo título contém o termo vêm primeiro. Até 8 seções de até 4000 caracteres cada.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "term": {
+                        "type": "string",
+                        "description": "Termo a procurar (ex.: comptime, defer, error union). Busca textual, sem diferenciar maiúsculas."
+                    }
+                },
+                "required": ["term"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "zig_cards",
+            "description": "Lista as fichas de migração 'antes -> agora' das APIs que mudaram no Zig 0.17.1 (fs, I/O com buffer, processos, tempo, threads, contêineres, JSON, build.zig/zon, @Type e mais). Devolve JSON com id, before, after, explanation e source de cada ficha. Não precisa da toolchain.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "zig_notes",
+            "description": "Procura um termo nas notas de versão oficiais do Zig (0.15.1, 0.16.0 e 0.17.0), sem diferenciar maiúsculas. Devolve os trechos das seções correspondentes em texto puro, cada um com a versão de origem; seções cujo título contém o termo vêm primeiro. Até 8 seções de até 4000 caracteres cada. Não precisa da toolchain.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "term": {
+                        "type": "string",
+                        "description": "Termo a procurar (ex.: Writergate, fingerprint, ArrayList). Busca textual, sem diferenciar maiúsculas."
+                    }
+                },
+                "required": ["term"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "zig_hover",
+            "description": "Hover do ZLS (LSP por stdio) sobre um arquivo .zig: assinatura e documentação do símbolo na posição. Linha e coluna base 0 (coluna em unidades UTF-16, como no LSP). Devolve o texto do hover.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": {
+                        "type": "string",
+                        "description": "Caminho do arquivo .zig"
+                    },
+                    "line": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Linha base 0."
+                    },
+                    "column": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Coluna base 0, em unidades UTF-16."
+                    }
+                },
+                "required": ["file", "line", "column"],
+                "additionalProperties": false
+            }
+        }
+    ])
+}
+
+fn result_response(id: Value, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+fn error_response(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+/// Resultado de `tools/call` no formato MCP (conteúdo textual + isError).
+fn tool_result(text: String, is_error: bool) -> Value {
+    json!({
+        "content": [{"type": "text", "text": text}],
+        "isError": is_error
+    })
+}
+
+/// Ferramenta `zig_doctor`: relatório da toolchain ou erro descritivo.
+fn doctor_tool() -> Value {
+    let tc = Toolchain::from_env();
+    if let Some(msg) = tc.missing_report() {
+        return tool_result(msg, true);
+    }
+    match doctor::inspect(&tc) {
+        Ok(infos) => tool_result(doctor::format_report(&infos), false),
+        Err(DoctorError::Missing) => tool_result(
+            tc.missing_report().unwrap_or_else(|| "Toolchain não encontrada.".into()),
+            true,
+        ),
+        Err(DoctorError::Run { path, reason }) => {
+            tool_result(format!("Falha ao executar {path}: {reason}"), true)
+        }
+    }
+}
+
+/// Guia curto devolvido no `initialize` (campo `instructions`): o que
+/// derruba quem só conhece Zig antigo e qual ferramenta usar. Teto de
+/// 2500 caracteres, conferido em teste.
+pub const INSTRUCTIONS: &str = concat!(
+    "anvil-zig: apoio a Zig 0.17.1 para quem vem de Zig antigo (0.14/0.15).\n\n",
+    "O que mais derruba código antigo:\n",
+    "- I/O reescrito (Writergate): std.io.getStdOut/getStdIn/bufferedWriter/bufferedReader/fixedBufferStream sumiram. Escreva com std.Io.File.stdout().writeStreamingAll(io, ...) ou writer(io,&buf).interface; leia com file.reader(io,&buf).interface. O io vem de main(init: std.process.Init).\n",
+    "- std.fs.cwd() -> std.Io.Dir.cwd(); openFile/createFile/deleteFile/rename/stat/access exigem io; readFileAlloc/readToEndAlloc exigem io + limite. makePath -> createDirPath; getCwd -> std.process.currentPath(io, buf).\n",
+    "- GeneralPurposeAllocator -> DebugAllocator com const init = .{} (var gpa: ... = .init).\n",
+    "- argsAlloc/argsFree: args via init.args (Init.Minimal) ou Args.Iterator; getenv -> init.environ.get.\n",
+    "- Thread.sleep -> std.Io.sleep(io, .fromSeconds(n), .awake); Mutex/Condition -> std.Io.* (lock(io)); Pool -> std.Io.Group; ThreadSafeAllocator -> std.Io.ThreadSafe.\n",
+    "- Child.init/run -> std.process.spawn(io, ...)/std.process.run(gpa, io, ...).\n",
+    "- ArrayList é unmanaged: .empty + append(gpa, x); BoundedArray -> ArrayList bounded; StringArrayHashMap -> std.array_hash_map.Auto(unmanaged).\n",
+    "- time.Timer/timestamp -> std.Io.Timestamp.now(io, .awake) e durationTo(t, .awake).\n",
+    "- meta.Int -> @Int; meta.Tuple -> @Tuple; @Type -> @Struct/@Enum/@Union/@Fn.\n",
+    "- json.stringifyAlloc -> std.json.Stringify.valueAlloc; zon fromSliceAlloc -> fromSlice; net.Address/tcpConnectToHost -> std.Io.net.IpAddress/connect; ascii.indexOfIgnoreCase -> findIgnoreCase.\n",
+    "- build.zig: addExecutable sem root_source_file; use b.createModule(.{.root_source_file = ...}) e .root_module. build.zig.zon exige .name (enum literal) e .fingerprint.\n\n",
+    "Ferramentas: zig_build/zig_test('file') devolvem diagnósticos JSON e, quando o erro casa uma API extinta, fichas antes->agora verificadas em 'cards' (aplique o 'after' e compile de novo). zig_search('name') procura declarações pub na lib/std; nome extinto devolve a ficha, sem ficha sugere nomes parecidos. zig_cards lista todas as fichas (com source). zig_notes('term') busca nas notas oficiais 0.15.1-0.17.0, com a versão de cada trecho. zig_langref('term') busca na referência da linguagem. zig_hover('file', 'line', 'column' base 0) dá o hover do ZLS. zig_run('file', timeout_ms padrão 7300) compila e executa com limite. zig_fmt formata no lugar. zig_doctor confere a toolchain.\n\n",
+    "Fluxo: zig_build -> aplicar 'cards' -> zig_build de novo; confirme a API nova com zig_search/zig_notes.",
+);
+
+/// Extrai o parâmetro obrigatório `file` dos argumentos da ferramenta.
+fn file_arg(args: &Value) -> Result<&str, String> {
+    args.get("file")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Parâmetro 'file' ausente ou inválido.".to_string())
+}
+
+/// Extrai e valida o parâmetro obrigatório `name` de `zig_search`
+/// (identificador Zig simples).
+fn name_arg(args: &Value) -> Result<&str, String> {
+    let name = args
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Parâmetro 'name' ausente ou inválido.".to_string())?;
+    let mut chars = name.chars();
+    let valid = match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+            chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(format!("Parâmetro 'name' deve ser um identificador Zig simples: {name:?}"));
+    }
+    Ok(name)
+}
+
+/// Extrai e valida o parâmetro obrigatório `term` de `zig_langref`
+/// (texto não vazio).
+fn term_arg(args: &Value) -> Result<&str, String> {
+    let term = args
+        .get("term")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Parâmetro 'term' ausente ou inválido.".to_string())?;
+    if term.trim().is_empty() {
+        return Err("Parâmetro 'term' não pode ser vazio.".to_string());
+    }
+    Ok(term)
+}
+
+/// Extrai e valida um parâmetro de posição (`line`/`column`) de `zig_hover`:
+/// inteiro >= 0 que caiba em u32.
+fn position_arg(args: &Value, name: &str) -> Result<u32, String> {
+    let n = args
+        .get(name)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("Parâmetro '{name}' ausente ou inválido (esperado inteiro >= 0)."))?;
+    u32::try_from(n).map_err(|_| format!("Parâmetro '{name}' grande demais."))
+}
+
+/// Valida `timeout_ms` (opcional) de `zig_run`.
+fn timeout_ms(args: &Value) -> Result<u64, String> {
+    let value = match args.get("timeout_ms") {
+        None => return Ok(DEFAULT_TIMEOUT_MS),
+        Some(v) => v,
+    };
+    let n = value
+        .as_u64()
+        .ok_or_else(|| "Parâmetro 'timeout_ms' deve ser um inteiro positivo.".to_string())?;
+    if n == 0 || n > MAX_TIMEOUT_MS {
+        return Err(format!("Parâmetro 'timeout_ms' fora do intervalo 1..={MAX_TIMEOUT_MS}."));
+    }
+    Ok(n)
+}
+
+/// Ferramentas `zig_build` / `zig_test`: diagnósticos como JSON no texto;
+/// quando a falha casa uma ficha de migração, o JSON traz também `cards`.
+fn run_tool(mode: Mode, file: &str) -> Value {
+    let tc = Toolchain::from_env();
+    if let Some(msg) = tc.missing_report() {
+        return tool_result(msg, true);
+    }
+    match runner::execute(mode, &tc, file) {
+        Ok(outcome) => {
+            let cards = if outcome.success {
+                Vec::new()
+            } else {
+                cards::matching_cards(&outcome.diagnostics)
+            };
+            let payload = if cards.is_empty() {
+                json!(outcome.diagnostics)
+            } else {
+                json!({ "diagnostics": outcome.diagnostics, "cards": cards })
+            };
+            match serde_json::to_string_pretty(&payload) {
+                Ok(json) => tool_result(json, !outcome.success),
+                Err(e) => tool_result(format!("Falha ao serializar diagnósticos: {e}"), true),
+            }
+        }
+        Err(RunError::FileNotFound(arg)) => {
+            tool_result(format!("Arquivo não encontrado: {arg}"), true)
+        }
+        Err(RunError::Io(msg)) => tool_result(msg, true),
+    }
+}
+
+/// Ferramenta `zig_fmt`: {changed, diagnostics} como texto JSON.
+fn fmt_tool(file: &str) -> Value {
+    let tc = Toolchain::from_env();
+    if let Some(msg) = tc.missing_report() {
+        return tool_result(msg, true);
+    }
+    match runner::fmt(&tc, file) {
+        Ok(outcome) => {
+            let payload = json!({
+                "changed": outcome.changed,
+                "diagnostics": outcome.diagnostics,
+            });
+            match serde_json::to_string_pretty(&payload) {
+                Ok(text) => tool_result(text, !outcome.success),
+                Err(e) => tool_result(format!("Falha ao serializar resultado: {e}"), true),
+            }
+        }
+        Err(RunError::FileNotFound(arg)) => {
+            tool_result(format!("Arquivo não encontrado: {arg}"), true)
+        }
+        Err(RunError::Io(msg)) => tool_result(msg, true),
+    }
+}
+
+/// Ferramenta `zig_run`: saída capturada como texto JSON; isError marca
+/// erro de compilação, exit code != 0 ou tempo limite estourado.
+fn run_exe_tool(file: &str, timeout: Duration) -> Value {
+    let tc = Toolchain::from_env();
+    if let Some(msg) = tc.missing_report() {
+        return tool_result(msg, true);
+    }
+    match runner::run_exe(&tc, file, timeout) {
+        Ok(RunExeOutcome::CompileFailed(outcome)) => {
+            // Mesmo formato do caso executado: exit_code null (não rodou)
+            // e os erros de compilação em diagnostics.
+            let payload = json!({
+                "exit_code": Value::Null,
+                "timed_out": false,
+                "stdout": "",
+                "stderr": outcome.stderr,
+                "diagnostics": outcome.diagnostics,
+            });
+            match serde_json::to_string_pretty(&payload) {
+                Ok(text) => tool_result(text, true),
+                Err(e) => tool_result(format!("Falha ao serializar diagnósticos: {e}"), true),
+            }
+        }
+        Ok(RunExeOutcome::Executed(report)) => {
+            let is_error = report.timed_out || report.exit_code != Some(0);
+            let payload = json!({
+                "exit_code": report.exit_code,
+                "timed_out": report.timed_out,
+                "stdout": report.stdout,
+                "stderr": report.stderr,
+                "diagnostics": [],
+            });
+            match serde_json::to_string_pretty(&payload) {
+                Ok(text) => tool_result(text, is_error),
+                Err(e) => tool_result(format!("Falha ao serializar resultado: {e}"), true),
+            }
+        }
+        Err(RunError::FileNotFound(arg)) => {
+            tool_result(format!("Arquivo não encontrado: {arg}"), true)
+        }
+        Err(RunError::Io(msg)) => tool_result(msg, true),
+    }
+}
+
+/// Ferramenta `zig_search`: ocorrências na lib/std como texto JSON;
+/// nome extinto devolve a ficha correspondente, sem ficha devolve nomes
+/// parecidos. Lista vazia não é erro; toolchain ou lib/std ausentes são.
+fn search_tool(name: &str) -> Value {
+    let tc = Toolchain::from_env();
+    if let Some(msg) = tc.missing_report() {
+        return tool_result(msg, true);
+    }
+    match search::search(&tc, name) {
+        Ok(outcome) => {
+            let payload = json!({
+                "matches": outcome.matches,
+                "truncated": outcome.truncated,
+                "cards": outcome.cards,
+                "suggestions": outcome.suggestions,
+            });
+            match serde_json::to_string_pretty(&payload) {
+                Ok(text) => tool_result(text, false),
+                Err(e) => tool_result(format!("Falha ao serializar resultado: {e}"), true),
+            }
+        }
+        Err(SearchError::StdLibNotFound(path)) => tool_result(
+            format!("Biblioteca padrão não encontrada em {path}."),
+            true,
+        ),
+        Err(SearchError::Io(msg)) => tool_result(msg, true),
+    }
+}
+
+/// Ferramenta `zig_langref`: trechos da referência da linguagem em texto
+/// puro. Nenhum trecho não é erro; toolchain ou doc ausentes são.
+fn langref_tool(term: &str) -> Value {
+    let tc = Toolchain::from_env();
+    if let Some(msg) = tc.missing_report() {
+        return tool_result(msg, true);
+    }
+    match langref::search(&tc, term) {
+        Ok(outcome) => tool_result(langref::format_excerpts(term, &outcome), false),
+        Err(LangrefError::DocNotFound(path)) => tool_result(
+            format!("Referência da linguagem não encontrada em {path}."),
+            true,
+        ),
+        Err(LangrefError::Io(msg)) => tool_result(msg, true),
+    }
+}
+
+/// Ferramenta `zig_cards`: fichas de migração como texto JSON.
+/// Dados estáticos: não precisa da toolchain.
+fn cards_tool() -> Value {
+    match serde_json::to_string_pretty(cards::CARDS) {
+        Ok(text) => tool_result(text, false),
+        Err(e) => tool_result(format!("Falha ao serializar fichas: {e}"), true),
+    }
+}
+
+/// Ferramenta `zig_notes`: trechos das notas de versão em texto puro,
+/// cada um com a versão de origem. Nenhum trecho não é erro; as notas são
+/// embutidas, então não precisa da toolchain.
+fn notes_tool(term: &str) -> Value {
+    let outcome = notes::find_term(term);
+    tool_result(notes::format_excerpts(term, &outcome), false)
+}
+
+/// Ferramenta `zig_hover`: texto do hover do ZLS na posição dada.
+fn hover_tool(file: &str, line: u32, column: u32) -> Value {
+    let tc = Toolchain::from_env();
+    if let Some(msg) = tc.missing_report() {
+        return tool_result(msg, true);
+    }
+    match lsp::hover(&tc, file, line, column) {
+        Ok(text) => tool_result(text, false),
+        Err(e) => tool_result(e.to_string(), true),
+    }
+}
+
+/// Despacha `tools/call`. `Err` vira erro de protocolo -32602 (params inválidos).
+fn call_tool(params: &Value) -> Result<Value, String> {
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Parâmetro 'name' ausente ou inválido.".to_string())?;
+    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    match name {
+        "zig_doctor" => Ok(doctor_tool()),
+        "zig_build" | "zig_test" => {
+            let mode = if name == "zig_build" { Mode::Build } else { Mode::Test };
+            Ok(run_tool(mode, file_arg(&args)?))
+        }
+        "zig_fmt" => Ok(fmt_tool(file_arg(&args)?)),
+        "zig_run" => {
+            let file = file_arg(&args)?;
+            let ms = timeout_ms(&args)?;
+            Ok(run_exe_tool(file, Duration::from_millis(ms)))
+        }
+        "zig_search" => Ok(search_tool(name_arg(&args)?)),
+        "zig_langref" => Ok(langref_tool(term_arg(&args)?)),
+        "zig_cards" => Ok(cards_tool()),
+        "zig_notes" => Ok(notes_tool(term_arg(&args)?)),
+        "zig_hover" => {
+            let file = file_arg(&args)?;
+            let line = position_arg(&args, "line")?;
+            let column = position_arg(&args, "column")?;
+            Ok(hover_tool(file, line, column))
+        }
+        other => Err(format!("Ferramenta desconhecida: {other}")),
+    }
+}
+
+/// Tratamento de uma mensagem JSON-RPC. `None` = nenhuma resposta
+/// (notificações nunca recebem resposta).
+fn handle_message(msg: &Value) -> Option<Value> {
+    let obj = match msg.as_object() {
+        Some(obj) => obj,
+        None => {
+            return Some(error_response(
+                Value::Null,
+                -32600,
+                "Requisição inválida: esperava um objeto JSON-RPC.",
+            ));
+        }
+    };
+    let id = obj.get("id").cloned();
+    let method = match obj.get("method").and_then(Value::as_str) {
+        Some(method) => method,
+        None => {
+            return id.map(|id| {
+                error_response(id, -32600, "Requisição inválida: campo 'method' ausente.")
+            });
+        }
+    };
+    // Sem id é notificação (ex.: notifications/initialized): sem resposta.
+    let id = id?;
+    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+    match method {
+        "initialize" => {
+            let version = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(PROTOCOL_VERSION);
+            Some(result_response(
+                id,
+                json!({
+                    "protocolVersion": version,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "anvil-zig", "version": env!("CARGO_PKG_VERSION")},
+                    "instructions": INSTRUCTIONS
+                }),
+            ))
+        }
+        "ping" => Some(result_response(id, json!({}))),
+        "tools/list" => Some(result_response(id, json!({"tools": tool_definitions()}))),
+        "tools/call" => Some(match call_tool(&params) {
+            Ok(result) => result_response(id, result),
+            Err(msg) => error_response(id, -32602, &msg),
+        }),
+        other => Some(error_response(id, -32601, &format!("Método desconhecido: {other}"))),
+    }
+}
+
+/// Tratamento de uma linha do stdin: parse + despacho, resposta em uma linha.
+fn handle_line(line: &str) -> Option<String> {
+    match serde_json::from_str::<Value>(line) {
+        Ok(msg) => handle_message(&msg).map(|v| v.to_string()),
+        Err(e) => Some(
+            error_response(Value::Null, -32700, &format!("JSON inválido: {e}")).to_string(),
+        ),
+    }
+}
+
+/// Ponto de entrada do comando `mcp`: lê linhas do stdin até EOF.
+pub fn serve() -> ExitCode {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    for line in stdin.lock().lines() {
+        let line = match line {
+            Ok(line) => line,
+            Err(_) => break,
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(resp) = handle_line(&line) {
+            if writeln!(out, "{resp}").is_err() || out.flush().is_err() {
+                break;
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn handle(line: &str) -> Option<Value> {
+        handle_line(line).map(|s| serde_json::from_str(&s).unwrap())
+    }
+
+    #[test]
+    fn initialize_returns_server_info_and_capabilities() {
+        let req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"teste","version":"0"}}}"#;
+        let resp = handle(req).unwrap();
+        assert_eq!(resp["jsonrpc"], "2.0");
+        assert_eq!(resp["id"], 1);
+        assert_eq!(resp["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(resp["result"]["serverInfo"]["name"], "anvil-zig");
+        assert!(resp["result"]["capabilities"]["tools"].is_object());
+    }
+
+    #[test]
+    fn tools_list_exposes_ten_tools_with_schemas() {
+        let req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+        let resp = handle(req).unwrap();
+        let tools = resp["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            vec!["zig_doctor", "zig_build", "zig_test", "zig_fmt", "zig_run", "zig_search", "zig_langref", "zig_cards", "zig_notes", "zig_hover"]
+        );
+        for t in tools {
+            assert_eq!(t["inputSchema"]["type"], "object");
+        }
+        let build = &tools[1];
+        assert_eq!(build["inputSchema"]["required"][0], "file");
+        assert_eq!(build["inputSchema"]["properties"]["file"]["type"], "string");
+        let run = &tools[4]["inputSchema"];
+        assert_eq!(run["required"], json!(["file"]));
+        assert_eq!(run["properties"]["timeout_ms"]["type"], "integer");
+        assert_eq!(run["properties"]["timeout_ms"]["maximum"], json!(MAX_TIMEOUT_MS));
+        let search = &tools[5]["inputSchema"];
+        assert_eq!(search["required"], json!(["name"]));
+        assert_eq!(search["properties"]["name"]["type"], "string");
+        let langref = &tools[6]["inputSchema"];
+        assert_eq!(langref["required"], json!(["term"]));
+        assert_eq!(langref["properties"]["term"]["type"], "string");
+    }
+
+    #[test]
+    fn term_arg_exige_texto_nao_vazio() {
+        assert_eq!(term_arg(&json!({"term": "comptime"})).unwrap(), "comptime");
+        assert_eq!(term_arg(&json!({"term": "error union"})).unwrap(), "error union");
+        assert!(term_arg(&json!({})).is_err());
+        assert!(term_arg(&json!({"term": 42})).is_err());
+        assert!(term_arg(&json!({"term": "   "})).is_err());
+    }
+
+    #[test]
+    fn position_arg_exige_inteiro_nao_negativo() {
+        assert_eq!(position_arg(&json!({"line": 0}), "line").unwrap(), 0);
+        assert_eq!(position_arg(&json!({"column": 7}), "column").unwrap(), 7);
+        assert!(position_arg(&json!({}), "line").is_err());
+        assert!(position_arg(&json!({"line": -1}), "line").is_err());
+        assert!(position_arg(&json!({"line": 1.5}), "line").is_err());
+        assert!(position_arg(&json!({"line": "2"}), "line").is_err());
+        assert!(position_arg(&json!({"line": u64::MAX}), "line").is_err());
+    }
+
+    #[test]
+    fn timeout_padrao_e_7300_ms() {
+        assert_eq!(DEFAULT_TIMEOUT_MS, 7_300);
+    }
+
+    #[test]
+    fn notifications_get_no_response() {
+        let req = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        assert!(handle(req).is_none());
+    }
+
+    #[test]
+    fn unknown_method_returns_32601() {
+        let req = r#"{"jsonrpc":"2.0","id":9,"method":"nao/existe"}"#;
+        let resp = handle(req).unwrap();
+        assert_eq!(resp["error"]["code"], -32601);
+        assert_eq!(resp["id"], 9);
+    }
+
+    #[test]
+    fn invalid_json_returns_32700_with_null_id() {
+        let resp = handle("isso não é JSON").unwrap();
+        assert_eq!(resp["error"]["code"], -32700);
+        assert!(resp["id"].is_null());
+    }
+
+    #[test]
+    fn non_object_returns_32600() {
+        let resp = handle("[1,2,3]").unwrap();
+        assert_eq!(resp["error"]["code"], -32600);
+    }
+
+    #[test]
+    fn tools_call_unknown_tool_returns_32602() {
+        let req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nao_existe","arguments":{}}}"#;
+        let resp = handle(req).unwrap();
+        assert_eq!(resp["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn tools_call_without_file_returns_32602() {
+        let req = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"zig_build","arguments":{}}}"#;
+        let resp = handle(req).unwrap();
+        assert_eq!(resp["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn tools_call_zig_fmt_without_file_returns_32602() {
+        let req = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"zig_fmt","arguments":{}}}"#;
+        let resp = handle(req).unwrap();
+        assert_eq!(resp["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn tools_call_zig_run_without_file_returns_32602() {
+        let req = r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"zig_run","arguments":{}}}"#;
+        let resp = handle(req).unwrap();
+        assert_eq!(resp["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn zig_run_invalid_timeout_returns_32602() {
+        for bad in [json!(0), json!(-1), json!("abc"), json!(MAX_TIMEOUT_MS + 1), json!(null)] {
+            let req = json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {"name": "zig_run", "arguments": {"file": "x.zig", "timeout_ms": bad}}
+            });
+            let resp = handle(&req.to_string()).unwrap();
+            assert_eq!(resp["error"]["code"], -32602, "timeout_ms={bad}");
+            assert!(
+                resp["error"]["message"].as_str().unwrap().contains("timeout_ms"),
+                "{}",
+                resp["error"]["message"]
+            );
+        }
+    }
+
+    #[test]
+    fn instructions_cabem_em_2500_caracteres_e_guiam_a_migracao() {
+        let len = INSTRUCTIONS.chars().count();
+        assert!(len <= 2500, "instructions com {len} caracteres (teto 2500)");
+        assert!(len > 500, "guia curto demais: {len}");
+        for tool in [
+            "zig_doctor", "zig_build", "zig_test", "zig_fmt", "zig_run",
+            "zig_search", "zig_langref", "zig_cards", "zig_notes", "zig_hover",
+        ] {
+            assert!(INSTRUCTIONS.contains(tool), "falta citar {tool}");
+        }
+        // Os tropeços centrais da migração estão no guia.
+        assert!(INSTRUCTIONS.contains("Writergate"));
+        assert!(INSTRUCTIONS.contains("DebugAllocator"));
+        assert!(INSTRUCTIONS.contains("fingerprint"));
+        assert!(INSTRUCTIONS.contains("@Type"));
+        // O initialize devolve exatamente o guia.
+        let req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        let resp = handle(req).unwrap();
+        assert_eq!(resp["result"]["instructions"], INSTRUCTIONS);
+    }
+
+    #[test]
+    fn tools_call_zig_search_sem_name_ou_invalido_retorna_32602() {
+        for args in [json!({}), json!({"name": ""}), json!({"name": "a.b"}), json!({"name": "1x"}), json!({"name": 42})] {
+            let req = json!({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": {"name": "zig_search", "arguments": args}
+            });
+            let resp = handle(&req.to_string()).unwrap();
+            assert_eq!(resp["error"]["code"], -32602, "args={args}");
+            assert!(resp["error"]["message"].as_str().unwrap().contains("name"));
+        }
+    }
+
+    #[test]
+    fn name_arg_aceita_identificadores_validos() {
+        assert_eq!(name_arg(&json!({"name": "ArrayList"})).unwrap(), "ArrayList");
+        assert_eq!(name_arg(&json!({"name": "_foo9"})).unwrap(), "_foo9");
+        assert!(name_arg(&json!({"name": "a-b"})).is_err());
+        assert!(name_arg(&json!({})).is_err());
+    }
+
+    #[test]
+    fn timeout_ms_defaults_and_accepts_valid_values() {
+        assert_eq!(timeout_ms(&json!({})).unwrap(), DEFAULT_TIMEOUT_MS);
+        assert_eq!(timeout_ms(&json!({"timeout_ms": 1})).unwrap(), 1);
+        assert_eq!(
+            timeout_ms(&json!({"timeout_ms": MAX_TIMEOUT_MS})).unwrap(),
+            MAX_TIMEOUT_MS
+        );
+    }
+
+    #[test]
+    fn ping_returns_empty_result() {
+        let req = r#"{"jsonrpc":"2.0","id":"p1","method":"ping"}"#;
+        let resp = handle(req).unwrap();
+        assert_eq!(resp["id"], "p1");
+        assert_eq!(resp["result"], json!({}));
+    }
+}

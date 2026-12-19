@@ -1,0 +1,604 @@
+//! Ferramenta `zig_search` e comando `search`: procura declarações `pub`
+//! pelo nome exato na biblioteca padrão do Zig instalado (`<zig>/lib/std`)
+//! e devolve arquivo, linha, assinatura e comentário de doc (`///`) de
+//! cada ocorrência.
+//!
+//! Quando o nome não existe mais na `lib/std` (nome extinto), devolve a
+//! ficha de migração correspondente em `cards`; sem ficha, sugere nomes
+//! parecidos da `lib/std` em `suggestions`.
+//!
+//! A busca é textual, linha a linha: reconhece `pub fn`, `pub inline fn`,
+//! `pub const` e `pub var` (inclusive aninhados em contêineres). A assinatura
+//! vai do `pub` até o `{` do corpo (excluído) ou o `;` final (incluído),
+//! juntando continuações em até `MAX_SIGNATURE_LINES` linhas.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use serde::Serialize;
+
+use crate::cards::{self, Card};
+use crate::toolchain::Toolchain;
+
+/// Teto de ocorrências devolvidas, para não inundar o cliente MCP.
+pub const MAX_MATCHES: usize = 50;
+/// Teto de nomes parecidos sugeridos quando não há ficha.
+pub const MAX_SUGGESTIONS: usize = 10;
+/// Máximo de linhas unidas ao montar uma assinatura multilinha.
+const MAX_SIGNATURE_LINES: usize = 10;
+
+/// Uma declaração encontrada na biblioteca padrão.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Match {
+    /// Caminho absoluto do arquivo .zig.
+    pub file: String,
+    /// Linha da declaração (1-based).
+    pub line: usize,
+    /// Assinatura sem o corpo, com espaços normalizados.
+    pub signature: String,
+    /// Comentário de doc (`///`) imediatamente acima, ou `null`.
+    pub doc: Option<String>,
+}
+
+/// Resultado da busca: ocorrências (até `MAX_MATCHES`) e sinal de corte.
+/// Sem ocorrências, pode trazer a ficha do nome extinto (`cards`) ou
+/// nomes parecidos da lib/std (`suggestions`).
+#[derive(Debug)]
+pub struct SearchOutcome {
+    pub matches: Vec<Match>,
+    pub truncated: bool,
+    pub cards: Vec<&'static Card>,
+    pub suggestions: Vec<String>,
+}
+
+/// Erros que impedem a busca.
+#[derive(Debug)]
+pub enum SearchError {
+    /// A pasta `lib/std` não existe ao lado do binário do Zig.
+    StdLibNotFound(String),
+    /// Falha de I/O ao percorrer ou ler os fontes.
+    Io(String),
+}
+
+/// Pasta da biblioteca padrão, relativa ao binário do Zig.
+fn std_lib_dir(tc: &Toolchain) -> PathBuf {
+    tc.zig
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("lib")
+        .join("std")
+}
+
+/// Coleta recursivamente os arquivos .zig, em ordem determinística.
+fn collect_zig_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            collect_zig_files(&path, out)?;
+        } else if ft.is_file() && path.extension().is_some_and(|e| e == "zig") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Nome da declaração `pub` nesta linha, se houver. Aceita os prefixos
+/// `inline`, `extern` e `export` antes de `fn`, além de `const` e `var`.
+fn pub_decl_name(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix("pub ")?;
+    let rest = rest.trim_start();
+    let rest = ["inline ", "extern ", "export "]
+        .iter()
+        .fold(rest, |r, p| r.strip_prefix(p).unwrap_or(r));
+    for kw in ["fn ", "const ", "var "] {
+        if let Some(r) = rest.strip_prefix(kw) {
+            let end = r
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(r.len());
+            if end > 0 {
+                return Some(&r[..end]);
+            }
+        }
+    }
+    None
+}
+
+/// Avança `chars` até o fechamento de um literal ('...' ou "..."),
+/// consumindo a abertura; devolve o trecho consumido (com aspas).
+fn take_literal(chars: &mut std::str::CharIndices<'_>, quote: char, start: usize) -> usize {
+    let mut end = start + 1;
+    while let Some((i, c)) = chars.next() {
+        end = i + c.len_utf8();
+        if c == '\\' {
+            if let Some((j, esc)) = chars.next() {
+                end = j + esc.len_utf8();
+            }
+        } else if c == quote {
+            break;
+        }
+    }
+    end
+}
+
+/// Monta a assinatura a partir da linha `start`: une até
+/// `MAX_SIGNATURE_LINES` linhas e para no `{` do corpo (fora de parênteses
+/// e de literais) ou no `;` final. Comentários `//` são descartados.
+fn signature_from(lines: &[&str], start: usize) -> String {
+    let mut sig = String::new();
+    let mut paren: i32 = 0;
+    let mut brace: i32 = 0;
+    for raw in lines.iter().skip(start).take(MAX_SIGNATURE_LINES) {
+        let t = raw.trim();
+        let mut chars = t.char_indices();
+        let mut cut: Option<usize> = None;
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '\'' | '"' => {
+                    take_literal(&mut chars, c, i);
+                }
+                '/' if t[i..].starts_with("//") => {
+                    cut = Some(i);
+                    break;
+                }
+                '(' | '[' => paren += 1,
+                ')' | ']' => paren -= 1,
+                '{' if paren == 0 && brace == 0 => {
+                    cut = Some(i);
+                    break;
+                }
+                '{' => brace += 1,
+                '}' => brace -= 1,
+                ';' if paren == 0 && brace == 0 => {
+                    cut = Some(i + 1); // inclui o ';'
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let piece = match cut {
+            Some(i) => &t[..i],
+            None => t,
+        };
+        if !sig.is_empty() && !piece.is_empty() {
+            sig.push(' ');
+        }
+        sig.push_str(piece);
+        if cut.is_some() {
+            break;
+        }
+    }
+    sig.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Busca o nome exato em um fonte já lido (função pura, testável sem disco).
+fn find_in_source(source: &str, name: &str, file: &str) -> Vec<Match> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut matches = Vec::new();
+    let mut doc: Vec<String> = Vec::new();
+    for (i, raw) in lines.iter().enumerate() {
+        let t = raw.trim_start();
+        if let Some(rest) = t.strip_prefix("///") {
+            doc.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+            continue;
+        }
+        if pub_decl_name(t) == Some(name) {
+            matches.push(Match {
+                file: file.to_string(),
+                line: i + 1,
+                signature: signature_from(&lines, i),
+                doc: if doc.is_empty() { None } else { Some(doc.join("\n")) },
+            });
+        }
+        // Doc só vale para a declaração imediatamente abaixo (contígua).
+        doc.clear();
+    }
+    matches
+}
+
+/// Procura declarações `pub` com o nome exato em toda a `lib/std` do Zig.
+pub fn search_std(tc: &Toolchain, name: &str) -> Result<SearchOutcome, SearchError> {
+    let dir = std_lib_dir(tc);
+    if !dir.is_dir() {
+        return Err(SearchError::StdLibNotFound(dir.display().to_string()));
+    }
+    let mut files = Vec::new();
+    collect_zig_files(&dir, &mut files)
+        .map_err(|e| SearchError::Io(format!("Falha ao percorrer {}: {e}", dir.display())))?;
+    files.sort();
+
+    let mut matches = Vec::new();
+    for path in files {
+        let bytes = std::fs::read(&path)
+            .map_err(|e| SearchError::Io(format!("Falha ao ler {}: {e}", path.display())))?;
+        let source = String::from_utf8_lossy(&bytes);
+        matches.extend(find_in_source(&source, name, &path.display().to_string()));
+    }
+    let truncated = matches.len() > MAX_MATCHES;
+    matches.truncate(MAX_MATCHES);
+    Ok(SearchOutcome {
+        matches,
+        truncated,
+        cards: Vec::new(),
+        suggestions: Vec::new(),
+    })
+}
+
+/// Nomes extintos (removidos/renomeados até o Zig 0.17.1) e a ficha que
+/// documenta a migração. Só entram nomes que de fato não existem mais
+/// como declaração `pub` na lib/std.
+pub const EXTINCT: &[(&str, &str)] = &[
+    ("argsAlloc", "process-args"),
+    ("argsFree", "process-args"),
+    ("GeneralPurposeAllocator", "heap-gpa"),
+    ("StringArrayHashMap", "array-hash-map"),
+    ("AutoArrayHashMap", "array-hash-map"),
+    ("BoundedArray", "arraylist-bounded"),
+    ("indexOfIgnoreCase", "ascii-find"),
+    ("indexOfIgnoreCasePos", "ascii-find"),
+    ("bufferedReader", "buffered-reader"),
+    ("bufferedWriter", "fs-file-write"),
+    ("fixedBufferStream", "fixed-buffer-stream"),
+    ("makePath", "fs-makepath"),
+    ("stackFallback", "heap-stack-fallback"),
+    ("ThreadSafeAllocator", "heap-threadsafe"),
+    ("stringifyAlloc", "json-stringify"),
+    ("tcpConnectToHost", "net-connect"),
+    ("Address", "net-listen"),
+    ("getCwd", "process-cwd-path"),
+    ("getCwdAlloc", "process-cwd-path"),
+    ("getEnvVarOwned", "process-env"),
+    ("getEnvMap", "process-env"),
+    ("getStdIn", "stdin-read"),
+    ("getStdOut", "stdout-print"),
+    ("getStdErr", "stdout-print"),
+    ("WaitGroup", "thread-pool"),
+    ("milliTimestamp", "time-timestamp"),
+    ("fromSliceAlloc", "zon-parse"),
+    ("root_source_file", "build-root-module"),
+    ("@Type", "type-reify"),
+];
+
+/// Ficha do nome extinto, se houver. Nomes simples (`argsAlloc`) ou
+/// qualificados (`std.process.argsAlloc`, `std.Thread.Mutex`): o último
+/// segmento é comparado com a tabela, e caminhos conhecidamente extintos
+/// são conferidos por inteiro.
+pub fn extinct_card(name: &str) -> Option<&'static Card> {
+    let id = EXTINCT.iter().find(|(n, _)| *n == name).map(|(_, id)| *id);
+    let id = id.or_else(|| {
+        // Caminhos qualificados extintos: o nome simples pode até existir
+        // em outro lugar (ex.: Mutex, Pool, Timer, Int, Tuple, sleep, run).
+        let qualified: &[(&str, &str)] = &[
+            ("std.fs.cwd", "fs-cwd"),
+            ("fs.cwd", "fs-cwd"),
+            ("std.Thread.sleep", "thread-sleep"),
+            ("Thread.sleep", "thread-sleep"),
+            ("std.process.Child.run", "child-run"),
+            ("process.Child.run", "child-run"),
+            ("Child.run", "child-run"),
+            ("std.process.Child.init", "child-spawn"),
+            ("process.Child.init", "child-spawn"),
+            ("Child.init", "child-spawn"),
+            ("std.Thread.Mutex", "thread-mutex"),
+            ("Thread.Mutex", "thread-mutex"),
+            ("std.Thread.Pool", "thread-pool"),
+            ("Thread.Pool", "thread-pool"),
+            ("std.time.Timer", "time-timer"),
+            ("time.Timer", "time-timer"),
+            ("std.time.timestamp", "time-timestamp"),
+            ("time.timestamp", "time-timestamp"),
+            ("std.meta.Int", "type-int"),
+            ("meta.Int", "type-int"),
+            ("std.meta.Tuple", "type-tuple"),
+            ("meta.Tuple", "type-tuple"),
+            ("std.net.Address", "net-listen"),
+            ("net.Address", "net-listen"),
+            ("std.net.Address.parseIp", "net-listen"),
+            ("std.zon.parse.fromSliceAlloc", "zon-parse"),
+        ];
+        qualified.iter().find(|(n, _)| *n == name).map(|(_, id)| *id)
+    });
+    // Nome qualificado cujo último segmento é um nome extinto conhecido
+    // (ex.: std.process.argsAlloc -> argsAlloc).
+    let id = id.or_else(|| {
+        let last = name.rsplit('.').next().unwrap_or(name);
+        EXTINCT.iter().find(|(n, _)| *n == last).map(|(_, id)| *id)
+    });
+    let id = id?;
+    cards::CARDS.iter().find(|c| c.id == id)
+}
+
+/// Distância de edição (Levenshtein) entre dois nomes, em bytes ASCII.
+fn edit_distance(a: &[u8], b: &[u8]) -> usize {
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+/// Nomes parecidos com `query`, ordenados por proximidade (distância de
+/// edição, depois alfabético). Aceita distância <= max(2, len/3) ou
+/// contenção de substring (mínimo 3 caracteres). Função pura.
+pub fn suggest_names(names: &[String], query: &str) -> Vec<String> {
+    let q = query.to_ascii_lowercase();
+    let threshold = 2.max(q.len() / 3);
+    let mut scored: Vec<(usize, &String)> = names
+        .iter()
+        .filter_map(|n| {
+            let l = n.to_ascii_lowercase();
+            let d = edit_distance(q.as_bytes(), l.as_bytes());
+            let substring = q.len() >= 3 && (l.contains(&q) || q.contains(&l));
+            if d <= threshold || substring {
+                Some((d, n))
+            } else {
+                None
+            }
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    scored.truncate(MAX_SUGGESTIONS);
+    scored.into_iter().map(|(_, n)| n.clone()).collect()
+}
+
+/// Coleta todos os nomes de declarações `pub` da lib/std (únicos, ordenados).
+fn collect_pub_names(tc: &Toolchain) -> Result<Vec<String>, SearchError> {
+    let dir = std_lib_dir(tc);
+    if !dir.is_dir() {
+        return Err(SearchError::StdLibNotFound(dir.display().to_string()));
+    }
+    let mut files = Vec::new();
+    collect_zig_files(&dir, &mut files)
+        .map_err(|e| SearchError::Io(format!("Falha ao percorrer {}: {e}", dir.display())))?;
+    files.sort();
+    let mut names: Vec<String> = Vec::new();
+    for path in files {
+        let bytes = std::fs::read(&path)
+            .map_err(|e| SearchError::Io(format!("Falha ao ler {}: {e}", path.display())))?;
+        let source = String::from_utf8_lossy(&bytes);
+        for line in source.lines() {
+            if let Some(name) = pub_decl_name(line.trim_start()) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+/// Busca completa: nome exato na lib/std; sem ocorrências, ficha do nome
+/// extinto; sem ficha, nomes parecidos da lib/std.
+pub fn search(tc: &Toolchain, name: &str) -> Result<SearchOutcome, SearchError> {
+    let mut outcome = search_std(tc, name)?;
+    if outcome.matches.is_empty() {
+        if let Some(card) = extinct_card(name) {
+            outcome.cards.push(card);
+        } else {
+            let names = collect_pub_names(tc)?;
+            outcome.suggestions = suggest_names(&names, name);
+        }
+    }
+    Ok(outcome)
+}
+
+/// Ponto de entrada do comando `search` no CLI: imprime o JSON
+/// `{"matches", "truncated", "cards", "suggestions"}` em stdout;
+/// lista vazia também é sucesso.
+pub fn run(name: &str) -> ExitCode {
+    let tc = match Toolchain::require() {
+        Ok(tc) => tc,
+        Err(code) => return code,
+    };
+    let outcome = match search(&tc, name) {
+        Ok(outcome) => outcome,
+        Err(SearchError::StdLibNotFound(dir)) => {
+            eprintln!("Biblioteca padrão do Zig não encontrada: {dir}");
+            return ExitCode::FAILURE;
+        }
+        Err(SearchError::Io(msg)) => {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let payload = serde_json::json!({
+        "matches": outcome.matches,
+        "truncated": outcome.truncated,
+        "cards": outcome.cards,
+        "suggestions": outcome.suggestions,
+    });
+    match serde_json::to_string_pretty(&payload) {
+        Ok(json) => println!("{json}"),
+        Err(e) => {
+            eprintln!("Falha ao serializar resultado: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pub_decl_name_reconhece_formas_comuns() {
+        assert_eq!(pub_decl_name("pub fn ArrayList(comptime T: type) type {"), Some("ArrayList"));
+        assert_eq!(pub_decl_name("pub const Foo = struct {"), Some("Foo"));
+        assert_eq!(pub_decl_name("pub var counter: u32 = 0;"), Some("counter"));
+        assert_eq!(pub_decl_name("pub inline fn writeAll(self: T) !void {"), Some("writeAll"));
+        assert_eq!(pub_decl_name("pub extern fn puts(s: [*:0]const u8) c_int;"), Some("puts"));
+        assert_eq!(pub_decl_name("const Foo = struct {"), None);
+        assert_eq!(pub_decl_name("fn foo() void {}"), None);
+        assert_eq!(pub_decl_name("pub const"), None);
+        assert_eq!(pub_decl_name("// pub fn foo() void {}"), None);
+    }
+
+    #[test]
+    fn assinatura_para_no_corpo_e_inclui_ponto_e_virgula() {
+        let src = concat!(
+            "pub fn ArrayList(comptime T: type) type {\n",
+            "    return X;\n",
+            "}\n",
+            "pub const Alias = @import(\"x.zig\").Thing;\n",
+        );
+        let lines: Vec<&str> = src.lines().collect();
+        assert_eq!(signature_from(&lines, 0), "pub fn ArrayList(comptime T: type) type");
+        assert_eq!(signature_from(&lines, 3), "pub const Alias = @import(\"x.zig\").Thing;");
+    }
+
+    #[test]
+    fn assinatura_multilinha_e_parametro_struct_anonimo() {
+        let src = concat!(
+            "pub fn init(\n",
+            "    allocator: Allocator,\n",
+            "    opts: struct { cap: usize = 0 },\n",
+            ") !Self {\n",
+            "    return .{};\n",
+            "}\n",
+        );
+        let lines: Vec<&str> = src.lines().collect();
+        assert_eq!(
+            signature_from(&lines, 0),
+            "pub fn init( allocator: Allocator, opts: struct { cap: usize = 0 }, ) !Self"
+        );
+    }
+
+    #[test]
+    fn find_in_source_captura_doc_linha_e_assinatura() {
+        let src = concat!(
+            "/// A contiguous, growable list.\n",
+            "///\n",
+            "/// Use `empty` to start.\n",
+            "pub fn ArrayList(comptime T: type) type {\n",
+            "    return X;\n",
+            "}\n",
+            "\n",
+            "pub const ArrayListUnmanaged = ArrayList;\n",
+        );
+        let m = find_in_source(src, "ArrayList", "/std/std.zig");
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].file, "/std/std.zig");
+        assert_eq!(m[0].line, 4);
+        assert_eq!(m[0].signature, "pub fn ArrayList(comptime T: type) type");
+        assert_eq!(
+            m[0].doc.as_deref(),
+            Some("A contiguous, growable list.\n\nUse `empty` to start.")
+        );
+    }
+
+    #[test]
+    fn doc_nao_contiguo_nao_vaza_e_nome_exato() {
+        let src = concat!(
+            "/// doc solto\n",
+            "\n",
+            "pub const Foo = u8;\n",
+            "const Bar = u8;\n",
+            "pub const FooBar = u16;\n",
+        );
+        let m = find_in_source(src, "Foo", "x.zig");
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].line, 3);
+        assert_eq!(m[0].doc, None);
+        assert!(find_in_source(src, "Bar", "x.zig").is_empty());
+        assert!(find_in_source(src, "FooBar", "x.zig").len() == 1);
+    }
+
+    #[test]
+    fn declaracao_aninhada_em_struct_e_encontrada() {
+        let src = concat!(
+            "pub const Outer = struct {\n",
+            "    /// Inner doc.\n",
+            "    pub fn init() Outer {\n",
+            "        return .{};\n",
+            "    }\n",
+            "};\n",
+        );
+        let m = find_in_source(src, "init", "x.zig");
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].line, 3);
+        assert_eq!(m[0].signature, "pub fn init() Outer");
+        assert_eq!(m[0].doc.as_deref(), Some("Inner doc."));
+    }
+
+    #[test]
+    fn literal_com_chave_nao_encerra_assinatura() {
+        let src = "pub fn sep(c: u8 = '{') void {\n    _ = c;\n}\n";
+        let lines: Vec<&str> = src.lines().collect();
+        assert_eq!(signature_from(&lines, 0), "pub fn sep(c: u8 = '{') void");
+    }
+
+    #[test]
+    fn std_lib_dir_fica_ao_lado_do_binario() {
+        let tc = Toolchain::resolve(Some(Path::new("/tc")), Path::new("/"));
+        assert_eq!(std_lib_dir(&tc), Path::new("/tc/zig-0.17.1/lib/std"));
+    }
+
+    #[test]
+    fn search_std_sem_lib_std_devolve_erro() {
+        let tc = Toolchain::resolve(Some(Path::new("/nao-existe-anvil-search")), Path::new("/"));
+        match search_std(&tc, "ArrayList") {
+            Err(SearchError::StdLibNotFound(p)) => assert!(p.contains("lib/std")),
+            other => panic!("esperava StdLibNotFound, veio: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extinct_card_devolve_a_ficha_certa() {
+        assert_eq!(extinct_card("argsAlloc").unwrap().id, "process-args");
+        assert_eq!(extinct_card("GeneralPurposeAllocator").unwrap().id, "heap-gpa");
+        assert_eq!(extinct_card("getStdOut").unwrap().id, "stdout-print");
+        assert_eq!(extinct_card("std.process.argsAlloc").unwrap().id, "process-args");
+        assert_eq!(extinct_card("std.Thread.Mutex").unwrap().id, "thread-mutex");
+        assert_eq!(extinct_card("std.fs.cwd").unwrap().id, "fs-cwd");
+        assert_eq!(extinct_card("@Type").unwrap().id, "type-reify");
+        // Nomes vivos não têm ficha.
+        assert!(extinct_card("ArrayList").is_none());
+        assert!(extinct_card("NaoExisteAnvilZig").is_none());
+        // Toda id da tabela existe em CARDS.
+        for (_, id) in EXTINCT {
+            assert!(cards::CARDS.iter().any(|c| c.id == *id), "id órfã: {id}");
+        }
+    }
+
+    #[test]
+    fn suggest_names_ordena_por_proximidade_e_case() {
+        let names: Vec<String> = ["ArrayList", "ArrayListUnmanaged", "ArrayHashMap", "HashMap", "fs"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let s = suggest_names(&names, "ArrayLst");
+        assert_eq!(s.first().map(String::as_str), Some("ArrayList"));
+        // Substring: nome vivo que contém a consulta entra na sugestão.
+        let s = suggest_names(&names, "ArrayList");
+        assert_eq!(s.first().map(String::as_str), Some("ArrayList"));
+        assert!(s.contains(&"ArrayListUnmanaged".to_string()));
+        // Case-insensitive.
+        assert!(suggest_names(&names, "arraylist").contains(&"ArrayList".to_string()));
+        // Nada parecido: lista vazia.
+        assert!(suggest_names(&names, "NaoExisteAnvilZig").is_empty());
+    }
+
+    #[test]
+    fn suggest_names_respeita_o_teto() {
+        let names: Vec<String> = (0..30).map(|i| format!("Foo{i:02}")).collect();
+        let s = suggest_names(&names, "Foo");
+        assert_eq!(s.len(), MAX_SUGGESTIONS);
+    }
+
+    #[test]
+    fn edit_distance_basico() {
+        assert_eq!(edit_distance(b"", b""), 0);
+        assert_eq!(edit_distance(b"abc", b"abc"), 0);
+        assert_eq!(edit_distance(b"abc", b"abd"), 1);
+        assert_eq!(edit_distance(b"arraylst", b"arraylist"), 1);
+        assert_eq!(edit_distance(b"", b"abc"), 3);
+    }
+}
