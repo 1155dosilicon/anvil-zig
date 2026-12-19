@@ -25,6 +25,7 @@ fn fake_toolchain(tag: &str) -> PathBuf {
 fn run_bin(args: &[&str], home: Option<&Path>) -> Output {
     let mut cmd = Command::new(BIN);
     cmd.args(args);
+    cmd.env("ANVIL_ZIG_CACHE_DIR", std::env::temp_dir().join("anvil-zig-test-xdg/anvil-zig"));
     match home {
         Some(home) => {
             cmd.env("ANVIL_ZIG_HOME", home);
@@ -622,4 +623,92 @@ fn update_sem_toolchain_sai_com_37() {
     let out = run_update(&["update"], &home, "http://127.0.0.1:1/index.json");
     assert_eq!(out.status.code(), Some(37));
     assert!(String::from_utf8_lossy(&out.stderr).contains("Toolchain não encontrada"));
+}
+
+// ---------- seleção de versão da toolchain (item D) ----------
+
+/// Toolchain falsa com várias versões: cada entrada é (prefixo, versão, texto
+/// que o script ecoa ao ser chamado com `version`/`--version`).
+fn versioned_toolchain(tag: &str, installs: &[(&str, &str, &str)]) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("anvil-ver-{}-{tag}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    for (prefix, ver, echo) in installs {
+        let d = root.join(format!("{prefix}-{ver}"));
+        fs::create_dir_all(&d).unwrap();
+        let script = d.join(prefix);
+        fs::write(&script, format!("#!/bin/sh\necho {echo}\n")).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    root
+}
+
+fn run_doctor(home: &Path, version: Option<&str>) -> Output {
+    let mut cmd = Command::new(BIN);
+    cmd.arg("doctor")
+        .env("ANVIL_ZIG_HOME", home)
+        .env("ANVIL_ZIG_CACHE_DIR", std::env::temp_dir().join("anvil-zig-test-xdg/anvil-zig"));
+    match version {
+        Some(v) => {
+            cmd.env("ANVIL_ZIG_VERSION", v);
+        }
+        None => {
+            cmd.env_remove("ANVIL_ZIG_VERSION");
+        }
+    }
+    cmd.output().unwrap()
+}
+
+#[test]
+fn doctor_escolhe_a_maior_versao_instalada() {
+    let home = versioned_toolchain(
+        "max",
+        &[
+            ("zig", "0.17.2", "0.17.2"),
+            ("zig", "0.17.10", "0.17.10"),
+            ("zls", "0.17.1", "0.17.1"),
+            ("zls", "0.17.9", "0.17.9"),
+        ],
+    );
+    let out = run_doctor(&home, None);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Zig 0.17.10"), "stdout: {stdout}");
+    assert!(stdout.contains("zig-0.17.10/zig"), "stdout: {stdout}");
+    assert!(stdout.contains("ZLS 0.17.9"), "stdout: {stdout}");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn doctor_respeita_anvil_zig_version() {
+    let home = versioned_toolchain(
+        "pin",
+        &[("zig", "0.17.2", "0.17.2"), ("zig", "0.17.10", "0.17.10"), ("zls", "0.17.1", "0.17.1")],
+    );
+    let out = run_doctor(&home, Some("0.17.2"));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Zig 0.17.2"), "stdout: {stdout}");
+    assert!(stdout.contains("zig-0.17.2/zig"), "stdout: {stdout}");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn doctor_versao_fixada_ausente_sai_com_37_e_caminho_claro() {
+    let home = versioned_toolchain("missing", &[("zig", "0.17.1", "0.17.1"), ("zls", "0.17.1", "0.17.1")]);
+    let out = run_doctor(&home, Some("0.99.0"));
+    assert_eq!(out.status.code(), Some(37));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("zig-0.99.0/zig"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn doctor_avisa_quando_versoes_de_zig_e_zls_diferem() {
+    let home = versioned_toolchain("warn", &[("zig", "0.17.1", "0.17.1"), ("zls", "0.16.0", "0.16.0")]);
+    let out = run_doctor(&home, None);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("aviso"), "stdout: {stdout}");
+    assert!(stdout.contains("0.17.1") && stdout.contains("0.16.0"));
+    let _ = fs::remove_dir_all(&home);
 }

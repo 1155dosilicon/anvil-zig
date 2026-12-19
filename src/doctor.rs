@@ -58,12 +58,24 @@ pub fn inspect(tc: &Toolchain) -> Result<Vec<BinaryInfo>, DoctorError> {
     ])
 }
 
-/// Monta o texto do relatório em português.
+/// Monta o texto do relatório em português. Se as versões de Zig e ZLS
+/// diferem, acrescenta um aviso (sem falhar): o ZLS pode não acompanhar a
+/// biblioteca padrão do Zig.
 pub fn format_report(infos: &[BinaryInfo]) -> String {
     let mut out = String::new();
     for info in infos {
         out.push_str(&format!("{} {}\n", info.name, info.version));
         out.push_str(&format!("  caminho: {}\n", info.path));
+    }
+    let zig = infos.iter().find(|i| i.name == "Zig");
+    let zls = infos.iter().find(|i| i.name == "ZLS");
+    if let (Some(z), Some(l)) = (zig, zls) {
+        if z.version != l.version {
+            out.push_str(&format!(
+                "aviso: versões diferentes — Zig {} e ZLS {}; o ZLS pode não acompanhar a std do Zig.\n",
+                z.version, l.version
+            ));
+        }
     }
     out
 }
@@ -123,5 +135,22 @@ mod tests {
             Err(DoctorError::Missing) => {}
             other => panic!("esperava Missing, veio {other:?}"),
         }
+    }
+
+    #[test]
+    fn format_report_avisa_versoes_diferentes_sem_falhar() {
+        let infos = vec![
+            BinaryInfo { name: "Zig", version: "0.17.1".into(), path: "/tc/zig-0.17.1/zig".into() },
+            BinaryInfo { name: "ZLS", version: "0.16.0".into(), path: "/tc/zls-0.16.0/zls".into() },
+        ];
+        let texto = format_report(&infos);
+        assert!(texto.contains("aviso"), "{texto}");
+        assert!(texto.contains("0.17.1") && texto.contains("0.16.0"));
+        // Versões iguais: nenhum aviso.
+        let iguais = vec![
+            BinaryInfo { name: "Zig", version: "0.17.1".into(), path: "/z".into() },
+            BinaryInfo { name: "ZLS", version: "0.17.1".into(), path: "/l".into() },
+        ];
+        assert!(!format_report(&iguais).contains("aviso"));
     }
 }

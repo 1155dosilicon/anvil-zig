@@ -35,6 +35,7 @@ fn mcp_session(messages: &[Value], home: &Path) -> Vec<Value> {
     let mut child = Command::new(BIN)
         .arg("mcp")
         .env("ANVIL_ZIG_HOME", home)
+        .env("ANVIL_ZIG_CACHE_DIR", std::env::temp_dir().join("anvil-zig-test-xdg/anvil-zig"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -800,4 +801,219 @@ fn zig_search_sem_ficha_sugere_nomes_parecidos() {
         suggestions.iter().any(|s| s == "ArrayList"),
         "suggestions: {suggestions:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Modo projeto (build.zig) via MCP: objeto {project, diagnostics}, single,
+// timeout e zig_run com campo project.
+// ---------------------------------------------------------------------------
+
+const PROJ_BUILD_ZIG: &str = r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const exe = b.addExecutable(.{
+        .name = "demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    b.installArtifact(exe);
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    const run_step = b.step("run", "Run");
+    run_step.dependOn(&run_cmd.step);
+    const unit_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const run_tests = b.addRunArtifact(unit_tests);
+    const test_step = b.step("test", "Test");
+    test_step.dependOn(&run_tests.step);
+}
+"#;
+const PROJ_BUILD_ZON: &str = r#".{
+    .name = .demo,
+    .version = "0.0.0",
+    .fingerprint = 0xd642dfa0649c3741,
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}
+"#;
+
+fn mcp_make_project(tag: &str, main_content: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("anvil-mcp-proj-{}-{tag}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("build.zig"), PROJ_BUILD_ZIG).unwrap();
+    fs::write(dir.join("build.zig.zon"), PROJ_BUILD_ZON).unwrap();
+    // Declaração semanticamente única por processo (ver tests/build_test.rs):
+    // comentários não mudam a chave de cache; um `pub const` muda o código.
+    fs::write(
+        dir.join("src/main.zig"),
+        format!("{main_content}\npub const _anvil_tag: []const u8 = \"{}-{tag}\";\n", std::process::id()),
+    )
+    .unwrap();
+    dir
+}
+
+fn assert_clean(dir: &Path) {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["build.zig", "build.zig.zon", "src"], "projeto sujo: {names:?}");
+}
+
+#[test]
+fn mcp_build_projeto_devolve_objeto_com_project() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = mcp_make_project("build", "pub fn main() void {}\n");
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_build", json!({"file": dir.to_str().unwrap(), "timeout_ms": 600000})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    let resp = &responses[1];
+    assert_eq!(resp["result"]["isError"], false, "resposta: {resp}");
+    let payload = tool_diags(resp);
+    assert!(payload.is_object(), "payload: {payload}");
+    assert_eq!(payload["project"].as_str().unwrap(), dir.to_str().unwrap());
+    assert_eq!(payload["diagnostics"], json!([]));
+    assert_clean(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_test_projeto_que_falha_vira_diagnostico_absoluto() {
+    if !toolchain_available() {
+        return;
+    }
+    let bad = concat!(
+        "const std = @import(\"std\");\n",
+        "test \"falha\" {\n    try std.testing.expect(1 + 1 == 3);\n}\n",
+    );
+    let dir = mcp_make_project("testfail", bad);
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_test", json!({"file": dir.join("src/main.zig").to_str().unwrap(), "timeout_ms": 600000})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    let resp = &responses[1];
+    assert_eq!(resp["result"]["isError"], true, "resposta: {resp}");
+    let payload = tool_diags(resp);
+    assert_eq!(payload["project"].as_str().unwrap(), dir.to_str().unwrap());
+    let diags = payload["diagnostics"].as_array().unwrap();
+    let main = dir.join("src/main.zig");
+    let d = diags
+        .iter()
+        .find(|d| d["file"].as_str().unwrap() == main.to_str().unwrap())
+        .unwrap_or_else(|| panic!("diagnóstico do main.zig ausente: {payload}"));
+    assert!(d["line"].as_u64().unwrap_or(0) >= 1, "linha inválida: {payload}");
+    assert_clean(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_single_forca_arquivo_solto_dentro_do_projeto() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = mcp_make_project("single", "pub fn main() void {}\n");
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_build", json!({
+            "file": dir.join("src/main.zig").to_str().unwrap(),
+            "single": true, "timeout_ms": 600000
+        })),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    let resp = &responses[1];
+    assert_eq!(resp["result"]["isError"], false, "resposta: {resp}");
+    // Modo arquivo solto: array simples, sem project.
+    assert_eq!(tool_diags(resp), json!([]));
+    assert_clean(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_run_projeto_adiciona_project_e_captura_saida() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = mcp_make_project("run", RUN_OK_ZIG);
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_run", json!({"file": dir.to_str().unwrap()})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    let resp = &responses[1];
+    assert_eq!(resp["result"]["isError"], false, "resposta: {resp}");
+    let payload = tool_diags(resp);
+    assert_eq!(payload["project"].as_str().unwrap(), dir.to_str().unwrap());
+    assert_eq!(payload["exit_code"], 0);
+    assert_eq!(payload["timed_out"], false);
+    assert!(payload["stdout"].as_str().unwrap().contains("ola stdout"), "payload: {payload}");
+    assert_clean(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_run_projeto_reporta_codigo_de_saida_real() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = mcp_make_project("run3", RUN_EXIT3_ZIG);
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_run", json!({"file": dir.to_str().unwrap()})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    let resp = &responses[1];
+    assert_eq!(resp["result"]["isError"], true, "resposta: {resp}");
+    let payload = tool_diags(resp);
+    assert_eq!(payload["project"].as_str().unwrap(), dir.to_str().unwrap());
+    assert_eq!(payload["exit_code"], 3, "payload: {payload}");
+    assert_eq!(payload["timed_out"], false);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_build_timeout_estoura_com_diagnostico_de_tempo_limite() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = mcp_make_project("timeout", "pub fn main() void {}\n");
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_build", json!({"file": dir.to_str().unwrap(), "timeout_ms": 1})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    let resp = &responses[1];
+    assert_eq!(resp["result"]["isError"], true, "resposta: {resp}");
+    let payload = tool_diags(resp);
+    let diags = payload["diagnostics"].as_array().unwrap();
+    assert!(
+        diags.iter().any(|d| d["message"].as_str().unwrap().contains("tempo limite")),
+        "payload: {payload}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_timeout_ms_fora_da_faixa_vira_32602() {
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_build", json!({"file": "x.zig", "timeout_ms": 0})),
+        call_msg(3, "zig_test", json!({"file": "x.zig", "timeout_ms": 600001})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 3);
+    assert_eq!(responses[1]["error"]["code"], -32602);
+    assert_eq!(responses[2]["error"]["code"], -32602);
 }

@@ -42,6 +42,27 @@ fn tool_definitions() -> Value {
         "required": ["file"],
         "additionalProperties": false
     });
+    let build_test_schema = json!({
+        "type": "object",
+        "properties": {
+            "file": {
+                "type": "string",
+                "description": "Arquivo .zig, pasta do projeto ou build.zig. Dentro de um projeto (acha o build.zig subindo as pastas) usa zig build / zig build test; o JSON traz 'project' (pasta absoluta). Nada é criado na pasta do projeto."
+            },
+            "single": {
+                "type": "boolean",
+                "description": "true força compilar o arquivo solto (build-exe/test) mesmo dentro de um projeto."
+            },
+            "timeout_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": runner::MAX_BUILD_TIMEOUT_MS,
+                "description": "Tempo limite da compilação em ms (faixa 1–600000). Se omitido, o padrão é adaptativo: 120000 com o cache global pronto (marcador por versão do Zig e modo arquivo/projeto) ou 600000 na primeira compilação com cache vazio. Ao estourar, mata a árvore de processos e devolve diagnóstico de tempo limite (avisando sobre a primeira vez quando o cache não está pronto)."
+            }
+        },
+        "required": ["file"],
+        "additionalProperties": false
+    });
     json!([
         {
             "name": "zig_doctor",
@@ -54,13 +75,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "zig_build",
-            "description": "Compila um arquivo .zig e devolve os diagnósticos como JSON (array vazio em caso de sucesso). Quando a falha corresponde a uma API que mudou no Zig 0.17.1, devolve {\"diagnostics\": [...], \"cards\": [...]} com fichas de migração 'antes -> agora'.",
-            "inputSchema": file_schema
+            "description": "Compila um arquivo .zig ou projeto (pasta/build.zig) e devolve diagnósticos JSON. Em projeto usa zig build e o JSON é um objeto {\"project\": pasta absoluta, \"diagnostics\": [...]} (vazio no sucesso); em arquivo solto é um array. Quando a falha casa uma API que mudou no Zig 0.17.1, acrescenta \"cards\" com fichas 'antes -> agora'. 'single' força arquivo solto; timeout_ms limita a compilação (padrão adaptativo: 120000 com cache pronto, 600000 na primeira vez).",
+            "inputSchema": build_test_schema
         },
         {
             "name": "zig_test",
-            "description": "Roda os testes de um arquivo .zig e devolve os diagnósticos como JSON (array vazio em caso de sucesso). Quando a falha corresponde a uma API que mudou no Zig 0.17.1, devolve {\"diagnostics\": [...], \"cards\": [...]} com fichas de migração 'antes -> agora'.",
-            "inputSchema": file_schema
+            "description": "Roda os testes de um arquivo .zig ou projeto (pasta/build.zig) e devolve diagnósticos JSON. Em projeto usa zig build test e o JSON é um objeto {\"project\": pasta absoluta, \"diagnostics\": [...]}; teste que falha vira diagnóstico com caminho absoluto. Em arquivo solto é um array. Quando a falha casa uma API que mudou no Zig 0.17.1, acrescenta \"cards\". 'single' força arquivo solto; timeout_ms limita a compilação (padrão adaptativo: 120000 com cache pronto, 600000 na primeira vez).",
+            "inputSchema": build_test_schema
         },
         {
             "name": "zig_fmt",
@@ -69,19 +90,23 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "zig_run",
-            "description": "Compila e executa um arquivo .zig, com tempo limite e stdout/stderr capturados. Devolve JSON {\"exit_code\", \"timed_out\", \"stdout\", \"stderr\", \"diagnostics\"}; se a compilação falhar, exit_code é null e diagnostics traz os erros de compilação.",
+            "description": "Compila e executa um arquivo .zig ou projeto (pasta/build.zig), com tempo limite e stdout/stderr capturados. Devolve JSON {\"exit_code\", \"timed_out\", \"stdout\", \"stderr\", \"diagnostics\"}; em projeto acrescenta \"project\" (pasta absoluta) e usa zig build + zig build run. Se a compilação falhar, exit_code é null e diagnostics traz os erros. 'single' força arquivo solto.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "file": {
                         "type": "string",
-                        "description": "Caminho do arquivo .zig a compilar e rodar."
+                        "description": "Arquivo .zig, pasta do projeto ou build.zig a compilar e rodar."
+                    },
+                    "single": {
+                        "type": "boolean",
+                        "description": "true força compilar e rodar o arquivo solto mesmo dentro de um projeto."
                     },
                     "timeout_ms": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": MAX_TIMEOUT_MS,
-                        "description": "Tempo limite da execução do programa em milissegundos (padrão 7300). A compilação não conta."
+                        "description": "Tempo limite da execução do programa em milissegundos (padrão 7300). A compilação usa o padrão adaptativo (120000 com cache pronto, 600000 na primeira vez). Ao estourar, mata a árvore de processos."
                     }
                 },
                 "required": ["file"],
@@ -210,19 +235,15 @@ fn doctor_tool() -> Value {
 pub const INSTRUCTIONS: &str = concat!(
     "anvil-zig: apoio a Zig 0.17.1 para quem vem de Zig antigo (0.14/0.15).\n\n",
     "O que mais derruba código antigo:\n",
-    "- I/O reescrito (Writergate): std.io.getStdOut/getStdIn/bufferedWriter/bufferedReader/fixedBufferStream sumiram. Escreva com std.Io.File.stdout().writeStreamingAll(io, ...) ou writer(io,&buf).interface; leia com file.reader(io,&buf).interface. O io vem de main(init: std.process.Init).\n",
-    "- std.fs.cwd() -> std.Io.Dir.cwd(); openFile/createFile/deleteFile/rename/stat/access exigem io; readFileAlloc/readToEndAlloc exigem io + limite. makePath -> createDirPath; getCwd -> std.process.currentPath(io, buf).\n",
+    "- I/O reescrito (Writergate): std.io.getStdOut/bufferedWriter/bufferedReader/fixedBufferStream sumiram. Escreva com std.Io.File.stdout().writeStreamingAll(io,...) ou writer(io,&buf).interface; leia com file.reader(io,&buf).interface. O io vem de main(init: std.process.Init).\n",
+    "- std.fs.cwd() -> std.Io.Dir.cwd(); openFile/createFile/deleteFile/rename/stat exigem io; readFileAlloc/readToEndAlloc exigem io+limite. makePath -> createDirPath.\n",
     "- GeneralPurposeAllocator -> DebugAllocator com const init = .{} (var gpa: ... = .init).\n",
-    "- argsAlloc/argsFree: args via init.args (Init.Minimal) ou Args.Iterator; getenv -> init.environ.get.\n",
-    "- Thread.sleep -> std.Io.sleep(io, .fromSeconds(n), .awake); Mutex/Condition -> std.Io.* (lock(io)); Pool -> std.Io.Group; ThreadSafeAllocator -> std.Io.ThreadSafe.\n",
-    "- Child.init/run -> std.process.spawn(io, ...)/std.process.run(gpa, io, ...).\n",
-    "- ArrayList é unmanaged: .empty + append(gpa, x); BoundedArray -> ArrayList bounded; StringArrayHashMap -> std.array_hash_map.Auto(unmanaged).\n",
-    "- time.Timer/timestamp -> std.Io.Timestamp.now(io, .awake) e durationTo(t, .awake).\n",
-    "- meta.Int -> @Int; meta.Tuple -> @Tuple; @Type -> @Struct/@Enum/@Union/@Fn.\n",
-    "- json.stringifyAlloc -> std.json.Stringify.valueAlloc; zon fromSliceAlloc -> fromSlice; net.Address/tcpConnectToHost -> std.Io.net.IpAddress/connect; ascii.indexOfIgnoreCase -> findIgnoreCase.\n",
-    "- build.zig: addExecutable sem root_source_file; use b.createModule(.{.root_source_file = ...}) e .root_module. build.zig.zon exige .name (enum literal) e .fingerprint.\n\n",
-    "Ferramentas: zig_build/zig_test('file') devolvem diagnósticos JSON e, quando o erro casa uma API extinta, fichas antes->agora verificadas em 'cards' (aplique o 'after' e compile de novo). zig_search('name') procura declarações pub na lib/std; nome extinto devolve a ficha, sem ficha sugere nomes parecidos. zig_cards lista todas as fichas (com source). zig_notes('term') busca nas notas oficiais 0.15.1-0.17.0, com a versão de cada trecho. zig_langref('term') busca na referência da linguagem. zig_hover('file', 'line', 'column' base 0) dá o hover do ZLS. zig_run('file', timeout_ms padrão 7300) compila e executa com limite. zig_fmt formata no lugar. zig_doctor confere a toolchain.\n\n",
-    "Fluxo: zig_build -> aplicar 'cards' -> zig_build de novo; confirme a API nova com zig_search/zig_notes.",
+    "- argsAlloc: args via init.args; getenv -> init.environ.get. Thread.sleep -> std.Io.sleep(io,.fromSeconds(n),.awake); Mutex/Condition/Pool -> std.Io.*. Child.run -> std.process.run(gpa,io,...).\n",
+    "- ArrayList é unmanaged: .empty + append(gpa,x). time.Timer/timestamp -> std.Io.Timestamp.now(io,.awake). meta.Int -> @Int; @Type -> @Struct/@Enum/@Union/@Fn.\n",
+    "- json.stringifyAlloc -> std.json.Stringify.valueAlloc; net.Address/tcpConnectToHost -> std.Io.net.IpAddress/connect.\n",
+    "- build.zig: addExecutable sem root_source_file; use b.createModule(.{.root_source_file=...}) e .root_module. build.zig.zon exige .name (enum literal) e .fingerprint.\n\n",
+    "Ferramentas: zig_build/zig_test('file', timeout_ms máx 600000, padrão 120000 cache pronto/600000 1ª vez) aceitam .zig, build.zig ou a pasta do projeto: havendo build.zig na pasta ou acima, usam zig build/test/run e devolvem {'project','diagnostics'} (+ 'cards' quando o erro casa API extinta; aplique o 'after'). 'single':true força arquivo solto (array de diagnósticos). zig_run('file', timeout_ms 7300 na execução; compilação 120000/600000) acrescenta 'project' no modo projeto. zig_search('name') procura pub na lib/std (extinto->ficha, senão sugestões). zig_cards lista as fichas (com source). zig_notes('term') busca nas notas 0.15.1-0.17.0. zig_langref('term') busca na referência. zig_hover('file','line','column' base 0) dá o hover do ZLS. zig_fmt formata no lugar. zig_doctor confere a toolchain (avisa se Zig/ZLS diferem).\n\n",
+    "Cache em $XDG_CACHE_HOME/anvil-zig (ou ~/.cache/anvil-zig, ou ANVIL_ZIG_CACHE_DIR); nada na pasta do projeto. Marcador por versão/modo no global decide o padrão (120000 pronto/600000 1ª vez); timeout_ms informado sempre vale. Usa a maior zig-X.Y.Z/zls-X.Y.Z instalada; ANVIL_ZIG_VERSION fixa outra. Fluxo: zig_build -> aplicar 'cards' -> zig_build; confirme com zig_search/zig_notes.",
 );
 
 /// Extrai o parâmetro obrigatório `file` dos argumentos da ferramenta.
@@ -275,36 +296,62 @@ fn position_arg(args: &Value, name: &str) -> Result<u32, String> {
     u32::try_from(n).map_err(|_| format!("Parâmetro '{name}' grande demais."))
 }
 
-/// Valida `timeout_ms` (opcional) de `zig_run`.
-fn timeout_ms(args: &Value) -> Result<u64, String> {
+/// Valida `timeout_ms` (opcional): `None` se ausente; `Some(n)` com inteiro
+/// em 1..=max. Usado por build/test, cujo padrão é adaptativo (definido no
+/// runner conforme o cache está pronto), não um valor fixo aqui.
+fn timeout_ms_opt(args: &Value, max: u64) -> Result<Option<u64>, String> {
     let value = match args.get("timeout_ms") {
-        None => return Ok(DEFAULT_TIMEOUT_MS),
+        None => return Ok(None),
         Some(v) => v,
     };
     let n = value
         .as_u64()
         .ok_or_else(|| "Parâmetro 'timeout_ms' deve ser um inteiro positivo.".to_string())?;
-    if n == 0 || n > MAX_TIMEOUT_MS {
-        return Err(format!("Parâmetro 'timeout_ms' fora do intervalo 1..={MAX_TIMEOUT_MS}."));
+    if n == 0 || n > max {
+        return Err(format!("Parâmetro 'timeout_ms' fora do intervalo 1..={max}."));
     }
-    Ok(n)
+    Ok(Some(n))
 }
 
-/// Ferramentas `zig_build` / `zig_test`: diagnósticos como JSON no texto;
-/// quando a falha casa uma ficha de migração, o JSON traz também `cards`.
-fn run_tool(mode: Mode, file: &str) -> Value {
+/// Valida `timeout_ms` (opcional): inteiro em 1..=max, ou `default` se ausente.
+fn timeout_ms_arg(args: &Value, default: u64, max: u64) -> Result<u64, String> {
+    Ok(timeout_ms_opt(args, max)?.unwrap_or(default))
+}
+
+/// Valida `single` (opcional): booleano que força o modo arquivo solto.
+fn single_arg(args: &Value) -> Result<bool, String> {
+    match args.get("single") {
+        None => Ok(false),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| "Parâmetro 'single' deve ser booleano.".to_string()),
+    }
+}
+
+/// Ferramentas `zig_build` / `zig_test`: diagnósticos como JSON no texto.
+/// No modo projeto o JSON é sempre um objeto com `project` (pasta absoluta)
+/// e `diagnostics`; quando a falha casa uma ficha, traz também `cards`.
+/// No modo arquivo solto mantém o array (ou objeto com `cards`).
+fn run_tool(mode: Mode, file: &str, single: bool, timeout: Option<Duration>) -> Value {
     let tc = Toolchain::from_env();
     if let Some(msg) = tc.missing_report() {
         return tool_result(msg, true);
     }
-    match runner::execute(mode, &tc, file) {
+    let opts = runner::Options { single, timeout };
+    match runner::execute(mode, &tc, file, opts) {
         Ok(outcome) => {
             let cards = if outcome.success {
                 Vec::new()
             } else {
                 cards::matching_cards(&outcome.diagnostics)
             };
-            let payload = if cards.is_empty() {
+            let payload = if let Some(proj) = &outcome.project {
+                if cards.is_empty() {
+                    json!({ "project": proj, "diagnostics": outcome.diagnostics })
+                } else {
+                    json!({ "project": proj, "diagnostics": outcome.diagnostics, "cards": cards })
+                }
+            } else if cards.is_empty() {
                 json!(outcome.diagnostics)
             } else {
                 json!({ "diagnostics": outcome.diagnostics, "cards": cards })
@@ -346,37 +393,44 @@ fn fmt_tool(file: &str) -> Value {
 }
 
 /// Ferramenta `zig_run`: saída capturada como texto JSON; isError marca
-/// erro de compilação, exit code != 0 ou tempo limite estourado.
-fn run_exe_tool(file: &str, timeout: Duration) -> Value {
+/// erro de compilação, exit code != 0 ou tempo limite estourado. No modo
+/// projeto acrescenta o campo `project` (pasta absoluta).
+fn run_exe_tool(file: &str, timeout: Duration, single: bool) -> Value {
     let tc = Toolchain::from_env();
     if let Some(msg) = tc.missing_report() {
         return tool_result(msg, true);
     }
-    match runner::run_exe(&tc, file, timeout) {
+    match runner::run_exe(&tc, file, timeout, single) {
         Ok(RunExeOutcome::CompileFailed(outcome)) => {
             // Mesmo formato do caso executado: exit_code null (não rodou)
             // e os erros de compilação em diagnostics.
-            let payload = json!({
+            let mut payload = json!({
                 "exit_code": Value::Null,
                 "timed_out": false,
                 "stdout": "",
                 "stderr": outcome.stderr,
                 "diagnostics": outcome.diagnostics,
             });
+            if let Some(proj) = &outcome.project {
+                payload["project"] = json!(proj);
+            }
             match serde_json::to_string_pretty(&payload) {
                 Ok(text) => tool_result(text, true),
                 Err(e) => tool_result(format!("Falha ao serializar diagnósticos: {e}"), true),
             }
         }
-        Ok(RunExeOutcome::Executed(report)) => {
+        Ok(RunExeOutcome::Executed { report, project }) => {
             let is_error = report.timed_out || report.exit_code != Some(0);
-            let payload = json!({
+            let mut payload = json!({
                 "exit_code": report.exit_code,
                 "timed_out": report.timed_out,
                 "stdout": report.stdout,
                 "stderr": report.stderr,
                 "diagnostics": [],
             });
+            if let Some(proj) = &project {
+                payload["project"] = json!(proj);
+            }
             match serde_json::to_string_pretty(&payload) {
                 Ok(text) => tool_result(text, is_error),
                 Err(e) => tool_result(format!("Falha ao serializar resultado: {e}"), true),
@@ -475,13 +529,17 @@ fn call_tool(params: &Value) -> Result<Value, String> {
         "zig_doctor" => Ok(doctor_tool()),
         "zig_build" | "zig_test" => {
             let mode = if name == "zig_build" { Mode::Build } else { Mode::Test };
-            Ok(run_tool(mode, file_arg(&args)?))
+            let file = file_arg(&args)?;
+            let single = single_arg(&args)?;
+            let ms = timeout_ms_opt(&args, runner::MAX_BUILD_TIMEOUT_MS)?;
+            Ok(run_tool(mode, file, single, ms.map(Duration::from_millis)))
         }
         "zig_fmt" => Ok(fmt_tool(file_arg(&args)?)),
         "zig_run" => {
             let file = file_arg(&args)?;
-            let ms = timeout_ms(&args)?;
-            Ok(run_exe_tool(file, Duration::from_millis(ms)))
+            let single = single_arg(&args)?;
+            let ms = timeout_ms_arg(&args, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)?;
+            Ok(run_exe_tool(file, Duration::from_millis(ms), single))
         }
         "zig_search" => Ok(search_tool(name_arg(&args)?)),
         "zig_langref" => Ok(langref_tool(term_arg(&args)?)),
@@ -769,12 +827,33 @@ mod tests {
 
     #[test]
     fn timeout_ms_defaults_and_accepts_valid_values() {
-        assert_eq!(timeout_ms(&json!({})).unwrap(), DEFAULT_TIMEOUT_MS);
-        assert_eq!(timeout_ms(&json!({"timeout_ms": 1})).unwrap(), 1);
+        // zig_run: padrão 7300, teto 300000.
+        assert_eq!(timeout_ms_arg(&json!({}), DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS).unwrap(), DEFAULT_TIMEOUT_MS);
+        assert_eq!(timeout_ms_arg(&json!({"timeout_ms": 1}), DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS).unwrap(), 1);
         assert_eq!(
-            timeout_ms(&json!({"timeout_ms": MAX_TIMEOUT_MS})).unwrap(),
+            timeout_ms_arg(&json!({"timeout_ms": MAX_TIMEOUT_MS}), DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS).unwrap(),
             MAX_TIMEOUT_MS
         );
+        // build/test: padrão 120000, teto 600000.
+        assert_eq!(
+            timeout_ms_arg(&json!({}), runner::DEFAULT_BUILD_TIMEOUT_MS, runner::MAX_BUILD_TIMEOUT_MS).unwrap(),
+            120_000
+        );
+        assert_eq!(
+            timeout_ms_arg(&json!({"timeout_ms": 600_000}), runner::DEFAULT_BUILD_TIMEOUT_MS, runner::MAX_BUILD_TIMEOUT_MS).unwrap(),
+            600_000
+        );
+        assert!(timeout_ms_arg(&json!({"timeout_ms": 600_001}), runner::DEFAULT_BUILD_TIMEOUT_MS, runner::MAX_BUILD_TIMEOUT_MS).is_err());
+        assert!(timeout_ms_arg(&json!({"timeout_ms": 0}), DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS).is_err());
+    }
+
+    #[test]
+    fn single_arg_defaults_false_and_validates_bool() {
+        assert!(!single_arg(&json!({})).unwrap());
+        assert!(single_arg(&json!({"single": true})).unwrap());
+        assert!(!single_arg(&json!({"single": false})).unwrap());
+        assert!(single_arg(&json!({"single": "sim"})).is_err());
+        assert!(single_arg(&json!({"single": 1})).is_err());
     }
 
     #[test]

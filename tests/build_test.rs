@@ -28,8 +28,15 @@ fn run_bin(args: &[&str], home: &Path) -> Output {
     Command::new(BIN)
         .args(args)
         .env("ANVIL_ZIG_HOME", home)
+        .env("ANVIL_ZIG_CACHE_DIR", test_cache_dir())
         .output()
         .unwrap()
+}
+
+/// Cache de teste em pasta temporária fixa (nunca o cache real do usuário),
+/// compartilhado entre os binários de teste para aproveitar o cache quente.
+fn test_cache_dir() -> PathBuf {
+    std::env::temp_dir().join("anvil-zig-test-xdg").join("anvil-zig")
 }
 
 fn stdout_json(out: &Output) -> serde_json::Value {
@@ -161,5 +168,318 @@ fn sem_argumento_de_arquivo_sai_com_2() {
     let out = run_bin(&["test"], &home);
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("Uso: anvil-zig test"), "stderr: {stderr}");
+    assert!(stderr.contains("Uso: anvil-zig"), "stderr: {stderr}");
+    assert!(stderr.contains("test <arquivo.zig|pasta|build.zig>"), "stderr: {stderr}");
+}
+
+// ---------------------------------------------------------------------------
+// Modo projeto (build.zig), timeout e cache persistente.
+// ---------------------------------------------------------------------------
+
+const BUILD_ZIG: &str = r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const exe = b.addExecutable(.{
+        .name = "demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    b.installArtifact(exe);
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    const run_step = b.step("run", "Run");
+    run_step.dependOn(&run_cmd.step);
+    const unit_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const run_tests = b.addRunArtifact(unit_tests);
+    const test_step = b.step("test", "Test");
+    test_step.dependOn(&run_tests.step);
+}
+"#;
+const BUILD_ZON: &str = r#".{
+    .name = .demo,
+    .version = "0.0.0",
+    .fingerprint = 0xd642dfa0649c3741,
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}
+"#;
+
+const PROJ_MAIN_OK: &str = "pub fn main() void {}\npub const _anvil_tag: []const u8 = \"__ANVIL_TAG__\";\n";
+const PROJ_MAIN_GOODTEST: &str = concat!(
+    "const std = @import(\"std\");\n",
+    "test \"ok-__ANVIL_TAG__\" {\n    try std.testing.expect(1 + 1 == 2);\n}\n",
+);
+const PROJ_MAIN_BADTEST: &str = concat!(
+    "const std = @import(\"std\");\n",
+    "test \"falha-__ANVIL_TAG__\" {\n    try std.testing.expect(1 + 1 == 3);\n}\n",
+);
+
+/// Cria um projeto Zig completo (build.zig, build.zig.zon, src/main.zig).
+fn make_project(tag: &str, main_content: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("anvil-proj-{}-{tag}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("build.zig"), BUILD_ZIG).unwrap();
+    fs::write(dir.join("build.zig.zon"), BUILD_ZON).unwrap();
+    // Unicidade semântica por execução: o cache global é compartilhado e o
+    // Zig reusa o binário de teste de código idêntico, cujo debug apontaria
+    // para o projeto antigo. O nome do teste (e um `pub const`) com pid+tag
+    // muda o código de verdade — comentários não mudam a chave de cache.
+    let content = main_content.replace("__ANVIL_TAG__", &format!("{}-{tag}", std::process::id()));
+    fs::write(dir.join("src/main.zig"), content).unwrap();
+    dir
+}
+
+/// Confere que a pasta do projeto não ganhou artefatos (.zig-cache, zig-out).
+fn assert_project_clean(dir: &Path) {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["build.zig", "build.zig.zon", "src"], "projeto sujo: {names:?}");
+}
+
+#[test]
+fn build_projeto_pasta_devolve_objeto_com_project_e_nada_suja() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = make_project("a-build", PROJ_MAIN_OK);
+    let out = run_bin(&["build", dir.to_str().unwrap(), "--timeout-ms", "600000"], &toolchain_home());
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let json = stdout_json(&out);
+    assert!(json.is_object(), "esperava objeto: {json}");
+    assert_eq!(json["project"].as_str().unwrap(), dir.to_str().unwrap());
+    assert_eq!(json["diagnostics"], serde_json::json!([]));
+    assert_project_clean(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn morte_por_sigkill_nao_deixa_orfaos_nem_pasta_temporaria() {
+    if !toolchain_available() {
+        return;
+    }
+    use std::process::Stdio;
+    let pid = std::process::id();
+    let file = std::env::temp_dir().join(format!("anvil-kill-{pid}.zig"));
+    fs::write(
+        &file,
+        "const std = @import(\"std\");\ntest \"trava\" {\n    while (true) {}\n}\n",
+    )
+    .unwrap();
+    let mut child = Command::new(BIN)
+        .args(["test", file.to_str().unwrap(), "--timeout-ms", "60000"])
+        .env("ANVIL_ZIG_HOME", toolchain_home())
+        .env("ANVIL_ZIG_CACHE_DIR", test_cache_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let apid = child.id();
+    let prefix = format!("anvil-zig-run-{apid}-");
+    // Espera a pasta temporária do filho aparecer (zig já spawned).
+    let mut seen = false;
+    for _ in 0..200 {
+        if std::env::temp_dir()
+            .read_dir()
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        {
+            seen = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(seen, "pasta temporária do filho não apareceu");
+    // Espera o processo zig de fato rodar (vigia já spawned) antes de matar,
+    // para não atingir a janela entre criar a pasta e spawnar o vigia.
+    let needle = file.to_str().unwrap();
+    let mut running = false;
+    for _ in 0..300 {
+        let ps = Command::new("ps").args(["-eo", "cmd"]).output().unwrap();
+        if String::from_utf8_lossy(&ps.stdout).contains(needle) {
+            running = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(running, "processo zig não chegou a rodar");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    // SIGKILL não pode ser capturado: o vigia destacado é quem limpa.
+    child.kill().unwrap();
+    let _ = child.wait();
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    let leftover: Vec<String> = std::env::temp_dir()
+        .read_dir()
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(&prefix))
+        .collect();
+    assert!(leftover.is_empty(), "pastas temporárias órfãs: {leftover:?}");
+    // Nenhum processo zig nem binário compilado deste alvo pode sobreviver.
+    let ps = Command::new("ps").args(["-eo", "pid,cmd"]).output().unwrap();
+    let text = String::from_utf8_lossy(&ps.stdout);
+    let orphans: Vec<&str> = text
+        .lines()
+        .filter(|l| (l.contains(needle) || l.contains(&prefix)) && !l.contains("ps -eo"))
+        .collect();
+    assert!(orphans.is_empty(), "processos órfãos: {orphans:?}");
+    let _ = fs::remove_file(&file);
+}
+
+#[test]
+fn build_projeto_via_build_zig_e_via_arquivo_sobe_ate_a_pasta() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = make_project("a-paths", PROJ_MAIN_OK);
+    for arg in [dir.join("build.zig"), dir.join("src/main.zig")] {
+        let out = run_bin(&["build", arg.to_str().unwrap(), "--timeout-ms", "600000"], &toolchain_home());
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let json = stdout_json(&out);
+        assert_eq!(json["project"].as_str().unwrap(), dir.to_str().unwrap(), "arg={arg:?}");
+    }
+    assert_project_clean(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_projeto_que_passa_devolve_objeto_com_diagnostics_vazio() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = make_project("a-testok", PROJ_MAIN_GOODTEST);
+    let out = run_bin(&["test", dir.to_str().unwrap(), "--timeout-ms", "600000"], &toolchain_home());
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let json = stdout_json(&out);
+    assert_eq!(json["project"].as_str().unwrap(), dir.to_str().unwrap());
+    assert_eq!(json["diagnostics"], serde_json::json!([]));
+    assert_project_clean(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_projeto_que_falha_vira_diagnostico_com_caminho_absoluto() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = make_project("a-testfail", PROJ_MAIN_BADTEST);
+    let out = run_bin(&["test", dir.to_str().unwrap(), "--timeout-ms", "600000"], &toolchain_home());
+    assert_eq!(out.status.code(), Some(1));
+    let json = stdout_json(&out);
+    assert_eq!(json["project"].as_str().unwrap(), dir.to_str().unwrap());
+    let diags = json["diagnostics"].as_array().expect("diagnostics array");
+    assert!(!diags.is_empty(), "json: {json}");
+    let main = dir.join("src/main.zig");
+    let d = diags
+        .iter()
+        .find(|d| d["file"].as_str().unwrap() == main.to_str().unwrap())
+        .unwrap_or_else(|| panic!("diagnóstico do main.zig ausente: {json}\nSTDERR:\n{}", String::from_utf8_lossy(&out.stderr)));
+    assert!(d["line"].as_u64().unwrap_or(0) >= 1, "linha inválida: {json}");
+    assert_project_clean(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn single_forca_arquivo_solto_dentro_do_projeto() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = make_project("a-single", PROJ_MAIN_OK);
+    let file = dir.join("src/main.zig");
+    let out = run_bin(&["build", file.to_str().unwrap(), "--single", "--timeout-ms", "600000"], &toolchain_home());
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    // Modo arquivo solto: array simples, sem campo project.
+    assert_eq!(stdout_json(&out), serde_json::json!([]));
+    assert_project_clean(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_timeout_estoura_mata_arvore_e_emite_diagnostico() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = make_project("b-buildto", PROJ_MAIN_OK);
+    let out = run_bin(&["build", dir.to_str().unwrap(), "--timeout-ms", "1"], &toolchain_home());
+    assert_eq!(out.status.code(), Some(1));
+    let json = stdout_json(&out);
+    let diags = json["diagnostics"].as_array().expect("diagnostics array");
+    assert!(
+        diags.iter().any(|d| d["message"].as_str().unwrap().contains("tempo limite")),
+        "json: {json}"
+    );
+    assert_project_clean(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_timeout_estoura_emite_diagnostico_de_tempo_limite() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = make_project("b-testto", PROJ_MAIN_GOODTEST);
+    let out = run_bin(&["test", dir.to_str().unwrap(), "--timeout-ms", "1"], &toolchain_home());
+    assert_eq!(out.status.code(), Some(1));
+    let json = stdout_json(&out);
+    let diags = json["diagnostics"].as_array().expect("diagnostics array");
+    assert!(
+        diags.iter().any(|d| d["message"].as_str().unwrap().contains("tempo limite")),
+        "json: {json}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn timeout_fora_da_faixa_sai_com_2() {
+    let home = toolchain_home();
+    for bad in ["0", "600001", "abc"] {
+        let out = run_bin(&["build", "x.zig", "--timeout-ms", bad], &home);
+        assert_eq!(out.status.code(), Some(2), "timeout-ms={bad}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("--timeout-ms"), "stderr: {stderr}");
+    }
+}
+
+#[test]
+fn cache_persistente_e_criado_fora_do_projeto() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = make_project("c-cache", PROJ_MAIN_OK);
+    let out = run_bin(&["build", dir.to_str().unwrap(), "--timeout-ms", "600000"], &toolchain_home());
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    // Cache local e global criados na pasta de teste, nunca no projeto.
+    assert!(test_cache_dir().join("local").is_dir());
+    assert!(test_cache_dir().join("global").is_dir());
+    assert_project_clean(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_bem_sucedido_grava_marcador_de_cache_pronto_do_modo() {
+    if !toolchain_available() {
+        return;
+    }
+    // Cache de teste já aquecido: o build é rápido (não espera compilação a
+    // frio). Após o sucesso, o marcador do modo projeto/versão existe no
+    // cache global; a próxima compilação usará o limite padrão menor.
+    let dir = make_project("c-marker", PROJ_MAIN_OK);
+    let out = run_bin(&["build", dir.to_str().unwrap(), "--timeout-ms", "600000"], &toolchain_home());
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let marker = test_cache_dir().join("global/markers/0.17.1-project.ready");
+    assert!(marker.is_file(), "marcador de projeto não gravado após sucesso: {}", marker.display());
+    let _ = fs::remove_dir_all(&dir);
 }

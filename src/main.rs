@@ -1,5 +1,6 @@
 //! anvil-zig: ferramenta de apoio ao desenvolvimento Zig (somente Linux).
 
+mod cache;
 mod cards;
 mod diagnostics;
 mod doctor;
@@ -7,6 +8,7 @@ mod langref;
 mod lsp;
 mod mcp;
 mod notes;
+mod project;
 mod runner;
 mod search;
 mod toolchain;
@@ -20,8 +22,10 @@ fn usage() {
     eprintln!("Uso: anvil-zig <comando>");
     eprintln!("Comandos:");
     eprintln!("  doctor             Verifica a toolchain e mostra versão e caminho do Zig e do ZLS");
-    eprintln!("  build <arquivo.zig>  Compila o arquivo e mostra os erros como JSON");
-    eprintln!("  test <arquivo.zig>   Roda os testes do arquivo e mostra os erros como JSON");
+    eprintln!("  build <arquivo.zig|pasta|build.zig> [--single] [--timeout-ms N]");
+    eprintln!("                       Compila (build-exe solto, ou zig build em projeto) e mostra JSON");
+    eprintln!("  test <arquivo.zig|pasta|build.zig> [--single] [--timeout-ms N]");
+    eprintln!("                       Roda os testes (zig test solto, ou zig build test em projeto)");
     eprintln!("  search <nome>        Procura declarações pub pelo nome exato na biblioteca padrão");
     eprintln!("  fmt <arquivo.zig>    Formata o arquivo no lugar com zig fmt");
     eprintln!("  langref <termo>      Procura um termo na referência da linguagem e mostra os trechos");
@@ -33,17 +37,76 @@ fn usage() {
     eprintln!("                     zig_fmt, zig_run, zig_search, zig_langref, zig_cards, zig_notes, zig_hover");
 }
 
+/// Interpreta os argumentos de build/test: um caminho (arquivo, pasta ou
+/// build.zig) e as flags opcionais --single e --timeout-ms N (1..=600000).
+fn parse_build_args(args: &[String]) -> Result<(String, runner::Options), String> {
+    let mut path: Option<String> = None;
+    let mut single = false;
+    let mut timeout_ms: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--single" => {
+                single = true;
+                i += 1;
+            }
+            "--timeout-ms" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "Falta o valor de --timeout-ms.".to_string())?;
+                timeout_ms = Some(parse_timeout(val)?);
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("Opção desconhecida: {other}"));
+            }
+            other => {
+                if path.is_some() {
+                    return Err("Esperava apenas um caminho (arquivo, pasta ou build.zig).".to_string());
+                }
+                path = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let path = path.ok_or_else(|| "Falta o caminho (arquivo .zig, pasta do projeto ou build.zig).".to_string())?;
+    Ok((
+        path,
+        runner::Options {
+            single,
+            timeout: timeout_ms.map(std::time::Duration::from_millis),
+        },
+    ))
+}
+
+/// Valida um tempo limite em ms: inteiro em 1..=600000.
+fn parse_timeout(val: &str) -> Result<u64, String> {
+    let ms: u64 = val
+        .parse()
+        .map_err(|_| format!("--timeout-ms inválido: {val} (esperava inteiro em milissegundos)"))?;
+    if ms == 0 || ms > runner::MAX_BUILD_TIMEOUT_MS {
+        return Err(format!(
+            "--timeout-ms fora da faixa 1–{}: {ms}",
+            runner::MAX_BUILD_TIMEOUT_MS
+        ));
+    }
+    Ok(ms)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("doctor") => doctor::run(),
         Some(cmd @ ("build" | "test")) => {
-            if args.len() != 2 {
-                eprintln!("Uso: anvil-zig {cmd} <arquivo.zig>");
-                return ExitCode::from(2);
-            }
             let mode = if cmd == "build" { Mode::Build } else { Mode::Test };
-            runner::run(mode, &args[1])
+            match parse_build_args(&args[1..]) {
+                Ok((path, opts)) => runner::run(mode, &path, opts),
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    usage();
+                    ExitCode::from(2)
+                }
+            }
         }
         Some("search") => {
             if args.len() != 2 {

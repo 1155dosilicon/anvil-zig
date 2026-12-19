@@ -8,7 +8,8 @@ substitutos para nomes extintos, verifica atualizações do Zig e faz hover
 via ZLS — pela linha de comando ou como servidor MCP.
 
 - Linguagem: Rust (edition 2021). Dependências: apenas `serde` e `serde_json`.
-- Toolchain: Zig 0.17.1 e ZLS 0.17.1, resolvidas em `toolchain/` (veja abaixo).
+- Toolchain: Zig e ZLS resolvidos em `toolchain/` — por padrão a maior versão
+  `zig-X.Y.Z`/`zls-X.Y.Z` instalada que tenha o binário (veja abaixo).
 - Somente Linux.
 
 ## Compilar e testar
@@ -28,7 +29,7 @@ A toolchain é procurada em:
 1. `$ANVIL_ZIG_HOME`, se definida;
 2. caso contrário, `<diretório atual>/toolchain`.
 
-Estrutura esperada:
+Estrutura esperada (pode haver várias versões ao lado):
 
 ```
 toolchain/
@@ -36,8 +37,41 @@ toolchain/
   zls-0.17.1/zls    # binário do ZLS
 ```
 
+Seleção de versão: para cada um (Zig e ZLS) é escolhida a **maior** pasta
+`zig-X.Y.Z` / `zls-X.Y.Z` que contenha o binário, comparando os números
+numericamente (`0.17.10` > `0.17.2`). Pastas sem o binário são ignoradas.
+`$ANVIL_ZIG_VERSION` fixa uma versão específica (ex.: `0.17.1`); se ela não
+existir, o programa sai com **37** e o caminho esperado claro. Quando as
+versões do Zig e do ZLS diferem, o `doctor` emite um **aviso** (sem falhar).
+
 Se algum binário estiver ausente, o programa sai com o código **37** e
 reporta os caminhos faltantes em stderr.
+
+## Cache
+
+O cache de compilação do Zig é persistente e fica em
+`$XDG_CACHE_HOME/anvil-zig` (ou `~/.cache/anvil-zig`), com subpastas `local`
+e `global` — seguro para compilações simultâneas (o Zig coordena o acesso).
+Apenas o binário e as saídas vão para uma pasta temporária, apagada ao fim;
+nada é criado na pasta do projeto (nem `.zig-cache`, nem `zig-out`).
+
+`$ANVIL_ZIG_CACHE_DIR` sobrescreve a raiz do cache **local e global juntos**
+(usado pelos testes para isolar numa pasta temporária); sem ele, valem
+`$XDG_CACHE_HOME` e `~/.cache`.
+
+### Limite de compilação adaptativo
+
+A primeira compilação com o cache global vazio compila a std e pode levar
+alguns minutos (~130 s nesta máquina). Para não estourar o limite padrão
+nesse caso, o cache global guarda um **marcador** por versão do Zig e por
+modo (arquivo solto `file` ou projeto `project`), em `global/markers/`,
+gravado só depois de uma compilação com sucesso. Enquanto o marcador não
+existe, o limite padrão de compilação é **600000 ms**; com o marcador,
+**120000 ms**. Um `--timeout-ms` / `timeout_ms` informado pelo chamador vale
+sempre como foi passado. Se o prazo estoura com o cache ainda não pronto, o
+diagnóstico de tempo limite avisa que é a primeira compilação com cache
+vazio e que pode levar alguns minutos. A compilação do `zig_run` segue a
+mesma regra (o `timeout_ms` do `zig_run` limita a execução, não a compilação).
 
 ## Comandos
 
@@ -48,8 +82,8 @@ anvil-zig <comando>
 | Comando | Descrição |
 |---|---|
 | `doctor` | Verifica a toolchain e mostra versão e caminho do Zig e do ZLS. |
-| `build <arquivo.zig>` | Compila o arquivo (`zig build-exe`) e mostra os erros como JSON. |
-| `test <arquivo.zig>` | Roda os testes do arquivo (`zig test`) e mostra os erros como JSON. |
+| `build <alvo> [--single] [--timeout-ms N]` | Compila. `<alvo>` é um `.zig`, um `build.zig` ou a pasta de um projeto: havendo `build.zig` na pasta ou acima, usa `zig build`; senão `zig build-exe`. |
+| `test <alvo> [--single] [--timeout-ms N]` | Testa. Com projeto usa `zig build test`; senão `zig test`. |
 | `search <nome>` | Procura declarações `pub` pelo nome exato na biblioteca padrão (`lib/std`). Nome extinto devolve a ficha de migração correspondente; sem ficha, sugere nomes parecidos. |
 | `fmt <arquivo.zig>` | Formata o arquivo no lugar com `zig fmt`. |
 | `langref <termo>` | Procura um termo na referência da linguagem (`doc/langref.html`) e mostra os trechos em texto puro. |
@@ -63,9 +97,17 @@ artefato é deixado ao lado dos fontes.
 
 ### Saídas e códigos de saída
 
-- `build` / `test`: stdout é um array JSON de diagnósticos
+- `build` / `test`: no **modo projeto** (havendo `build.zig`) o stdout é
+  sempre o objeto `{"project": "<pasta absoluta>", "diagnostics": [...]}`
+  (mais `cards` quando a falha casa uma ficha), inclusive no sucesso
+  (`diagnostics` vazio). Os caminhos dos diagnósticos são absolutos e falhas
+  de teste também viram diagnóstico. No **modo arquivo solto** (fora de
+  projeto, ou com `--single`) o stdout é o array JSON de diagnósticos
   (`[{"file", "line", "column", "message"}]`), vazio em caso de sucesso.
-  O progresso do Zig vai para stderr.
+  `--timeout-ms N` limita a compilação/teste (faixa 1–600000; padrão adaptativo:
+  120000 com o cache pronto, 600000 na primeira vez); ao estourar, a árvore de
+  processos é morta e um diagnóstico com "tempo limite" é emitido (exit 1). O
+  progresso do Zig vai para stderr.
 - `search`: stdout é `{"matches": [{"file", "line", "signature", "doc"}],
   "truncated", "cards", "suggestions"}` — até 50 ocorrências; `doc` é o
   comentário `///` acima da declaração ou `null`. Quando o nome é uma API
@@ -142,10 +184,10 @@ Exemplo de configuração em um cliente MCP:
 | Ferramenta | Parâmetros | Resultado |
 |---|---|---|
 | `zig_doctor` | — | Relatório da toolchain (versões e caminhos). |
-| `zig_build` | `file` | Diagnósticos de compilação como JSON; com fichas de migração em `cards` quando a falha casa uma API que mudou. |
-| `zig_test` | `file` | Diagnósticos de compilação e falhas de teste como JSON; com fichas de migração em `cards` quando a falha casa uma API que mudou. |
+| `zig_build` | `file`, `single`, `timeout_ms` (opcionais) | Diagnósticos como JSON; no modo projeto `{"project", "diagnostics"}` (mais `cards` quando a falha casa uma API que mudou). `single: true` força arquivo solto; `timeout_ms` (1–600000) tem padrão adaptativo: 120000 com cache pronto, 600000 na primeira vez. |
+| `zig_test` | `file`, `single`, `timeout_ms` (opcionais) | Como `zig_build`, incluindo falhas de teste como diagnósticos. |
 | `zig_fmt` | `file` | `{"changed", "diagnostics"}`; formata no lugar. |
-| `zig_run` | `file`, `timeout_ms` (opcional) | `{"exit_code", "timed_out", "stdout", "stderr", "diagnostics"}`. |
+| `zig_run` | `file`, `timeout_ms`, `single` (opcionais) | `{"exit_code", "timed_out", "stdout", "stderr", "diagnostics"}`; no modo projeto acrescenta `"project"`. |
 | `zig_search` | `name` | `{"matches", "truncated", "cards", "suggestions"}` com declarações `pub` da `lib/std`; nome extinto traz a ficha, sem ficha traz sugestões. |
 | `zig_langref` | `term` | Trechos da referência da linguagem em texto puro (título, âncora e corpo). |
 | `zig_cards` | — | Array JSON com as 38 fichas de migração "antes -> agora" (`id`, `before`, `after`, `explanation`, `source`). |
@@ -154,12 +196,17 @@ Exemplo de configuração em um cliente MCP:
 
 Detalhes do `zig_run`:
 
-- Compila e executa o arquivo, capturando stdout/stderr.
-- `timeout_ms` vale para a **execução do programa**, não para a compilação.
-  Padrão: **7300 ms**; intervalo aceito: 1 a 300000 ms.
-- Ao estourar o prazo, o processo é morto e `timed_out` é `true`.
+- Compila e executa o alvo, capturando stdout/stderr. Aceita `.zig`,
+  `build.zig` ou a pasta do projeto; no modo projeto usa `zig build run` e
+  acrescenta `"project"` ao JSON. `single: true` força arquivo solto.
+- `timeout_ms` vale para a **execução do programa**, não para a compilação
+  (que usa o padrão adaptativo: 120000 ms com cache pronto, 600000 ms na
+  primeira vez). Padrão: **7300 ms**; intervalo aceito: 1 a 300000 ms.
+- Ao estourar o prazo, a **árvore inteira** de processos é morta (o binário
+  de teste é neto do `zig build`) e `timed_out` é `true`.
 - Se a compilação falhar, `exit_code` é `null` e `diagnostics` traz os
-  erros de compilação.
+  erros de compilação. No modo projeto, o código de saída real do programa
+  é extraído de `error: process exited with code N`.
 - `isError` marca erro de compilação, `exit_code != 0` ou tempo limite.
 
 Detalhes do `zig_langref`:
@@ -183,8 +230,9 @@ Detalhes das fichas de migração (`zig_cards`, `cards` e o anexo em
   paralelo (no máximo 4 compilações simultâneas).
 - Quando `zig_build` ou `zig_test` falha com um erro que casa uma ficha
   (ex.: `struct 'fs' has no member named 'cwd'`), o JSON passa a ser
-  `{"diagnostics": [...], "cards": [...]}`; sem ficha correspondente,
-  continua o array simples de diagnósticos.
+  `{"diagnostics": [...], "cards": [...]}` (no modo projeto, com `project`
+  junto); sem ficha correspondente, continua o array simples de diagnósticos
+  (ou `{"project", "diagnostics"}` no modo projeto).
 - `zig_cards`, `anvil-zig cards`, `zig_notes` e `anvil-zig notes` são
   dados estáticos: funcionam mesmo sem a toolchain.
 

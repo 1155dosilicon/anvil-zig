@@ -69,7 +69,9 @@ struct Frame {
 }
 
 /// Frame de stack: `arquivo:linha:coluna: 0x... in símbolo (módulo)`.
+/// A linha pode vir indentada (zig build test); o trim remove os espaços.
 fn parse_frame(line: &str) -> Option<Frame> {
+    let line = line.trim();
     let idx = line.find(": 0x")?;
     if !line[idx..].contains(" in ") {
         return None;
@@ -134,6 +136,64 @@ pub fn parse_test_failures(stderr: &str, source_file: &str, toolchain_root: &str
     }
     if let Some((n, e, fs)) = current.take() {
         out.push(finish_failure(n, e, fs, source_file, toolchain_root));
+    }
+    out
+}
+
+/// Nome de teste no cabeçalho do `zig build test`: `error: 'nome' failed:`.
+fn build_fail_name(trimmed: &str) -> Option<String> {
+    let rest = trimmed.strip_prefix("error: ")?.strip_prefix('\'')?;
+    let end = rest.find('\'')?;
+    if rest[end..].contains("failed:") {
+        Some(rest[..end].to_string())
+    } else {
+        None
+    }
+}
+
+/// Fecha uma falha do `zig build test` escolhendo o primeiro frame fora da
+/// toolchain (código do usuário); sem frames, não há diagnóstico localizável.
+fn finish_build_failure(name: String, frames: Vec<Frame>, toolchain_root: &str) -> Option<Diagnostic> {
+    let frame = frames
+        .iter()
+        .find(|f| !f.file.starts_with(toolchain_root))
+        .or_else(|| frames.first())?;
+    Some(Diagnostic {
+        file: frame.file.clone(),
+        line: frame.line,
+        column: frame.column,
+        message: format!("teste '{name}' falhou"),
+    })
+}
+
+/// Falhas de teste do `zig build test`: o cabeçalho é `error: 'nome' failed:`
+/// (sem localização) e a posição vem nos frames de stack que o seguem.
+/// `toolchain_root` ignora os frames da biblioteca padrão.
+pub fn parse_build_test_failures(stderr: &str, toolchain_root: &str) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    let mut current: Option<(String, Vec<Frame>)> = None;
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if let Some(name) = build_fail_name(trimmed) {
+            if let Some((n, fs)) = current.take() {
+                out.extend(finish_build_failure(n, fs, toolchain_root));
+            }
+            current = Some((name, Vec::new()));
+        } else if let Some(frame) = parse_frame(line) {
+            if let Some((_, fs)) = &mut current {
+                fs.push(frame);
+            }
+        } else if trimmed.starts_with("failed command:")
+            || trimmed.starts_with("Build Summary:")
+            || trimmed.starts_with("error:")
+        {
+            if let Some((n, fs)) = current.take() {
+                out.extend(finish_build_failure(n, fs, toolchain_root));
+            }
+        }
+    }
+    if let Some((n, fs)) = current.take() {
+        out.extend(finish_build_failure(n, fs, toolchain_root));
     }
     out
 }
@@ -220,6 +280,39 @@ error: the following test command failed with exit code 1:
     fn parse_test_failures_ignores_passing_output() {
         let stderr = "1/1 good.test.ok...OK\nAll 1 tests passed.\n";
         assert!(parse_test_failures(stderr, "/proj/good.zig", "/tc").is_empty());
+    }
+
+    const BUILD_TEST_STDERR: &str = "\
+test
++- run test 0 pass, 1 fail (1 total)
+error: 'main.test.falha de proposito' failed:
+       /tc/zig-0.17.1/lib/std/testing.zig:584:14: 0x12511f9 in expect (std.zig)
+           if (!ok) return error.TestUnexpectedResult;
+                    ^
+       /proj/src/main.zig:4:5: 0x1251269 in test.falha de proposito (main.zig)
+           try std.testing.expect(1 + 1 == 3);
+           ^
+failed command: /tmp/local/o/abc/test --cache-dir=/tmp/local --seed=0x1 --listen=-
+
+Build Summary: 1/3 steps succeeded (1 failed); 0/1 tests passed (1 failed)
+test transitive failure
++- run test 0 pass, 1 fail (1 total)
+";
+
+    #[test]
+    fn parse_build_test_failures_locates_user_frame() {
+        let diags = parse_build_test_failures(BUILD_TEST_STDERR, "/tc/zig-0.17.1");
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].file, "/proj/src/main.zig");
+        assert_eq!(diags[0].line, 4);
+        assert_eq!(diags[0].column, 5);
+        assert!(diags[0].message.contains("falha de proposito"), "{}", diags[0].message);
+    }
+
+    #[test]
+    fn parse_build_test_failures_ignores_passing_build() {
+        let stderr = "Build Summary: 3/3 steps succeeded; 1/1 tests passed\n";
+        assert!(parse_build_test_failures(stderr, "/tc").is_empty());
     }
 
     #[test]
