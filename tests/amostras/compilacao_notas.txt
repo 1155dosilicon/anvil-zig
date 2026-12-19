@@ -1,0 +1,14 @@
+e.zig:5:25: error: expected type 'u32', found '[]const u8'
+    const x: u32 = soma(s, 2);
+                        ^
+e.zig:2:12: note: parameter type declared here
+fn soma(a: u32, b: u32) u32 { return a + b; }
+           ^~~
+referenced by:
+    callMain [inlined]: /opt/toolchain/zig-0.17.1/lib/std/start.zig:788:64
+    callMainWithArgs [inlined]: /opt/toolchain/zig-0.17.1/lib/std/start.zig:729:20
+    posixCallMainAndExit: /opt/toolchain/zig-0.17.1/lib/std/start.zig:681:38
+    2 reference(s) hidden; use '-freference-trace=5' to see all references
+e.zig:8:29: error: type 'u8' cannot represent integer value '300'
+fn g() void { const y: u8 = 300; _ = y; }
+                            ^~~

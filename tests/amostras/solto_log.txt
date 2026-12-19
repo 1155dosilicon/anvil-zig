@@ -1,0 +1,7 @@
+1/2 l.test.registra...[default] (err): deu ruim: 7
+OK
+2/2 l.test.ok...OK
+All 2 tests passed.
+1 errors were logged.
+error: the following test command failed with exit code 1:
+/tmp/cache/o/ef809394c16313a930afb1ea0c537dec/test --seed=0x17d00925

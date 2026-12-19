@@ -1226,6 +1226,8 @@ mod tests {
             line: 1,
             column: 1,
             message: message.into(),
+            detail: None,
+            notes: Vec::new(),
         }
     }
 

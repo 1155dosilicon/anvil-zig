@@ -202,12 +202,18 @@ fn temp_workdir() -> Result<PathBuf, RunError> {
 }
 
 /// O Zig reporta caminhos relativos ao cwd da execução; tornamos absolutos
-/// para o JSON ser estável.
+/// (nos diagnósticos e em suas notas) para o JSON ser estável.
 fn absolutize(diags: &mut [Diagnostic], base: &Path) {
     for d in diags {
         let p = Path::new(&d.file);
         if p.is_relative() {
             d.file = base.join(p).display().to_string();
+        }
+        for n in &mut d.notes {
+            let np = Path::new(&n.file);
+            if np.is_relative() {
+                n.file = base.join(np).display().to_string();
+            }
         }
     }
 }
@@ -291,23 +297,41 @@ fn parse_program_exit(stderr: &str) -> Option<i32> {
     None
 }
 
-/// Quando o stack trace do `zig build test` só traz frames da std (artefato
-/// de concorrência do Zig), localiza a declaração do teste no fonte do
-/// projeto pelo nome e aponta o diagnóstico para o código do usuário.
+/// Extrai o nome do teste da mensagem de um diagnóstico de teste.
+fn test_name_from_message(msg: &str) -> Option<&str> {
+    let rest = msg.strip_prefix("teste '")?;
+    if let Some(name) = rest
+        .strip_suffix("' falhou")
+        .or_else(|| rest.strip_suffix("' vazou memória"))
+        .or_else(|| rest.strip_suffix("' registrou erro no log"))
+    {
+        return Some(name);
+    }
+    if let Some((name, _)) = rest.rsplit_once("' derrubou o processo: ") {
+        return Some(name);
+    }
+    if let Some((name, _)) = rest.rsplit_once("' falhou: ") {
+        return Some(name);
+    }
+    None
+}
+
+/// Quando o diagnóstico de teste aponta para a toolchain, para o fallback
+/// (`build.zig`) ou para um caminho que não existe no disco (ex.: stack trace
+/// cortado pelo Zig no meio do caminho), localiza a declaração `test "..."`
+/// no fonte do projeto e aponta o diagnóstico para o código do usuário.
 fn relocate_std_test_frames(diags: &mut [Diagnostic], project: &Path, tc_root: &str) {
+    let fallback = project.join("build.zig").display().to_string();
     for d in diags.iter_mut() {
-        if !d.file.starts_with(tc_root) {
+        let needs_relocate =
+            d.file.starts_with(tc_root) || d.file == fallback || !Path::new(&d.file).is_file();
+        if !needs_relocate {
             continue;
         }
-        let name = d
-            .message
-            .strip_prefix("teste '")
-            .and_then(|s| s.strip_suffix("' falhou"))
-            .unwrap_or("");
-        let label = name.split(".test.").nth(1).unwrap_or(name);
-        if label.is_empty() {
+        let Some(name) = test_name_from_message(&d.message) else {
             continue;
-        }
+        };
+        let label = diagnostics::test_label(name);
         if let Some((file, line)) = find_test_decl(project, label) {
             d.file = file;
             d.line = line;
@@ -318,7 +342,9 @@ fn relocate_std_test_frames(diags: &mut [Diagnostic], project: &Path, tc_root: &
 
 /// Procura `test "<label>"` nos `.zig` do projeto (sem entrar em caches).
 fn find_test_decl(project: &Path, label: &str) -> Option<(String, u32)> {
-    let needle = format!("test \"{label}\"");
+    if label.is_empty() {
+        return None;
+    }
     let mut stack = vec![project.to_path_buf()];
     let mut visited = 0;
     while let Some(dir) = stack.pop() {
@@ -336,10 +362,8 @@ fn find_test_decl(project: &Path, label: &str) -> Option<(String, u32)> {
                     return None;
                 }
                 if let Ok(content) = std::fs::read_to_string(&p) {
-                    for (i, line) in content.lines().enumerate() {
-                        if line.contains(&needle) {
-                            return Some((p.display().to_string(), (i + 1) as u32));
-                        }
+                    if let Some(line) = diagnostics::find_test_line(&content, label) {
+                        return Some((p.display().to_string(), line));
                     }
                 }
             }
@@ -406,6 +430,8 @@ fn outcome_from_output(
                 line: 1,
                 column: 1,
                 message: timeout_message(timeout.as_millis() as u64, ready),
+                detail: None,
+                notes: Vec::new(),
             }],
             stderr: zr.stderr,
             project,
@@ -421,26 +447,48 @@ fn outcome_from_output(
     }
 
     let mut diags = diagnostics::parse_compile_errors(&zr.stderr);
+    let test_start = diags.len();
+    let mut single_source = String::new();
     if mode == Mode::Test {
+        let tc_root = tc.root.display().to_string();
         if project.is_some() {
             diags.extend(diagnostics::parse_build_test_failures(
                 &zr.stderr,
-                &tc.root.display().to_string(),
+                &fallback.display().to_string(),
+                &tc_root,
             ));
-            // Artefato de concorrência do Zig: às vezes o stack trace só traz
-            // o frame da std. Aponta então para o fonte do teste no projeto.
-            if let Some(proj) = &project {
-                relocate_std_test_frames(&mut diags, proj, &tc.root.display().to_string());
-            }
         } else {
+            single_source = std::fs::read_to_string(fallback).unwrap_or_default();
             diags.extend(diagnostics::parse_test_failures(
                 &zr.stderr,
                 &fallback.display().to_string(),
-                &tc.root.display().to_string(),
+                &single_source,
+                &tc_root,
             ));
         }
     }
     absolutize(&mut diags, base);
+    if mode == Mode::Test {
+        let tc_root = tc.root.display().to_string();
+        if let Some(proj) = &project {
+            relocate_std_test_frames(&mut diags[test_start..], proj, &tc_root);
+        } else if !single_source.is_empty() {
+            let fb = fallback.display().to_string();
+            for d in &mut diags[test_start..] {
+                if d.file.starts_with(&tc_root) || !Path::new(&d.file).is_file() {
+                    if let Some(name) = test_name_from_message(&d.message) {
+                        if let Some(line) =
+                            diagnostics::find_test_line(&single_source, diagnostics::test_label(name))
+                        {
+                            d.file = fb.clone();
+                            d.line = line;
+                            d.column = 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if diags.is_empty() {
         diags.push(Diagnostic {
             file: fallback.display().to_string(),
@@ -452,6 +500,8 @@ fn outcome_from_output(
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| "sinal".to_string())
             ),
+            detail: None,
+            notes: Vec::new(),
         });
     }
     RunOutcome {
@@ -577,6 +627,8 @@ pub fn fmt(tc: &Toolchain, file_arg: &str) -> Result<FmtOutcome, RunError> {
             line: 1,
             column: 1,
             message: format!("zig saiu com {}", output.status),
+            detail: None,
+            notes: Vec::new(),
         });
     }
     Ok(FmtOutcome { success: false, changed: false, diagnostics: diags })
@@ -844,26 +896,112 @@ mod tests {
             "const std = @import(\"std\");\ntest \"falha-x\" {\n    try std.testing.expect(false);\n}\n",
         )
         .unwrap();
-        // Frame só da std: relocado para a declaração do teste (linha 2).
-        let mut diags = vec![Diagnostic {
-            file: "/tc/zig-0.17.1/lib/std/testing.zig".to_string(),
-            line: 584,
-            column: 14,
-            message: "teste 'main.test.falha-x' falhou".to_string(),
-        }];
+        // Frame só da std, fallback e caminho cortado inexistente no disco:
+        // todos devem ser relocados para a declaração do teste (linha 2).
+        let mut diags = vec![
+            Diagnostic {
+                file: "/tc/zig-0.17.1/lib/std/testing.zig".to_string(),
+                line: 584,
+                column: 14,
+                message: "teste 'main.test.falha-x' falhou".to_string(),
+                detail: None,
+                notes: Vec::new(),
+            },
+            Diagnostic {
+                file: dir.join("build.zig").display().to_string(),
+                line: 1,
+                column: 1,
+                message: "teste 'main.test.falha-x' registrou erro no log".to_string(),
+                detail: Some("[default] (err): ops".to_string()),
+                notes: Vec::new(),
+            },
+            Diagnostic {
+                file: dir.join("olchain/zig-0.17.1/lib/std/start.zig").display().to_string(),
+                line: 248,
+                column: 5,
+                message: "teste 'main.test.falha-x' vazou memória".to_string(),
+                detail: None,
+                notes: Vec::new(),
+            },
+        ];
         relocate_std_test_frames(&mut diags, &dir, "/tc/zig-0.17.1");
-        assert_eq!(diags[0].file, dir.join("src/main.zig").display().to_string());
-        assert_eq!(diags[0].line, 2);
+        let main_path = dir.join("src/main.zig").display().to_string();
+        for (i, d) in diags.iter().enumerate() {
+            assert_eq!(d.file, main_path, "diag {i}");
+            assert_eq!(d.line, 2, "diag {i}");
+            assert_eq!(d.column, 1, "diag {i}");
+        }
         // Frame do usuário (fora da toolchain) permanece intacto.
         let mut user = vec![Diagnostic {
             file: dir.join("src/main.zig").display().to_string(),
             line: 3,
             column: 5,
             message: "teste 'main.test.falha-x' falhou".to_string(),
+            detail: None,
+            notes: Vec::new(),
         }];
         relocate_std_test_frames(&mut user, &dir, "/tc/zig-0.17.1");
         assert_eq!(user[0].line, 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absolutize_torna_absolutos_erros_e_notas() {
+        let mut diags = vec![Diagnostic {
+            file: "src/e.zig".into(),
+            line: 5,
+            column: 25,
+            message: "erro".into(),
+            detail: None,
+            notes: vec![
+                diagnostics::Note {
+                    file: "src/e.zig".into(),
+                    line: 2,
+                    column: 12,
+                    message: "nota relativa".into(),
+                },
+                diagnostics::Note {
+                    file: "/opt/std.zig".into(),
+                    line: 10,
+                    column: 1,
+                    message: "nota absoluta".into(),
+                },
+            ],
+        }];
+        absolutize(&mut diags, Path::new("/proj"));
+        assert_eq!(diags[0].file, "/proj/src/e.zig");
+        assert_eq!(diags[0].notes[0].file, "/proj/src/e.zig");
+        assert_eq!(diags[0].notes[1].file, "/opt/std.zig");
+    }
+
+    #[test]
+    fn outcome_from_output_cobre_falha_nao_reconhecida_com_diagnostico_generico() {
+        use std::os::unix::process::ExitStatusExt;
+        let tc = Toolchain {
+            root: PathBuf::from("/opt/toolchain"),
+            zig: PathBuf::from("/opt/toolchain/zig-0.17.1/zig"),
+            zls: PathBuf::from("/opt/toolchain/zls-0.17.1/zls"),
+        };
+        let zr = ZigRun {
+            status: Some(ExitStatus::from_raw(1 << 8)),
+            stdout: String::new(),
+            stderr: "saida desconhecida sem formato de erro nem de teste\n".into(),
+            timed_out: false,
+        };
+        let out = outcome_from_output(
+            zr,
+            Mode::Test,
+            &tc,
+            Path::new("/proj"),
+            Path::new("/proj/t.zig"),
+            None,
+            Duration::from_secs(10),
+            true,
+        );
+        assert!(!out.success);
+        assert_eq!(out.diagnostics.len(), 1);
+        assert_eq!(out.diagnostics[0].file, "/proj/t.zig");
+        assert!(out.diagnostics[0].message.contains("zig saiu com"));
     }
 
     #[test]

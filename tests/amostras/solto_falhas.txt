@@ -1,0 +1,76 @@
+1/5 t.test.igual...expected 3, found 2
+FAIL (TestExpectedEqual)
+/opt/toolchain/zig-0.17.1/lib/std/testing.zig:93:17: 0x1255814 in expectEqualInner__func_1001 (std.zig)
+                return error.TestExpectedEqual;
+                ^
+/opt/toolchain/zig-0.17.1/lib/std/testing.zig:57:5: 0x12558e9 in expectEqual (t.zig)
+    return expectEqualInner(T, expected, actual);
+    ^
+/tmp/anvil-exemplo/solto/t.zig:7:16: 0x1255930 in test.igual (t.zig)
+test "igual" { try std.testing.expectEqual(@as(u32, 3), try f(2)); }
+               ^
+2/5 t.test.texto...
+====== expected this output: =========
+ola mundo␃
+
+======== instead found this: =========
+ola mundao␃
+
+======================================
+First difference occurs on line 1:
+expected:
+ola mundo
+        ^ ('\x6f')
+found:
+ola mundao
+        ^ ('\x61')
+FAIL (TestExpectedEqual)
+/opt/toolchain/zig-0.17.1/lib/std/testing.zig:696:9: 0x1251cc5 in expectEqualStrings (std.zig)
+        return error.TestExpectedEqual;
+        ^
+/tmp/anvil-exemplo/solto/t.zig:8:16: 0x1251df3 in test.texto (t.zig)
+test "texto" { try std.testing.expectEqualStrings("ola mundo", "ola mundao"); }
+               ^
+3/5 t.test.erro...FAIL (GrandeDemais)
+/tmp/anvil-exemplo/solto/t.zig:4:16: 0x12519d9 in f (t.zig)
+    if (n > 3) return error.GrandeDemais;
+               ^
+/tmp/anvil-exemplo/solto/t.zig:9:19: 0x1251a8b in test.erro (t.zig)
+test "erro" { _ = try f(9); }
+                  ^
+4/5 t.test.vaza...OK
+[SafeAllocator] (err): leaked [addr: 7f80ad07c010, len: 10 (0xa) align: 1] allocated at: 
+/tmp/anvil-exemplo/solto/t.zig:10:50: 0x1251946 in test.vaza (t.zig)
+test "vaza" { _ = try std.testing.allocator.alloc(u8, 10); }
+                                                 ^
+/opt/toolchain/zig-0.17.1/lib/compiler/test_runner.zig:295:25: 0x12051d1 in mainTerminal (test_runner.zig)
+        if (test_fn.func()) |_| {
+                        ^
+/opt/toolchain/zig-0.17.1/lib/compiler/test_runner.zig:74:28: 0x12049b2 in main (test_runner.zig)
+        return mainTerminal(init);
+                           ^
+/opt/toolchain/zig-0.17.1/lib/std/start.zig:789:88: 0x120114f in callMain (std.zig)
+    if (fn_info.param_types[0].? == std.process.Init.Minimal) return wrapMain(root.main(.{
+                                                                                       ^
+/opt/toolchain/zig-0.17.1/lib/std/start.zig:248:5: 0x1200b31 in _start (std.zig)
+    asm volatile (switch (native_arch) {
+    ^
+
+5/5 t.test.panico...thread 2870 panic: index out of bounds: index 5, len 2
+/tmp/anvil-exemplo/solto/t.zig:11:96: 0x1251223 in test.panico (t.zig)
+test "panico" { var i: usize = 5; _ = &i; const a = [_]u8{ 1, 2 }; std.debug.print("{d}\n", .{a[i]}); }
+                                                                                               ^
+/opt/toolchain/zig-0.17.1/lib/compiler/test_runner.zig:295:25: 0x12051d1 in mainTerminal (test_runner.zig)
+        if (test_fn.func()) |_| {
+                        ^
+/opt/toolchain/zig-0.17.1/lib/compiler/test_runner.zig:74:28: 0x12049b2 in main (test_runner.zig)
+        return mainTerminal(init);
+                           ^
+/opt/toolchain/zig-0.17.1/lib/std/start.zig:789:88: 0x120114f in callMain (std.zig)
+    if (fn_info.param_types[0].? == std.process.Init.Minimal) return wrapMain(root.main(.{
+                                                                                       ^
+/opt/toolchain/zig-0.17.1/lib/std/start.zig:248:5: 0x1200b31 in _start (std.zig)
+    asm volatile (switch (native_arch) {
+    ^
+error: the following test command terminated with signal ABRT:
+/tmp/cache/o/80de5e1095ab0fe9c1ca36c35c2a70ee/test --seed=0x33ff6f8e

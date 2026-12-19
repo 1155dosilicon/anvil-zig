@@ -1,11 +1,26 @@
-//! Extração de diagnósticos (arquivo, linha, coluna, mensagem) da saída do Zig.
+//! Extração de diagnósticos (arquivo, linha, coluna, mensagem, detalhe e notas)
+//! da saída do Zig.
 //!
-//! Dois formatos são tratados:
-//! - erros de compilação: `arquivo:linha:coluna: error: mensagem`;
-//! - falhas de teste em runtime: linha `N/M nome...FAIL (Erro)` seguida de
-//!   frames de stack no formato `arquivo:linha:coluna: 0x... in símbolo`.
+//! Três formatos são tratados:
+//! - erros de compilação (`arquivo:linha:coluna: error: mensagem`) e suas
+//!   notas (`: note: `);
+//! - falhas de teste em arquivo solto (`zig test`): linhas `N/M nome...` com
+//!   saída, `FAIL (Erro)`, vazamento, log, pânico ou queda do processo;
+//! - falhas de teste em projeto (`zig build test`): cabeçalhos
+//!   `error: 'nome' failed:/leaked/logged/terminated/exited` com corpo indentado.
 
 use serde::Serialize;
+
+const DETAIL_MAX_CHARS: usize = 2000;
+const TRUNC_SUFFIX: &str = "... [cortado]";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Note {
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+    pub message: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Diagnostic {
@@ -13,10 +28,28 @@ pub struct Diagnostic {
     pub line: u32,
     pub column: u32,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<Note>,
 }
 
-/// Divide um cabeçalho `arquivo:linha:coluna` da direita para a esquerda,
-/// para tolerar `:` no caminho do arquivo.
+/// Remove espaços das pontas e limita a `DETAIL_MAX_CHARS` caracteres em
+/// fronteira UTF-8, terminando em `... [cortado]` quando há corte.
+fn clean_detail(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= DETAIL_MAX_CHARS {
+        return Some(trimmed.to_string());
+    }
+    let keep = DETAIL_MAX_CHARS - TRUNC_SUFFIX.chars().count();
+    let cut = trimmed.char_indices().nth(keep).map(|(i, _)| i).unwrap_or(trimmed.len());
+    Some(format!("{}{TRUNC_SUFFIX}", &trimmed[..cut]))
+}
+
+/// Divide `arquivo:linha:coluna` da direita para a esquerda (tolera `:` no caminho).
 fn split_location(head: &str) -> Option<(String, u32, u32)> {
     let mut parts = head.rsplitn(3, ':');
     let column = parts.next()?.parse().ok()?;
@@ -28,172 +61,420 @@ fn split_location(head: &str) -> Option<(String, u32, u32)> {
     Some((file.to_string(), line, column))
 }
 
-/// Erros de compilação localizados (`: error: `). Notas e erros sem
-/// localização (ex.: "error: the following command failed") são ignorados.
+/// Erros de compilação localizados (`: error: `) e as notas (`: note: `) que
+/// os seguem. Notas sem erro anterior e erros sem localização são ignorados.
 pub fn parse_compile_errors(stderr: &str) -> Vec<Diagnostic> {
-    const MARK: &str = ": error: ";
-    let mut out = Vec::new();
+    let mut out: Vec<Diagnostic> = Vec::new();
+    let mut accept_notes = false;
     for line in stderr.lines() {
-        if let Some(idx) = line.find(MARK) {
-            if let Some((file, line_no, column)) = split_location(&line[..idx]) {
-                out.push(Diagnostic {
-                    file,
-                    line: line_no,
-                    column,
-                    message: line[idx + MARK.len()..].to_string(),
-                });
+        if let Some((i, (file, l, c))) =
+            line.find(": error: ").and_then(|i| split_location(&line[..i]).map(|loc| (i, loc)))
+        {
+            out.push(Diagnostic {
+                file, line: l, column: c, message: line[i + 9..].to_string(),
+                detail: None, notes: Vec::new(),
+            });
+            accept_notes = true;
+        } else if accept_notes {
+            if let Some((i, (file, l, c))) =
+                line.find(": note: ").and_then(|i| split_location(&line[..i]).map(|loc| (i, loc)))
+            {
+                if let Some(last) = out.last_mut() {
+                    last.notes.push(Note { file, line: l, column: c, message: line[i + 8..].to_string() });
+                }
+            } else if line.starts_with("error: ") {
+                accept_notes = false;
             }
         }
     }
     out
 }
 
-/// Linha de falha de teste: `1/1 nome...FAIL (Erro)`.
-fn parse_fail(line: &str) -> Option<(String, String)> {
-    let idx = line.find("...FAIL")?;
-    let head = &line[..idx];
-    let name = head.split_once(' ').map(|(_, n)| n).unwrap_or(head);
-    let rest = &line[idx..];
-    let open = rest.find('(')?;
-    let close = rest.find(')')?;
-    if close <= open + 1 {
-        return None;
-    }
-    Some((name.to_string(), rest[open + 1..close].to_string()))
+/// Rótulo do teste após `.test.` (ex.: `a.test.foo` -> `foo`).
+pub fn test_label(name: &str) -> &str {
+    name.split_once(".test.").map(|(_, l)| l).unwrap_or(name)
 }
 
-struct Frame {
-    file: String,
-    line: u32,
-    column: u32,
+/// Procura a linha (base 1) de `test "<label>"` em um texto-fonte Zig.
+pub fn find_test_line(source: &str, label: &str) -> Option<u32> {
+    if source.is_empty() || label.is_empty() {
+        return None;
+    }
+    let needle = format!("test \"{label}\"");
+    source.lines().enumerate().find(|(_, l)| l.contains(&needle)).map(|(i, _)| (i + 1) as u32)
 }
 
 /// Frame de stack: `arquivo:linha:coluna: 0x... in símbolo (módulo)`.
-/// A linha pode vir indentada (zig build test); o trim remove os espaços.
-fn parse_frame(line: &str) -> Option<Frame> {
+fn parse_frame(line: &str) -> Option<(String, u32, u32)> {
     let line = line.trim();
     let idx = line.find(": 0x")?;
-    if !line[idx..].contains(" in ") {
+    line[idx..].contains(" in ").then(|| split_location(&line[..idx]))?
+}
+
+fn is_frame_line(line: &str) -> bool {
+    parse_frame(line).is_some() || line.trim().starts_with("???:?:?: 0x")
+}
+
+fn is_leak_line(line: &str) -> bool {
+    line.trim_start().starts_with("[SafeAllocator] (err): leaked ")
+}
+
+fn split_leaks<'a>(lines: &'a [&'a str]) -> (&'a [&'a str], &'a [&'a str]) {
+    let idx = lines.iter().position(|l| is_leak_line(l)).unwrap_or(lines.len());
+    (&lines[..idx], &lines[idx..])
+}
+
+/// Extrai `[escopo] (err): ...` de uma linha de log (exceto `SafeAllocator`).
+fn extract_err_log_line(line: &str) -> Option<&str> {
+    if is_leak_line(line) {
         return None;
     }
-    let (file, line, column) = split_location(&line[..idx])?;
-    Some(Frame { file, line, column })
+    let (before, _) = line.split_once("] (err): ")?;
+    let open = before.rfind('[')?;
+    let scope = &before[open + 1..];
+    (!scope.is_empty() && !scope.contains(']') && !scope.contains(' '))
+        .then(|| line[open..].trim_end())
 }
 
-/// Linha de progresso de teste: `N/M nome...OK` / `N/M nome...FAIL`.
-fn is_progress(line: &str) -> bool {
-    match line.split_once('/') {
-        Some((n, rest)) => !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && rest.contains(' '),
-        None => false,
-    }
-}
-
-fn finish_failure(
-    name: String,
-    error: String,
-    frames: Vec<Frame>,
-    source_file: &str,
-    toolchain_root: &str,
-) -> Diagnostic {
-    // Prefere o primeiro frame fora da toolchain (código do usuário);
-    // se não houver, usa o primeiro frame; sem frames, o arquivo de origem.
-    let frame = frames
-        .iter()
-        .find(|f| !f.file.starts_with(toolchain_root))
-        .or_else(|| frames.first());
-    let (file, line, column) = match frame {
-        Some(f) => (f.file.clone(), f.line, f.column),
-        None => (source_file.to_string(), 1, 1),
-    };
-    Diagnostic {
-        file,
-        line,
-        column,
-        message: format!("teste '{name}' falhou: {error}"),
-    }
-}
-
-/// Falhas de teste em runtime. `toolchain_root` é o prefixo dos caminhos da
-/// toolchain, usado para ignorar frames da biblioteca padrão.
-pub fn parse_test_failures(stderr: &str, source_file: &str, toolchain_root: &str) -> Vec<Diagnostic> {
-    let mut out = Vec::new();
-    let mut current: Option<(String, String, Vec<Frame>)> = None;
-    for line in stderr.lines() {
-        if let Some((name, error)) = parse_fail(line) {
-            if let Some((n, e, fs)) = current.take() {
-                out.push(finish_failure(n, e, fs, source_file, toolchain_root));
-            }
-            current = Some((name, error, Vec::new()));
-        } else if is_progress(line) || line.contains(" passed;") {
-            if let Some((n, e, fs)) = current.take() {
-                out.push(finish_failure(n, e, fs, source_file, toolchain_root));
-            }
-        } else if let Some(frame) = parse_frame(line) {
-            if let Some((_, _, fs)) = &mut current {
-                fs.push(frame);
+/// Extrai `(texto antes, mensagem)` de `...thread <id> panic: <mensagem>`.
+fn split_panic_line(line: &str) -> Option<(&str, &str)> {
+    let mut search = 0;
+    while let Some(rel) = line[search..].find("thread ") {
+        let pos = search + rel;
+        let after = &line[pos + 7..];
+        let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 {
+            if let Some(msg) = after[digits..].strip_prefix(" panic: ") {
+                return Some((&line[..pos], msg.trim()));
             }
         }
+        search = pos + 7;
     }
-    if let Some((n, e, fs)) = current.take() {
-        out.push(finish_failure(n, e, fs, source_file, toolchain_root));
+    None
+}
+
+fn join_detail(lines: &[&str], extra: &str) -> Option<String> {
+    if extra.is_empty() {
+        return clean_detail(&lines.join("\n"));
+    }
+    let mut parts = lines.to_vec();
+    parts.push(extra);
+    clean_detail(&parts.join("\n"))
+}
+
+/// Contexto e operações comuns aos dois modos (arquivo solto e projeto).
+struct TestCtx<'a> {
+    fallback: &'a str,
+    source: &'a str,
+    tc_root: &'a str,
+}
+
+impl TestCtx<'_> {
+    /// Monta diagnóstico com o primeiro frame fora da toolchain; sem ele, tenta
+    /// `test "<rótulo>"` no fonte (modo solto), primeiro frame ou `fallback:1:1`.
+    fn diag_from_parts(
+        &self,
+        name: &str,
+        message: String,
+        detail: Option<String>,
+        frame_lines: &[&str],
+    ) -> Diagnostic {
+        let frames: Vec<_> = frame_lines.iter().filter_map(|l| parse_frame(l)).collect();
+        let (file, line, column) = frames
+            .iter()
+            .find(|(f, _, _)| self.tc_root.is_empty() || !f.starts_with(self.tc_root))
+            .cloned()
+            .or_else(|| find_test_line(self.source, test_label(name)).map(|l| (self.fallback.to_string(), l, 1)))
+            .or_else(|| frames.into_iter().next())
+            .unwrap_or_else(|| (self.fallback.to_string(), 1, 1));
+        Diagnostic { file, line, column, message, detail, notes: Vec::new() }
+    }
+
+    /// Função única para montar diagnóstico a partir de um bloco de linhas:
+    /// texto antes do primeiro frame vira `detail`, frames definem a posição.
+    fn diag_from_lines(&self, name: &str, msg: String, lines: &[&str], extra: &str) -> Diagnostic {
+        let ff = lines.iter().position(|l| is_frame_line(l)).unwrap_or(lines.len());
+        self.diag_from_parts(name, msg, join_detail(&lines[..ff], extra), &lines[ff..])
+    }
+
+    fn emit_leak(&self, name: &str, leak_lines: &[&str], out: &mut Vec<Diagnostic>) {
+        if leak_lines.is_empty() {
+            return;
+        }
+        let headers: Vec<&str> =
+            leak_lines.iter().copied().filter(|l| is_leak_line(l)).map(str::trim).collect();
+        let msg = format!("teste '{name}' vazou memória");
+        if headers.is_empty() {
+            out.push(self.diag_from_lines(name, msg, leak_lines, ""));
+        } else {
+            out.push(self.diag_from_parts(name, msg, clean_detail(&headers.join("\n")), leak_lines));
+        }
+    }
+
+    fn emit_err_logs(&self, name: &str, lines: &[&str], out: &mut Vec<Diagnostic>) {
+        let logs: Vec<&str> = lines.iter().filter_map(|l| extract_err_log_line(l)).collect();
+        if !logs.is_empty() {
+            let msg = format!("teste '{name}' registrou erro no log");
+            out.push(self.diag_from_parts(name, msg, clean_detail(&logs.join("\n")), &[]));
+        }
+    }
+
+    fn emit_crash(&self, name: &str, lines: &[&str], fallback: &str, unrun: usize, out: &mut Vec<Diagnostic>) {
+        let unrun_msg = match unrun {
+            0 => String::new(),
+            1 => "1 teste não rodou".into(),
+            n => format!("{n} testes não rodaram"),
+        };
+        if let Some((idx, (before, msg))) =
+            lines.iter().enumerate().find_map(|(i, l)| split_panic_line(l).map(|p| (i, p)))
+        {
+            let mut pre = lines[..idx].to_vec();
+            if !before.is_empty() {
+                pre.push(before);
+            }
+            let title = format!("teste '{name}' derrubou o processo: {msg}");
+            out.push(self.diag_from_parts(name, title, join_detail(&pre, &unrun_msg), &lines[idx + 1..]));
+        } else {
+            let title = format!("teste '{name}' derrubou o processo: {fallback}");
+            out.push(self.diag_from_lines(name, title, lines, &unrun_msg));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Modo arquivo solto (`zig test`)
+// ---------------------------------------------------------------------------
+
+/// Separa `nome...resto` depois de `N/M `. Entre os cortes em `...`, escolhe o
+/// primeiro cujo rótulo (após `.test.`) aparece no fonte como `test "RÓTULO"`;
+/// se nenhum aparecer, corta no primeiro `...`.
+fn split_progress_name<'a>(after_num: &'a str, source_text: &str) -> Option<(&'a str, &'a str)> {
+    let mut first: Option<(&'a str, &'a str)> = None;
+    let mut start = 0;
+    while let Some(rel) = after_num[start..].find("...") {
+        let idx = start + rel;
+        let (name, rest) = (&after_num[..idx], &after_num[idx + 3..]);
+        if !name.is_empty() {
+            if first.is_none() {
+                first = Some((name, rest));
+            }
+            if let Some((_, label)) = name.split_once(".test.") {
+                if find_test_line(source_text, label).is_some() {
+                    return Some((name, rest));
+                }
+            }
+        }
+        start = idx + 1;
+    }
+    first
+}
+
+/// Linha de progresso válida: `N/M nome...resto`, só aceita se `N` for o
+/// próximo número da sequência (começando em 1) e `M` for o mesmo total.
+fn parse_progress<'a>(
+    line: &'a str,
+    expected: Option<(usize, usize)>,
+    source_text: &str,
+) -> Option<(usize, usize, &'a str, &'a str)> {
+    let (n_str, rest) = line.split_once('/')?;
+    let (m_str, after_space) = rest.split_once(' ')?;
+    if !n_str.bytes().all(|b| b.is_ascii_digit()) || !m_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (n, m): (usize, usize) = (n_str.parse().ok()?, m_str.parse().ok()?);
+    if n == 0 || n > m || expected.map_or(n != 1, |(en, em)| n != en || m != em) {
+        return None;
+    }
+    let (name, tail) = split_progress_name(after_space, source_text)?;
+    Some((n, m, name, tail))
+}
+
+/// Linha final de resumo do `test_runner.zig` (só aparece após o último teste).
+fn is_test_summary(line: &str, total: usize) -> bool {
+    if let Some(n) = line.strip_prefix("All ").and_then(|r| r.strip_suffix(" tests passed.")) {
+        return n.parse::<usize>() == Ok(total);
+    }
+    let Some((p, r)) = line.split_once(" passed; ") else { return false };
+    let Some((s, r)) = r.split_once(" skipped; ") else { return false };
+    let Some(f) = r.strip_suffix(" failed.") else { return false };
+    matches!((p.parse::<usize>(), s.parse::<usize>(), f.parse::<usize>()), (Ok(p), Ok(s), Ok(f)) if p + s + f == total)
+}
+
+/// Separa `[texto antes]error: the following test command ...:` (o Zig pode
+/// colar o rodapé na mesma linha do progresso ou da saída sem quebra).
+fn split_test_cmd_footer(line: &str) -> Option<(&str, String)> {
+    const MARK: &str = "error: the following test command ";
+    let idx = line.rfind(MARK)?;
+    let body = line[idx + MARK.len()..].strip_suffix(':')?;
+    let reason = if let Some(sig) = body.strip_prefix("terminated with signal ") {
+        format!("sinal {sig}")
+    } else if let Some(code) = body.strip_prefix("failed with exit code ") {
+        format!("código {code}")
+    } else {
+        return None;
+    };
+    Some((&line[..idx], reason))
+}
+
+/// Separa `[texto antes]FAIL (Erro)` no fim de uma linha.
+fn split_fail_line(line: &str) -> Option<(&str, &str)> {
+    let body = line.strip_suffix('\r').unwrap_or(line).strip_suffix(')')?;
+    let idx = body.rfind("FAIL (")?;
+    let err = &body[idx + 6..];
+    (!err.is_empty() && !err.contains('(') && !err.contains(')')).then_some((&body[..idx], err))
+}
+
+/// Falhas de teste em runtime no modo arquivo solto (`zig test`).
+/// `source_text` é o conteúdo do arquivo-fonte (usado para desambiguar `...`
+/// no nome do teste e localizar testes sem stack trace).
+pub fn parse_test_failures(
+    stderr: &str,
+    source_file: &str,
+    source_text: &str,
+    toolchain_root: &str,
+) -> Vec<Diagnostic> {
+    let ctx = TestCtx { fallback: source_file, source: source_text, tc_root: toolchain_root };
+    let mut blocks: Vec<(usize, usize, &str, Vec<&str>)> = Vec::new();
+    let mut expected: Option<(usize, usize)> = None;
+    let (mut in_footer, mut saw_summary) = (false, false);
+    let mut footer_reason: Option<String> = None;
+
+    for raw in stderr.lines() {
+        let (line, line_footer) = match split_test_cmd_footer(raw) {
+            Some((before, reason)) => (before, Some(reason)),
+            None => (raw, None),
+        };
+        if !in_footer && (line_footer.is_none() || !line.is_empty()) {
+            if blocks.last().is_some_and(|b| b.0 == b.1 && is_test_summary(line, b.1)) {
+                in_footer = true;
+                saw_summary = true;
+            } else if let Some((n, m, name, tail)) = parse_progress(line, expected, source_text) {
+                expected = Some((n + 1, m));
+                blocks.push((n, m, name, vec![tail]));
+            } else if let Some(current) = blocks.last_mut() {
+                current.3.push(line);
+            }
+        }
+        if let Some(reason) = line_footer {
+            footer_reason = Some(reason);
+            in_footer = true;
+        }
+    }
+
+    let mut out = Vec::new();
+    let last_idx = blocks.len().saturating_sub(1);
+    for (i, (index, total, name, lines)) in blocks.iter().enumerate() {
+        let (main, leak_lines) = split_leaks(lines);
+        let first_frame = main.iter().position(|l| is_frame_line(l)).unwrap_or(main.len());
+        let fail = main[..first_frame]
+            .iter()
+            .rposition(|l| !l.trim().is_empty())
+            .and_then(|fi| split_fail_line(main[fi]).map(|(p, e)| (fi, p, e)));
+
+        if let Some((fi, prefix, err_name)) = fail {
+            let detail = join_detail(&main[..fi], prefix);
+            let msg = format!("teste '{name}' falhou: {err_name}");
+            out.push(ctx.diag_from_parts(name, msg, detail, &main[fi + 1..]));
+            ctx.emit_leak(name, leak_lines, &mut out);
+        } else if i == last_idx
+            && !saw_summary
+            && (footer_reason.is_some() || main.iter().any(|l| split_panic_line(l).is_some()))
+        {
+            let reason = footer_reason.as_deref().unwrap_or("pânico");
+            ctx.emit_crash(name, main, reason, total.saturating_sub(*index), &mut out);
+        } else {
+            ctx.emit_err_logs(name, main, &mut out);
+            ctx.emit_leak(name, leak_lines, &mut out);
+        }
     }
     out
 }
 
-/// Nome de teste no cabeçalho do `zig build test`: `error: 'nome' failed:`.
-fn build_fail_name(trimmed: &str) -> Option<String> {
-    let rest = trimmed.strip_prefix("error: ")?.strip_prefix('\'')?;
-    let end = rest.find('\'')?;
-    if rest[end..].contains("failed:") {
-        Some(rest[..end].to_string())
-    } else {
-        None
+// ---------------------------------------------------------------------------
+// Modo projeto (`zig build test`)
+// ---------------------------------------------------------------------------
+
+enum BuildBlockKind {
+    Failed,
+    Leaked,
+    Logged,
+    Crashed(String),
+}
+
+/// Cabeçalho de erro de teste no `zig build test` (sempre na coluna 0).
+fn parse_build_header(line: &str) -> Option<(&str, BuildBlockKind)> {
+    let rest = line.strip_prefix("error: '")?;
+    if let Some(name) = rest
+        .strip_suffix("' failed:")
+        .or_else(|| rest.strip_suffix("' failed without output"))
+        .or_else(|| rest.strip_suffix("' errored"))
+    {
+        return Some((name, BuildBlockKind::Failed));
     }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some((n, c)) = rest.strip_suffix(" allocations:").and_then(|r| r.rsplit_once("' leaked ")) {
+        return digits(c).then_some((n, BuildBlockKind::Leaked));
+    }
+    if let Some((n, c)) = rest.strip_suffix(" errors:").and_then(|r| r.rsplit_once("' logged ")) {
+        return digits(c).then_some((n, BuildBlockKind::Logged));
+    }
+    let core = rest.strip_suffix(" with stderr:").unwrap_or(rest);
+    if let Some((n, sig)) = core.rsplit_once("' terminated with signal ") {
+        return (!sig.is_empty()).then(|| (n, BuildBlockKind::Crashed(format!("sinal {sig}"))));
+    }
+    if let Some((n, code)) = core.rsplit_once("' exited with code ") {
+        return (!code.is_empty()).then(|| (n, BuildBlockKind::Crashed(format!("código {code}"))));
+    }
+    None
 }
 
-/// Fecha uma falha do `zig build test` escolhendo o primeiro frame fora da
-/// toolchain (código do usuário); sem frames, não há diagnóstico localizável.
-fn finish_build_failure(name: String, frames: Vec<Frame>, toolchain_root: &str) -> Option<Diagnostic> {
-    let frame = frames
-        .iter()
-        .find(|f| !f.file.starts_with(toolchain_root))
-        .or_else(|| frames.first())?;
-    Some(Diagnostic {
-        file: frame.file.clone(),
-        line: frame.line,
-        column: frame.column,
-        message: format!("teste '{name}' falhou"),
-    })
-}
-
-/// Falhas de teste do `zig build test`: o cabeçalho é `error: 'nome' failed:`
-/// (sem localização) e a posição vem nos frames de stack que o seguem.
-/// `toolchain_root` ignora os frames da biblioteca padrão.
-pub fn parse_build_test_failures(stderr: &str, toolchain_root: &str) -> Vec<Diagnostic> {
-    let mut out = Vec::new();
-    let mut current: Option<(String, Vec<Frame>)> = None;
+/// Falhas de teste do `zig build test`: cada bloco começa na coluna 0 com
+/// `error: 'nome' ...` e o corpo vem indentado por 7 espaços.
+pub fn parse_build_test_failures(
+    stderr: &str,
+    fallback_file: &str,
+    toolchain_root: &str,
+) -> Vec<Diagnostic> {
+    let ctx = TestCtx { fallback: fallback_file, source: "", tc_root: toolchain_root };
+    let mut blocks: Vec<(&str, BuildBlockKind, Vec<&str>)> = Vec::new();
+    let mut active = false;
     for line in stderr.lines() {
-        let trimmed = line.trim();
-        if let Some(name) = build_fail_name(trimmed) {
-            if let Some((n, fs)) = current.take() {
-                out.extend(finish_build_failure(n, fs, toolchain_root));
-            }
-            current = Some((name, Vec::new()));
-        } else if let Some(frame) = parse_frame(line) {
-            if let Some((_, fs)) = &mut current {
-                fs.push(frame);
-            }
-        } else if trimmed.starts_with("failed command:")
-            || trimmed.starts_with("Build Summary:")
-            || trimmed.starts_with("error:")
-        {
-            if let Some((n, fs)) = current.take() {
-                out.extend(finish_build_failure(n, fs, toolchain_root));
+        if let Some((name, kind)) = parse_build_header(line) {
+            blocks.push((name, kind, Vec::new()));
+            active = true;
+        } else if !line.is_empty() && !line.starts_with(' ') {
+            active = false;
+        } else if active {
+            if let Some(cur) = blocks.last_mut() {
+                cur.2.push(line);
             }
         }
     }
-    if let Some((n, fs)) = current.take() {
-        out.extend(finish_build_failure(n, fs, toolchain_root));
+
+    let mut out = Vec::new();
+    for (name, kind, lines) in &blocks {
+        // Remove a indentação fixa de 7 espaços do `zig build`, preservando o resto.
+        let stripped: Vec<&str> = lines
+            .iter()
+            .map(|l| l.strip_prefix("       ").unwrap_or(if l.trim().is_empty() { "" } else { l }))
+            .collect();
+        match kind {
+            BuildBlockKind::Failed => {
+                let (main, leaks) = split_leaks(&stripped);
+                out.push(ctx.diag_from_lines(name, format!("teste '{name}' falhou"), main, ""));
+                ctx.emit_leak(name, leaks, &mut out);
+            }
+            BuildBlockKind::Leaked => {
+                let (pre, leaks) = split_leaks(&stripped);
+                ctx.emit_err_logs(name, pre, &mut out);
+                ctx.emit_leak(name, if leaks.is_empty() { &stripped } else { leaks }, &mut out);
+            }
+            BuildBlockKind::Logged => {
+                let msg = format!("teste '{name}' registrou erro no log");
+                out.push(ctx.diag_from_lines(name, msg, &stripped, ""));
+            }
+            BuildBlockKind::Crashed(reason) => ctx.emit_crash(name, &stripped, reason, 0, &mut out),
+        }
     }
     out
 }
@@ -222,6 +503,8 @@ error: the following command failed with exit code 1:
                 line: 2,
                 column: 19,
                 message: "type 'u8' cannot represent integer value '300'".into(),
+                detail: None,
+                notes: Vec::new(),
             }
         );
     }
@@ -258,7 +541,7 @@ error: the following test command failed with exit code 1:
 
     #[test]
     fn parse_test_failures_prefers_user_frame() {
-        let diags = parse_test_failures(TEST_STDERR, "/proj/badtest.zig", "/tc/zig-0.17.1");
+        let diags = parse_test_failures(TEST_STDERR, "/proj/badtest.zig", "", "/tc/zig-0.17.1");
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].file, "/proj/badtest.zig");
         assert_eq!(diags[0].line, 3);
@@ -270,7 +553,7 @@ error: the following test command failed with exit code 1:
     #[test]
     fn parse_test_failures_without_frames_falls_back_to_source() {
         let stderr = "1/1 t.test.x...FAIL (TestUnexpectedResult)\n0 passed; 0 skipped; 1 failed.\n";
-        let diags = parse_test_failures(stderr, "/proj/t.zig", "/tc");
+        let diags = parse_test_failures(stderr, "/proj/t.zig", "", "/tc");
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].file, "/proj/t.zig");
         assert_eq!(diags[0].line, 1);
@@ -279,7 +562,7 @@ error: the following test command failed with exit code 1:
     #[test]
     fn parse_test_failures_ignores_passing_output() {
         let stderr = "1/1 good.test.ok...OK\nAll 1 tests passed.\n";
-        assert!(parse_test_failures(stderr, "/proj/good.zig", "/tc").is_empty());
+        assert!(parse_test_failures(stderr, "/proj/good.zig", "", "/tc").is_empty());
     }
 
     const BUILD_TEST_STDERR: &str = "\
@@ -301,7 +584,7 @@ test transitive failure
 
     #[test]
     fn parse_build_test_failures_locates_user_frame() {
-        let diags = parse_build_test_failures(BUILD_TEST_STDERR, "/tc/zig-0.17.1");
+        let diags = parse_build_test_failures(BUILD_TEST_STDERR, "/proj/build.zig", "/tc/zig-0.17.1");
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].file, "/proj/src/main.zig");
         assert_eq!(diags[0].line, 4);
@@ -312,13 +595,587 @@ test transitive failure
     #[test]
     fn parse_build_test_failures_ignores_passing_build() {
         let stderr = "Build Summary: 3/3 steps succeeded; 1/1 tests passed\n";
-        assert!(parse_build_test_failures(stderr, "/tc").is_empty());
+        assert!(parse_build_test_failures(stderr, "/proj/build.zig", "/tc").is_empty());
     }
 
     #[test]
     fn diagnostic_serializes_with_english_field_names() {
-        let d = Diagnostic { file: "a.zig".into(), line: 2, column: 3, message: "erro".into() };
+        let d = Diagnostic {
+            file: "a.zig".into(),
+            line: 2,
+            column: 3,
+            message: "erro".into(),
+            detail: None,
+            notes: Vec::new(),
+        };
         let json = serde_json::to_string(&d).unwrap();
         assert_eq!(json, r#"{"file":"a.zig","line":2,"column":3,"message":"erro"}"#);
+    }
+
+    #[test]
+    fn diagnostic_serializes_detail_and_notes_when_present() {
+        let d = Diagnostic {
+            file: "a.zig".into(),
+            line: 5,
+            column: 1,
+            message: "erro".into(),
+            detail: Some("expected 3, found 2".into()),
+            notes: vec![Note {
+                file: "a.zig".into(),
+                line: 2,
+                column: 12,
+                message: "declared here".into(),
+            }],
+        };
+        let json = serde_json::to_string(&d).unwrap();
+        assert_eq!(
+            json,
+            r#"{"file":"a.zig","line":5,"column":1,"message":"erro","detail":"expected 3, found 2","notes":[{"file":"a.zig","line":2,"column":12,"message":"declared here"}]}"#
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Testes com todas as amostras reais de tests/amostras/*
+    // -----------------------------------------------------------------------
+
+    const TC_ROOT: &str = "/opt/toolchain";
+
+    const TEXTO_DIFF: &str = "\
+====== expected this output: =========
+ola mundo␃
+
+======== instead found this: =========
+ola mundao␃
+
+======================================
+First difference occurs on line 1:
+expected:
+ola mundo
+        ^ ('\\x6f')
+found:
+ola mundao
+        ^ ('\\x61')";
+
+    #[test]
+    fn amostra_compilacao_notas() {
+        let stderr = include_str!("../tests/amostras/compilacao_notas.txt");
+        let diags = parse_compile_errors(stderr);
+        assert_eq!(
+            diags,
+            vec![
+                Diagnostic {
+                    file: "e.zig".into(),
+                    line: 5,
+                    column: 25,
+                    message: "expected type 'u32', found '[]const u8'".into(),
+                    detail: None,
+                    notes: vec![Note {
+                        file: "e.zig".into(),
+                        line: 2,
+                        column: 12,
+                        message: "parameter type declared here".into(),
+                    }],
+                },
+                Diagnostic {
+                    file: "e.zig".into(),
+                    line: 8,
+                    column: 29,
+                    message: "type 'u8' cannot represent integer value '300'".into(),
+                    detail: None,
+                    notes: Vec::new(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn amostra_solto_falhas() {
+        let stderr = include_str!("../tests/amostras/solto_falhas.txt");
+        let diags = parse_test_failures(stderr, "/tmp/anvil-exemplo/solto/t.zig", "", TC_ROOT);
+        assert_eq!(
+            diags,
+            vec![
+                Diagnostic {
+                    file: "/tmp/anvil-exemplo/solto/t.zig".into(),
+                    line: 7,
+                    column: 16,
+                    message: "teste 't.test.igual' falhou: TestExpectedEqual".into(),
+                    detail: Some("expected 3, found 2".into()),
+                    notes: Vec::new(),
+                },
+                Diagnostic {
+                    file: "/tmp/anvil-exemplo/solto/t.zig".into(),
+                    line: 8,
+                    column: 16,
+                    message: "teste 't.test.texto' falhou: TestExpectedEqual".into(),
+                    detail: Some(TEXTO_DIFF.into()),
+                    notes: Vec::new(),
+                },
+                Diagnostic {
+                    file: "/tmp/anvil-exemplo/solto/t.zig".into(),
+                    line: 4,
+                    column: 16,
+                    message: "teste 't.test.erro' falhou: GrandeDemais".into(),
+                    detail: None,
+                    notes: Vec::new(),
+                },
+                Diagnostic {
+                    file: "/tmp/anvil-exemplo/solto/t.zig".into(),
+                    line: 10,
+                    column: 50,
+                    message: "teste 't.test.vaza' vazou memória".into(),
+                    detail: Some(
+                        "[SafeAllocator] (err): leaked [addr: 7f80ad07c010, len: 10 (0xa) align: 1] allocated at:"
+                            .into()
+                    ),
+                    notes: Vec::new(),
+                },
+                Diagnostic {
+                    file: "/tmp/anvil-exemplo/solto/t.zig".into(),
+                    line: 11,
+                    column: 96,
+                    message: "teste 't.test.panico' derrubou o processo: index out of bounds: index 5, len 2"
+                        .into(),
+                    detail: None,
+                    notes: Vec::new(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn amostra_projeto_falhas() {
+        let stderr = include_str!("../tests/amostras/projeto_falhas.txt");
+        let diags = parse_build_test_failures(
+            stderr,
+            "/tmp/anvil-exemplo/proj/build.zig",
+            TC_ROOT,
+        );
+        assert_eq!(
+            diags,
+            vec![
+                Diagnostic {
+                    file: "/tmp/anvil-exemplo/proj/src/main.zig".into(),
+                    line: 8,
+                    column: 16,
+                    message: "teste 'main.test.igual' falhou".into(),
+                    detail: Some("expected 3, found 2".into()),
+                    notes: Vec::new(),
+                },
+                Diagnostic {
+                    file: "/tmp/anvil-exemplo/proj/src/main.zig".into(),
+                    line: 9,
+                    column: 16,
+                    message: "teste 'main.test.texto' falhou".into(),
+                    detail: Some(TEXTO_DIFF.into()),
+                    notes: Vec::new(),
+                },
+                Diagnostic {
+                    file: "/tmp/anvil-exemplo/proj/src/main.zig".into(),
+                    line: 4,
+                    column: 16,
+                    message: "teste 'main.test.erro' falhou".into(),
+                    detail: None,
+                    notes: Vec::new(),
+                },
+                Diagnostic {
+                    file: "/tmp/anvil-exemplo/proj/src/main.zig".into(),
+                    line: 11,
+                    column: 50,
+                    message: "teste 'main.test.vaza' vazou memória".into(),
+                    detail: Some(
+                        "[SafeAllocator] (err): leaked [addr: 7ff23847c010, len: 10 (0xa) align: 1] allocated at:"
+                            .into()
+                    ),
+                    notes: Vec::new(),
+                },
+                Diagnostic {
+                    file: "/tmp/anvil-exemplo/proj/src/main.zig".into(),
+                    line: 12,
+                    column: 96,
+                    message: "teste 'main.test.panico' derrubou o processo: index out of bounds: index 5, len 2"
+                        .into(),
+                    detail: None,
+                    notes: Vec::new(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn amostra_projeto_sem_panico() {
+        let stderr = include_str!("../tests/amostras/projeto_sem_panico.txt");
+        let diags = parse_build_test_failures(
+            stderr,
+            "/tmp/anvil-exemplo/proj/build.zig",
+            TC_ROOT,
+        );
+        assert_eq!(
+            diags,
+            vec![
+                Diagnostic {
+                    file: "/tmp/anvil-exemplo/proj/src/main.zig".into(),
+                    line: 8,
+                    column: 16,
+                    message: "teste 'main.test.igual' falhou".into(),
+                    detail: Some("expected 3, found 2".into()),
+                    notes: Vec::new(),
+                },
+                Diagnostic {
+                    file: "/tmp/anvil-exemplo/proj/src/main.zig".into(),
+                    line: 9,
+                    column: 16,
+                    message: "teste 'main.test.texto' falhou".into(),
+                    detail: Some(TEXTO_DIFF.into()),
+                    notes: Vec::new(),
+                },
+                Diagnostic {
+                    file: "/tmp/anvil-exemplo/proj/src/main.zig".into(),
+                    line: 4,
+                    column: 16,
+                    message: "teste 'main.test.erro' falhou".into(),
+                    detail: None,
+                    notes: Vec::new(),
+                },
+                Diagnostic {
+                    file: "/tmp/anvil-exemplo/proj/src/main.zig".into(),
+                    line: 11,
+                    column: 50,
+                    message: "teste 'main.test.vaza' vazou memória".into(),
+                    detail: Some(
+                        "[SafeAllocator] (err): leaked [addr: 7f99c4c7c010, len: 10 (0xa) align: 1] allocated at:"
+                            .into()
+                    ),
+                    notes: Vec::new(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn amostra_solto_log() {
+        let stderr = include_str!("../tests/amostras/solto_log.txt");
+        let fonte = "const std = @import(\"std\");\ntest \"registra\" {\n    std.log.err(\"deu ruim: {d}\", .{7});\n}\ntest \"ok\" {}\n";
+        let diags = parse_test_failures(stderr, "/tmp/anvil-exemplo/solto/l.zig", fonte, TC_ROOT);
+        assert_eq!(
+            diags,
+            vec![Diagnostic {
+                file: "/tmp/anvil-exemplo/solto/l.zig".into(),
+                line: 2,
+                column: 1,
+                message: "teste 'l.test.registra' registrou erro no log".into(),
+                detail: Some("[default] (err): deu ruim: 7".into()),
+                notes: Vec::new(),
+            }]
+        );
+    }
+
+    #[test]
+    fn amostra_projeto_log() {
+        let stderr = include_str!("../tests/amostras/projeto_log.txt");
+        let diags = parse_build_test_failures(
+            stderr,
+            "/tmp/anvil-exemplo/proj/build.zig",
+            TC_ROOT,
+        );
+        assert_eq!(
+            diags,
+            vec![Diagnostic {
+                file: "/tmp/anvil-exemplo/proj/build.zig".into(),
+                line: 1,
+                column: 1,
+                message: "teste 'main.test.registra' registrou erro no log".into(),
+                detail: Some("[default] (err): deu ruim: 7".into()),
+                notes: Vec::new(),
+            }]
+        );
+    }
+
+    #[test]
+    fn amostra_solto_variados() {
+        let stderr = include_str!("../tests/amostras/solto_variados.txt");
+        let fonte = concat!(
+            "const std = @import(\"std\");\n",
+            "test \"imprime e falha\" { std.debug.print(\"sem quebra de linha\", .{}); try std.testing.expect(false); }\n",
+            "test \"pula\" { return error.SkipZigTest; }\n",
+            "test \"nome com ... pontos\" { try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, &.{ 1, 9, 3 }); }\n",
+            "test \"ok\" {}\n",
+        );
+        let diags = parse_test_failures(stderr, "/tmp/anvil-exemplo/solto/v.zig", fonte, TC_ROOT);
+        let slices_diff = "\
+slices differ. first difference occurs at index 1 (0x1)
+
+============ expected this output: =============  len: 3 (0x3)
+
+01 02 03                                          ...
+
+============= instead found this: ==============  len: 3 (0x3)
+
+01 09 03                                          .␉.
+
+================================================";
+        assert_eq!(
+            diags,
+            vec![
+                Diagnostic {
+                    file: "/tmp/anvil-exemplo/solto/v.zig".into(),
+                    line: 2,
+                    column: 71,
+                    message: "teste 'v.test.imprime e falha' falhou: TestUnexpectedResult".into(),
+                    detail: Some("sem quebra de linha".into()),
+                    notes: Vec::new(),
+                },
+                Diagnostic {
+                    file: "/tmp/anvil-exemplo/solto/v.zig".into(),
+                    line: 4,
+                    column: 30,
+                    message: "teste 'v.test.nome com ... pontos' falhou: TestExpectedEqual".into(),
+                    detail: Some(slices_diff.into()),
+                    notes: Vec::new(),
+                },
+            ]
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Casos de borda e regressões dos defeitos da revisão
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn exit_colado_na_linha_de_progresso_ou_saida_vira_queda_com_restantes() {
+        let fonte = "const std = @import(\"std\");\ntest \"ok\" {}\ntest \"sai\" { std.process.exit(3); }\ntest \"nunca\" {}\n";
+        let colado = "\
+1/3 b.test.ok...OK
+2/3 b.test.sai...error: the following test command failed with exit code 3:
+/tmp/cache/o/abc/test --seed=0x1
+";
+        let d1 = parse_test_failures(colado, "/proj/b.zig", fonte, TC_ROOT);
+        assert_eq!(
+            d1,
+            vec![Diagnostic {
+                file: "/proj/b.zig".into(),
+                line: 3,
+                column: 1,
+                message: "teste 'b.test.sai' derrubou o processo: código 3".into(),
+                detail: Some("1 teste não rodou".into()),
+                notes: Vec::new(),
+            }]
+        );
+
+        let com_texto = "\
+1/4 b.test.ok...OK
+2/4 b.test.sai...saindo sem quebraerror: the following test command failed with exit code 3:
+/tmp/cache/o/abc/test --seed=0x1
+";
+        let d2 = parse_test_failures(com_texto, "/proj/b.zig", fonte, TC_ROOT);
+        assert_eq!(
+            d2,
+            vec![Diagnostic {
+                file: "/proj/b.zig".into(),
+                line: 3,
+                column: 1,
+                message: "teste 'b.test.sai' derrubou o processo: código 3".into(),
+                detail: Some("saindo sem quebra\n2 testes não rodaram".into()),
+                notes: Vec::new(),
+            }]
+        );
+    }
+
+    #[test]
+    fn texto_impresso_com_reticencias_nao_corrompe_nome_do_teste() {
+        let fonte = "const std = @import(\"std\");\ntest \"imprime pontos\" {\n    std.debug.print(\"carregando... 50%... \", .{});\n    try std.testing.expect(false);\n}\n";
+        let stderr = "\
+1/1 a.test.imprime pontos...carregando... 50%... FAIL (TestUnexpectedResult)
+/proj/a.zig:4:5: 0x1 in test.imprime pontos (a.zig)
+0 passed; 0 skipped; 1 failed.
+";
+        for src in [fonte, ""] {
+            let diags = parse_test_failures(stderr, "/proj/a.zig", src, TC_ROOT);
+            assert_eq!(diags.len(), 1);
+            assert_eq!(diags[0].message, "teste 'a.test.imprime pontos' falhou: TestUnexpectedResult");
+            assert_eq!(diags[0].detail.as_deref(), Some("carregando... 50%..."));
+            assert_eq!(diags[0].line, 4);
+        }
+    }
+
+    #[test]
+    fn solto_log_localiza_declaracao_do_teste_no_proprio_arquivo() {
+        let stderr = include_str!("../tests/amostras/solto_log.txt");
+        let fonte = "const std = @import(\"std\");\n\n// comentario\ntest \"ok\" {}\ntest \"registra\" {\n    std.log.err(\"deu ruim: {d}\", .{7});\n}\n";
+        let diags = parse_test_failures(stderr, "/proj/l.zig", fonte, TC_ROOT);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].file, "/proj/l.zig");
+        assert_eq!(diags[0].line, 5);
+        assert_eq!(diags[0].column, 1);
+        assert_eq!(diags[0].message, "teste 'l.test.registra' registrou erro no log");
+    }
+
+    #[test]
+    fn detalhe_corta_em_2000_caracteres_utf8_com_sufixo() {
+        let exato = "é".repeat(2000);
+        assert_eq!(clean_detail(&exato).as_deref(), Some(exato.as_str()));
+
+        let longo = "é".repeat(2500);
+        let cortado = clean_detail(&longo).unwrap();
+        assert_eq!(cortado.chars().count(), 2000);
+        assert!(cortado.ends_with("... [cortado]"));
+        assert!(cortado.starts_with(&"é".repeat(1987)));
+    }
+
+    #[test]
+    fn falha_e_vazamento_no_mesmo_teste_geram_dois_diagnosticos() {
+        let solto = "\
+1/1 t.test.dois...expected 3, found 2
+FAIL (TestExpectedEqual)
+/opt/toolchain/zig-0.17.1/lib/std/testing.zig:93:17: 0x1 in expectEqualInner (std.zig)
+    return error.TestExpectedEqual;
+    ^
+/proj/t.zig:5:5: 0x2 in test.dois (t.zig)
+    try std.testing.expectEqual(@as(u32, 3), 2);
+    ^
+[SafeAllocator] (err): leaked [addr: 1, len: 16 (0x10) align: 1] allocated at: 
+/proj/t.zig:4:50: 0x3 in test.dois (t.zig)
+    _ = try std.testing.allocator.alloc(u8, 16);
+                                                 ^
+/opt/toolchain/zig-0.17.1/lib/compiler/test_runner.zig:295:25: 0x4 in mainTerminal (test_runner.zig)
+0 passed; 0 skipped; 1 failed.
+1 tests leaked memory.
+error: the following test command failed with exit code 1:
+";
+        let ds = parse_test_failures(solto, "/proj/t.zig", "", TC_ROOT);
+        assert_eq!(ds.len(), 2);
+        assert_eq!(ds[0].line, 5);
+        assert_eq!(ds[0].message, "teste 't.test.dois' falhou: TestExpectedEqual");
+        assert_eq!(ds[0].detail.as_deref(), Some("expected 3, found 2"));
+        assert_eq!(ds[1].line, 4);
+        assert_eq!(ds[1].message, "teste 't.test.dois' vazou memória");
+        assert_eq!(
+            ds[1].detail.as_deref(),
+            Some("[SafeAllocator] (err): leaked [addr: 1, len: 16 (0x10) align: 1] allocated at:")
+        );
+
+        let projeto = "\
+error: 'main.test.dois' failed:
+       expected 3, found 2
+       /opt/toolchain/zig-0.17.1/lib/std/testing.zig:93:17: 0x1 in expectEqualInner (std.zig)
+           return error.TestExpectedEqual;
+           ^
+       /proj/src/main.zig:5:5: 0x2 in test.dois (main.zig)
+           try std.testing.expectEqual(@as(u32, 3), 2);
+           ^
+       [SafeAllocator] (err): leaked [addr: 1, len: 16 (0x10) align: 1] allocated at: 
+       /proj/src/main.zig:4:50: 0x3 in test.dois (main.zig)
+           _ = try std.testing.allocator.alloc(u8, 16);
+                                                        ^
+       /opt/toolchain/zig-0.17.1/lib/compiler/test_runner.zig:143:68: 0x4 in mainServer (test_runner.zig)
+failed command: /tmp/test --listen=-
+";
+        let dp = parse_build_test_failures(projeto, "/proj/build.zig", TC_ROOT);
+        assert_eq!(dp.len(), 2);
+        assert_eq!(dp[0].line, 5);
+        assert_eq!(dp[0].message, "teste 'main.test.dois' falhou");
+        assert_eq!(dp[0].detail.as_deref(), Some("expected 3, found 2"));
+        assert_eq!(dp[1].line, 4);
+        assert_eq!(dp[1].message, "teste 'main.test.dois' vazou memória");
+        assert_eq!(
+            dp[1].detail.as_deref(),
+            Some("[SafeAllocator] (err): leaked [addr: 1, len: 16 (0x10) align: 1] allocated at:")
+        );
+    }
+
+    #[test]
+    fn panico_no_solto_informa_quantos_testes_nao_rodaram() {
+        let stderr_varios = "\
+1/5 t.test.ok...OK
+2/5 t.test.boom...thread 99 panic: unreachable
+/proj/t.zig:6:5: 0x1 in test.boom (t.zig)
+    unreachable;
+    ^
+error: the following test command terminated with signal ABRT:
+/tmp/test
+";
+        let d1 = parse_test_failures(stderr_varios, "/proj/t.zig", "", TC_ROOT);
+        assert_eq!(d1.len(), 1);
+        assert_eq!(d1[0].line, 6);
+        assert_eq!(d1[0].message, "teste 't.test.boom' derrubou o processo: unreachable");
+        assert_eq!(d1[0].detail.as_deref(), Some("3 testes não rodaram"));
+
+        let stderr_um = "\
+1/2 t.test.boom...antes
+thread 99 panic: boom
+/proj/t.zig:3:5: 0x1 in test.boom (t.zig)
+error: the following test command terminated with signal ABRT:
+/tmp/test
+";
+        let d2 = parse_test_failures(stderr_um, "/proj/t.zig", "", TC_ROOT);
+        assert_eq!(d2.len(), 1);
+        assert_eq!(d2[0].detail.as_deref(), Some("antes\n1 teste não rodou"));
+    }
+
+    #[test]
+    fn nomes_com_espacos_dois_pontos_aspas_e_reticencias() {
+        let fonte = "test \"caso 'A': x ... y\" {}\n";
+        let solto = "\
+1/1 t.test.caso 'A': x ... y...expected 1, found 2
+FAIL (TestExpectedEqual)
+/proj/t.zig:3:5: 0x1 in test.caso 'A': x ... y (t.zig)
+0 passed; 0 skipped; 1 failed.
+";
+        let ds = parse_test_failures(solto, "/proj/t.zig", fonte, TC_ROOT);
+        assert_eq!(ds.len(), 1);
+        assert_eq!(
+            ds[0].message,
+            "teste 't.test.caso 'A': x ... y' falhou: TestExpectedEqual"
+        );
+        assert_eq!(ds[0].detail.as_deref(), Some("expected 1, found 2"));
+
+        let projeto = "\
+error: 'main.test.caso 'A': x ... y' failed:
+       expected 1, found 2
+       /proj/src/main.zig:3:5: 0x1 in test.caso 'A': x ... y (main.zig)
+error: 'main.test.vaza 'B': ...' leaked 1 allocations:
+       [SafeAllocator] (err): leaked [addr: 1, len: 4 (0x4) align: 1] allocated at: 
+       /proj/src/main.zig:7:5: 0x2 in test.vaza 'B': ... (main.zig)
+error: 'main.test.log 'C': ...' logged 1 errors:
+       [default] (err): falhou
+error: 'main.test.crash 'D': ...' terminated with signal ABRT with stderr:
+       thread 1 panic: oops
+       /proj/src/main.zig:9:5: 0x3 in test.crash 'D': ... (main.zig)
+failed command: /tmp/test
+";
+        let dp = parse_build_test_failures(projeto, "/proj/build.zig", TC_ROOT);
+        assert_eq!(dp.len(), 4);
+        assert_eq!(dp[0].message, "teste 'main.test.caso 'A': x ... y' falhou");
+        assert_eq!(dp[1].message, "teste 'main.test.vaza 'B': ...' vazou memória");
+        assert_eq!(dp[2].message, "teste 'main.test.log 'C': ...' registrou erro no log");
+        assert_eq!(
+            dp[3].message,
+            "teste 'main.test.crash 'D': ...' derrubou o processo: oops"
+        );
+    }
+
+    #[test]
+    fn progresso_falso_impresso_por_teste_nao_cria_teste_falso() {
+        let stderr = "\
+1/3 t.test.imprime_progresso...
+1/3 falso...FAIL (Falso1)
+3/3 falso...FAIL (Falso2)
+2/9 falso...FAIL (Falso3)
+OK
+2/3 t.test.real...expected 1, found 2
+99/99 outro...FAIL (Falso4)
+FAIL (TestExpectedEqual)
+/proj/t.zig:10:5: 0x1 in test.real (t.zig)
+3/3 t.test.ok...OK
+2 passed; 0 skipped; 1 failed.
+";
+        let diags = parse_test_failures(stderr, "/proj/t.zig", "", TC_ROOT);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].message, "teste 't.test.real' falhou: TestExpectedEqual");
+        assert_eq!(diags[0].line, 10);
+        assert_eq!(
+            diags[0].detail.as_deref(),
+            Some("expected 1, found 2\n99/99 outro...FAIL (Falso4)")
+        );
     }
 }

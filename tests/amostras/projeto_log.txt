@@ -1,0 +1,10 @@
+test
++- run test 2 pass (2 total); 1 error logs
+error: 'main.test.registra' logged 1 errors:
+       [default] (err): deu ruim: 7
+failed command: /tmp/cache/o/e42db255fd831ce8934c81244d91c5e1/test --cache-dir=/tmp/cache --seed=0xca1cdcc8 --listen=-
+
+Build Summary: 1/3 steps succeeded (1 failed); 2/2 tests passed
+test transitive failure
++- run test 2 pass (2 total); 1 error logs
+

@@ -483,3 +483,231 @@ fn build_bem_sucedido_grava_marcador_de_cache_pronto_do_modo() {
     assert!(marker.is_file(), "marcador de projeto não gravado após sucesso: {}", marker.display());
     let _ = fs::remove_dir_all(&dir);
 }
+
+const MULTI_FAIL_ZIG: &str = concat!(
+    "const std = @import(\"std\");\n",
+    "test \"igual-__ANVIL_TAG__\" {\n",
+    "    try std.testing.expectEqual(@as(u32, 3), @as(u32, 2));\n",
+    "}\n",
+    "test \"vaza-__ANVIL_TAG__\" {\n",
+    "    _ = try std.testing.allocator.alloc(u8, 10);\n",
+    "}\n",
+    "test \"panico-__ANVIL_TAG__\" {\n",
+    "    var i: usize = 5;\n",
+    "    _ = &i;\n",
+    "    const a = [_]u8{ 1, 2 };\n",
+    "    std.debug.print(\"{d}\\n\", .{a[i]});\n",
+    "}\n",
+);
+
+#[test]
+fn test_solto_devolve_expect_equal_vazamento_e_panico() {
+    if !toolchain_available() {
+        return;
+    }
+    let content = MULTI_FAIL_ZIG.replace("__ANVIL_TAG__", &format!("{}-solto", std::process::id()));
+    let dir = zig_project("test-multi-solto", "multi.zig", &content);
+    let file = dir.join("multi.zig");
+    let out = run_bin(&["test", file.to_str().unwrap()], &toolchain_home());
+    assert_eq!(out.status.code(), Some(1));
+    let json = stdout_json(&out);
+    let diags = json.as_array().expect("esperava array");
+    assert_eq!(
+        diags.len(),
+        3,
+        "esperava 3 diagnósticos: {json}\nSTDERR:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert_eq!(diags[0]["file"].as_str(), file.to_str());
+    assert_eq!(diags[0]["line"].as_u64(), Some(3));
+    assert!(
+        diags[0]["message"].as_str().unwrap().contains("falhou: TestExpectedEqual"),
+        "d0: {}",
+        diags[0]
+    );
+    assert_eq!(diags[0]["detail"].as_str(), Some("expected 3, found 2"));
+
+    assert_eq!(diags[1]["file"].as_str(), file.to_str());
+    assert_eq!(diags[1]["line"].as_u64(), Some(6));
+    assert!(
+        diags[1]["message"].as_str().unwrap().contains("vazou memória"),
+        "d1: {}",
+        diags[1]
+    );
+    let leak_detail = diags[1]["detail"].as_str().expect("detail do vazamento");
+    assert!(leak_detail.contains("leaked") && leak_detail.contains("len: 10"), "d1: {}", diags[1]);
+
+    assert_eq!(diags[2]["file"].as_str(), file.to_str());
+    assert_eq!(diags[2]["line"].as_u64(), Some(12));
+    assert!(
+        diags[2]["message"]
+            .as_str()
+            .unwrap()
+            .contains("derrubou o processo: index out of bounds: index 5, len 2"),
+        "d2: {}",
+        diags[2]
+    );
+    assert!(diags[2].get("detail").is_none(), "d2: {}", diags[2]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_projeto_devolve_expect_equal_vazamento_e_panico() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = make_project("d-multiproj", MULTI_FAIL_ZIG);
+    let main = dir.join("src/main.zig");
+    let out = run_bin(&["test", dir.to_str().unwrap(), "--timeout-ms", "600000"], &toolchain_home());
+    assert_eq!(out.status.code(), Some(1));
+    let json = stdout_json(&out);
+    assert_eq!(json["project"].as_str(), dir.to_str());
+    let diags = json["diagnostics"].as_array().expect("diagnostics array");
+    assert_eq!(
+        diags.len(),
+        3,
+        "esperava 3 diagnósticos: {json}\nSTDERR:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert_eq!(diags[0]["file"].as_str(), main.to_str());
+    assert_eq!(diags[0]["line"].as_u64(), Some(3));
+    assert!(diags[0]["message"].as_str().unwrap().ends_with("' falhou"), "d0: {}", diags[0]);
+    assert_eq!(diags[0]["detail"].as_str(), Some("expected 3, found 2"));
+
+    assert_eq!(diags[1]["file"].as_str(), main.to_str());
+    assert_eq!(diags[1]["line"].as_u64(), Some(6));
+    assert!(
+        diags[1]["message"].as_str().unwrap().ends_with("' vazou memória"),
+        "d1: {}",
+        diags[1]
+    );
+    let leak_detail = diags[1]["detail"].as_str().expect("detail do vazamento");
+    assert!(leak_detail.contains("leaked") && leak_detail.contains("len: 10"), "d1: {}", diags[1]);
+
+    assert_eq!(diags[2]["file"].as_str(), main.to_str());
+    assert_eq!(diags[2]["line"].as_u64(), Some(12));
+    assert!(
+        diags[2]["message"]
+            .as_str()
+            .unwrap()
+            .contains("derrubou o processo: index out of bounds: index 5, len 2"),
+        "d2: {}",
+        diags[2]
+    );
+
+    assert_project_clean(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_erro_com_nota_devolve_notes_com_caminho_absoluto() {
+    if !toolchain_available() {
+        return;
+    }
+    let src = concat!(
+        "fn soma(a: u32, b: u32) u32 { return a + b; }\n",
+        "pub fn main() void {\n",
+        "    const s: []const u8 = \"oi\";\n",
+        "    const x: u32 = soma(s, 2);\n",
+        "    _ = x;\n",
+        "}\n",
+    );
+    let dir = zig_project("build-notes", "notas.zig", src);
+    let file = dir.join("notas.zig");
+    let out = run_bin(&["build", file.to_str().unwrap()], &toolchain_home());
+    assert_eq!(out.status.code(), Some(1));
+    let json = stdout_json(&out);
+    let diags = json.as_array().expect("esperava array");
+    let d = diags
+        .iter()
+        .find(|d| d["message"].as_str().unwrap().contains("expected type 'u32'"))
+        .unwrap_or_else(|| panic!("diagnóstico esperado ausente: {json}"));
+    assert_eq!(d["file"].as_str(), file.to_str());
+    assert_eq!(d["line"].as_u64(), Some(4));
+    let notes = d["notes"].as_array().expect("esperava notes no diagnóstico");
+    assert!(!notes.is_empty(), "notes vazio: {json}");
+    assert_eq!(notes[0]["file"].as_str(), file.to_str());
+    assert_eq!(notes[0]["line"].as_u64(), Some(1));
+    assert!(
+        notes[0]["message"].as_str().unwrap().contains("parameter type declared here"),
+        "nota: {}",
+        notes[0]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+const EXIT3_ZIG: &str = concat!(
+    "const std = @import(\"std\");\n",
+    "test \"ok-__ANVIL_TAG__\" {}\n",
+    "test \"sai-__ANVIL_TAG__\" {\n",
+    "    std.process.exit(3);\n",
+    "}\n",
+    "test \"depois-__ANVIL_TAG__\" {}\n",
+);
+
+#[test]
+fn test_solto_exit3_vira_queda_com_testes_restantes() {
+    if !toolchain_available() {
+        return;
+    }
+    let content = EXIT3_ZIG.replace("__ANVIL_TAG__", &format!("{}-solto-exit", std::process::id()));
+    let dir = zig_project("test-exit3-solto", "sai.zig", &content);
+    let file = dir.join("sai.zig");
+    let out = run_bin(&["test", file.to_str().unwrap()], &toolchain_home());
+    assert_eq!(out.status.code(), Some(1));
+    let json = stdout_json(&out);
+    let diags = json.as_array().expect("esperava array");
+    assert_eq!(
+        diags.len(),
+        1,
+        "esperava 1 diagnóstico: {json}\nSTDERR:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(diags[0]["file"].as_str(), file.to_str());
+    assert_eq!(diags[0]["line"].as_u64(), Some(3));
+    assert!(
+        diags[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("derrubou o processo: código 3"),
+        "d0: {}",
+        diags[0]
+    );
+    assert_eq!(diags[0]["detail"].as_str(), Some("1 teste não rodou"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_projeto_exit3_vira_queda_localizada() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = make_project("d-exit3proj", EXIT3_ZIG);
+    let main = dir.join("src/main.zig");
+    let out = run_bin(&["test", dir.to_str().unwrap(), "--timeout-ms", "600000"], &toolchain_home());
+    assert_eq!(out.status.code(), Some(1));
+    let json = stdout_json(&out);
+    assert_eq!(json["project"].as_str(), dir.to_str());
+    let diags = json["diagnostics"].as_array().expect("diagnostics array");
+    assert_eq!(
+        diags.len(),
+        1,
+        "esperava 1 diagnóstico: {json}\nSTDERR:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(diags[0]["file"].as_str(), main.to_str());
+    assert_eq!(diags[0]["line"].as_u64(), Some(3));
+    assert!(
+        diags[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("derrubou o processo: código 3"),
+        "d0: {}",
+        diags[0]
+    );
+    assert_project_clean(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}

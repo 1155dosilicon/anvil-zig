@@ -100,10 +100,24 @@ artefato é deixado ao lado dos fontes.
 - `build` / `test`: no **modo projeto** (havendo `build.zig`) o stdout é
   sempre o objeto `{"project": "<pasta absoluta>", "diagnostics": [...]}`
   (mais `cards` quando a falha casa uma ficha), inclusive no sucesso
-  (`diagnostics` vazio). Os caminhos dos diagnósticos são absolutos e falhas
-  de teste também viram diagnóstico. No **modo arquivo solto** (fora de
-  projeto, ou com `--single`) o stdout é o array JSON de diagnósticos
-  (`[{"file", "line", "column", "message"}]`), vazio em caso de sucesso.
+  (`diagnostics` vazio). Os caminhos dos diagnósticos são absolutos. No
+  **modo arquivo solto** (fora de projeto, ou com `--single`) o stdout é o
+  array JSON de diagnósticos, vazio em caso de sucesso. Cada diagnóstico tem
+  `{"file", "line", "column", "message"}` e, omitidos do JSON quando vazios:
+  - `detail`: saída do teste antes do stack trace (ex.: `expected 3, found 2`
+    ou o diff do `expectEqualStrings`), a linha do alocador em vazamentos,
+    as linhas do log em `std.log.err`, ou quantos testes não rodaram após
+    pânico no modo solto — sem indentação do `zig build` nem espaços nas
+    pontas, limitado a 2000 caracteres (`... [cortado]`);
+  - `notes`: lista de notas do compilador (`[{"file", "line", "column",
+    "message"}]`) que seguem cada erro, também com caminhos absolutos.
+  Nos testes (solto e projeto), cada problema vira um diagnóstico na ordem da
+  saída, apontado para o primeiro frame fora da toolchain: falha
+  (`teste 'NOME' falhou[: ERRO]`), vazamento de memória
+  (`teste 'NOME' vazou memória`), pânico/sinal
+  (`teste 'NOME' derrubou o processo: ...`) e erro registrado via
+  `std.log.err` (`teste 'NOME' registrou erro no log`); um teste que falha e
+  vaza gera dois diagnósticos.
   `--timeout-ms N` limita a compilação/teste (faixa 1–600000; padrão adaptativo:
   120000 com o cache pronto, 600000 na primeira vez); ao estourar, a árvore de
   processos é morta e um diagnóstico com "tempo limite" é emitido (exit 1). O

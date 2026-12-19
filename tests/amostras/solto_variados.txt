@@ -1,0 +1,31 @@
+1/4 v.test.imprime e falha...sem quebra de linhaFAIL (TestUnexpectedResult)
+/opt/toolchain/zig-0.17.1/lib/std/testing.zig:584:14: 0x1257a79 in expect (std.zig)
+    if (!ok) return error.TestUnexpectedResult;
+             ^
+/tmp/anvil-exemplo/solto/v.zig:2:71: 0x1257aee in test.imprime e falha (v.zig)
+test "imprime e falha" { std.debug.print("sem quebra de linha", .{}); try std.testing.expect(false); }
+                                                                      ^
+2/4 v.test.pula...SKIP
+3/4 v.test.nome com ... pontos...slices differ. first difference occurs at index 1 (0x1)
+
+============ expected this output: =============  len: 3 (0x3)
+
+01 02 03                                          ...
+
+============= instead found this: ==============  len: 3 (0x3)
+
+01 09 03                                          .␉.
+
+================================================
+
+FAIL (TestExpectedEqual)
+/opt/toolchain/zig-0.17.1/lib/std/testing.zig:346:5: 0x1254aed in expectEqualSlices__func_961 (std.zig)
+    return error.TestExpectedEqual;
+    ^
+/tmp/anvil-exemplo/solto/v.zig:4:30: 0x1254c83 in test.nome com ... pontos (v.zig)
+test "nome com ... pontos" { try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, &.{ 1, 9, 3 }); }
+                             ^
+4/4 v.test.ok...OK
+1 passed; 1 skipped; 2 failed.
+error: the following test command failed with exit code 1:
+/tmp/cache/o/08e9f056fd7a9a996fbedcd3734ce781/test --seed=0x4a208ab2
