@@ -69,6 +69,10 @@ pub fn find_term(term: &str) -> DocSearchOutcome {
 /// Ponto de entrada do comando `notes` no CLI: imprime os trechos em texto
 /// puro em stdout (mesma saída do MCP); nenhum trecho também é sucesso.
 pub fn run(term: &str) -> ExitCode {
+    if term.trim().is_empty() {
+        eprintln!("O termo não pode ser vazio.");
+        return ExitCode::from(2);
+    }
     let outcome = find_term(term);
     println!("{}", format_outcome(term, &outcome));
     ExitCode::SUCCESS

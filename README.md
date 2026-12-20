@@ -82,6 +82,7 @@ anvil-zig <comando>
 
 | Comando | Descrição |
 |---|---|
+| `help`, `--help`, `--version` | Mostra a ajuda ou a versão no stdout e sai com 0. |
 | `doctor` | Verifica a toolchain e mostra versão e caminho do Zig e do ZLS. |
 | `build <alvo> [--single] [--timeout-ms N]` | Compila. `<alvo>` é um `.zig`, um `build.zig` ou a pasta de um projeto: havendo `build.zig` na pasta ou acima, usa `zig build`; senão `zig build-exe`. |
 | `test <alvo> [--single] [--timeout-ms N]` | Testa. Com projeto usa `zig build test`; senão `zig test`. |
@@ -115,6 +116,10 @@ artefato é deixado ao lado dos fontes.
     pontas, limitado a 2000 caracteres (`... [cortado]`);
   - `notes`: lista de notas do compilador (`[{"file", "line", "column",
     "message"}]`) que seguem cada erro, também com caminhos absolutos.
+  Erros que o Zig dá sem `arquivo:linha:coluna` (símbolo indefinido no link,
+  passo inexistente, comando do build que falhou) trazem o motivo em `message`
+  e o contexto em `detail`, apontados para `1:1` do arquivo ou do `build.zig`;
+  pânico dentro do `build.zig` aponta para a linha do usuário.
   Nos testes (solto e projeto), cada problema vira um diagnóstico na ordem da
   saída, apontado para o primeiro frame fora da toolchain: falha
   (`teste 'NOME' falhou[: ERRO]`), vazamento de memória
@@ -228,8 +233,10 @@ anvil-zig mcp
 ```
 
 JSON-RPC 2.0 por stdio, uma mensagem por linha; stdout é reservado ao
-protocolo. Suporta `initialize` (versão `2024-11-05`), `ping`, `tools/list`
-e `tools/call`. O `initialize` devolve um campo `instructions` com um guia
+protocolo. Suporta `initialize` (versões `2025-11-25`, `2025-06-18`,
+`2025-03-26` e `2024-11-05`; pedida outra, responde com a mais nova), `ping`,
+`tools/list`, `tools/call` e lotes JSON-RPC. Linha inválida (inclusive fora de
+UTF-8) devolve erro `-32700` e o servidor segue rodando. O `initialize` devolve um campo `instructions` com um guia
 curto (≤ 2500 caracteres) das mudanças de API e do fluxo de migração para
 código antigo (`zig_scan` primeiro → aplicar as fichas → `zig_build`). O
 stdin fechado (EOF) encerra o servidor. Erros de ferramenta viram `isError: true` no resultado; o servidor continua

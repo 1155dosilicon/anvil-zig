@@ -63,7 +63,7 @@ impl Toolchain {
     /// caso contrário usa a maior `zig-X.Y.Z` instalada com binário. O ZLS
     /// usa a maior `zls-X.Y.Z` instalada.
     pub fn resolve(home: Option<&Path>, base: &Path) -> Self {
-        let version = std::env::var("ANVIL_ZIG_VERSION").ok();
+        let version = std::env::var("ANVIL_ZIG_VERSION").ok().filter(|v| !v.is_empty());
         Self::resolve_with_version(home, base, version.as_deref())
     }
 
@@ -87,7 +87,14 @@ impl Toolchain {
     /// ZLS são iniciados em outras pastas.
     pub fn from_env() -> Self {
         let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let home = std::env::var_os("ANVIL_ZIG_HOME").map(|home| base.join(home));
+        // Variável vazia conta como não definida.
+        let home = std::env::var_os("ANVIL_ZIG_HOME")
+            .filter(|home| !home.is_empty())
+            .map(|home| base.join(home));
+        // O Zig reporta caminhos já sem links simbólicos; com a raiz igual, os
+        // frames da std são reconhecidos como da toolchain.
+        let home = home.or_else(|| Some(base.join("toolchain")));
+        let home = home.map(|h| h.canonicalize().unwrap_or(h));
         Self::resolve(home.as_deref(), &base)
     }
 

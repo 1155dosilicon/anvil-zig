@@ -84,14 +84,22 @@ fn collect_zig_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> 
     Ok(())
 }
 
-/// Nome da declaração `pub` nesta linha, se houver. Aceita os prefixos
-/// `inline`, `extern` e `export` antes de `fn`, além de `const` e `var`.
+/// Nome da declaração `pub` nesta linha, se houver. Aceita modificadores
+/// (`inline`, `noinline`, `extern`, `extern "c"`, `export`, `threadlocal`)
+/// antes de `fn`, `const` e `var`.
 fn pub_decl_name(trimmed: &str) -> Option<&str> {
     let rest = trimmed.strip_prefix("pub ")?;
-    let rest = rest.trim_start();
-    let rest = ["inline ", "extern ", "export "]
+    let mut rest = rest.trim_start();
+    while let Some(r) = ["inline ", "noinline ", "extern ", "export ", "threadlocal "]
         .iter()
-        .fold(rest, |r, p| r.strip_prefix(p).unwrap_or(r));
+        .find_map(|p| rest.strip_prefix(p))
+    {
+        rest = r.trim_start();
+        // Nome da biblioteca: `extern "c" fn ...`.
+        if let Some((_, after)) = rest.strip_prefix('"').and_then(|r| r.split_once('"')) {
+            rest = after.trim_start();
+        }
+    }
     for kw in ["fn ", "const ", "var "] {
         if let Some(r) = rest.strip_prefix(kw) {
             let end = r
@@ -470,6 +478,12 @@ fn is_ident(s: &str) -> bool {
     }
 }
 
+/// Nome aceito por `search`/`zig_search`: identificador simples ou builtin
+/// (`@Type`, que tem ficha de migração).
+pub fn is_simple_name(name: &str) -> bool {
+    is_ident(name.strip_prefix('@').unwrap_or(name))
+}
+
 /// Para um nome qualificado (com ponto) passado a `search`/`zig_search`,
 /// devolve `(type, filter)` prontos para `members`/`zig_members`.
 /// Devolve `None` se não for um nome qualificado bem formado.
@@ -561,6 +575,10 @@ pub fn run(name: &str) -> ExitCode {
         eprintln!(
             "search aceita apenas nome simples (sem ponto). Para ver membros de um tipo, use: anvil-zig members <tipo> [--grep <termo>]"
         );
+        return ExitCode::from(2);
+    }
+    if !is_simple_name(name) {
+        eprintln!("O nome deve ser um identificador Zig simples: {name:?}");
         return ExitCode::from(2);
     }
     let tc = match Toolchain::require() {

@@ -35,13 +35,16 @@ pub fn resolve(override_dir: Option<&str>, xdg: Option<&str>, home: Option<&str>
     std::env::temp_dir().join("anvil-zig-cache")
 }
 
-/// Raiz do cache conforme o ambiente atual do processo.
+/// Raiz do cache conforme o ambiente atual do processo. Um caminho relativo
+/// vale a partir da pasta atual e vira absoluto: o Zig roda em outra pasta e
+/// criaria o cache ao lado do código do usuário.
 pub fn root() -> PathBuf {
-    resolve(
+    let dir = resolve(
         std::env::var("ANVIL_ZIG_CACHE_DIR").ok().as_deref(),
         std::env::var("XDG_CACHE_HOME").ok().as_deref(),
         std::env::var("HOME").ok().as_deref(),
-    )
+    );
+    std::path::absolute(&dir).unwrap_or(dir)
 }
 
 /// Garante que os caches local e global existem e devolve seus caminhos.

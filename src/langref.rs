@@ -626,6 +626,10 @@ pub fn search(tc: &Toolchain, term: &str) -> Result<DocSearchOutcome, LangrefErr
 /// Ponto de entrada do comando `langref` no CLI: imprime os trechos em
 /// texto puro em stdout (mesma saída do MCP); nenhum trecho também é sucesso.
 pub fn run(term: &str) -> ExitCode {
+    if term.trim().is_empty() {
+        eprintln!("O termo não pode ser vazio.");
+        return ExitCode::from(2);
+    }
     let tc = match Toolchain::require() {
         Ok(tc) => tc,
         Err(code) => return code,

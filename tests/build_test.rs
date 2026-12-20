@@ -711,3 +711,22 @@ fn test_projeto_exit3_vira_queda_localizada() {
     assert_project_clean(&dir);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn toolchain_por_link_simbolico_aponta_para_o_codigo_do_usuario() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = make_project("tc-link", MULTI_FAIL_ZIG);
+    let link = std::env::temp_dir().join(format!("anvil-tc-link-{}", std::process::id()));
+    let _ = fs::remove_file(&link);
+    std::os::unix::fs::symlink(toolchain_home(), &link).unwrap();
+    let out = run_bin(&["test", dir.to_str().unwrap(), "--timeout-ms", "600000"], &link);
+    let json = stdout_json(&out);
+    let main = dir.join("src/main.zig");
+    for d in json["diagnostics"].as_array().unwrap() {
+        assert_eq!(d["file"].as_str(), main.to_str(), "{d}");
+    }
+    let _ = fs::remove_file(&link);
+    let _ = fs::remove_dir_all(&dir);
+}

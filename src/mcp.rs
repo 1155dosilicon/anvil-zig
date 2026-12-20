@@ -1,8 +1,8 @@
 //! Comando `mcp`: servidor MCP por stdio (JSON-RPC 2.0, uma mensagem por linha).
 //!
 //! Ferramentas expostas: `zig_doctor`, `zig_build`, `zig_test`, `zig_fmt`,
-//! `zig_run`, `zig_search`, `zig_members`, `zig_langref`, `zig_cards`,
-//! `zig_notes` e `zig_hover`, reaproveitando `doctor::inspect`,
+//! `zig_run`, `zig_search`, `zig_members`, `zig_scan`, `zig_langref`,
+//! `zig_cards`, `zig_notes` e `zig_hover`, reaproveitando `doctor::inspect`,
 //! `runner::{execute, fmt, run_exe}`, `search::search`, `lsp::{hover, members}`,
 //! `langref::search` e `Toolchain`.
 //! O stdout é reservado ao protocolo; nada mais é impresso lá.
@@ -19,13 +19,14 @@ use crate::doctor::{self, DoctorError};
 use crate::langref::{self, LangrefError};
 use crate::lsp;
 use crate::notes;
-use crate::runner::{self, Mode, RunError, RunExeOptions, RunExeOutcome};
+use crate::runner::{self, Mode, RunExeOptions, RunExeOutcome};
 use crate::scan::{self, ScanError};
 use crate::search::{self, SearchError};
 use crate::toolchain::Toolchain;
 
-/// Versão do protocolo MCP oferecida quando o cliente não pede uma.
-const PROTOCOL_VERSION: &str = "2024-11-05";
+/// Versões do protocolo MCP atendidas, da mais nova para a mais velha. Pedida
+/// uma fora da lista, o servidor responde com a mais nova, como manda o MCP.
+const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// Tempo limite padrão da execução do programa em `zig_run` (ms).
 const DEFAULT_TIMEOUT_MS: u64 = 7_300;
@@ -389,14 +390,7 @@ fn search_name_arg(args: &Value) -> Result<SearchName<'_>, String> {
     if name.contains('.') {
         return Ok(SearchName::Qualified(name));
     }
-    let mut chars = name.chars();
-    let valid = match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {
-            chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        }
-        _ => false,
-    };
-    if !valid {
+    if !search::is_simple_name(name) {
         return Err(format!("Parâmetro 'name' deve ser um identificador Zig simples: {name:?}"));
     }
     Ok(SearchName::Simple(name))
@@ -562,10 +556,7 @@ fn run_tool(mode: Mode, file: &str, single: bool, timeout: Option<Duration>) -> 
                 Err(e) => tool_result(format!("Falha ao serializar diagnósticos: {e}"), true),
             }
         }
-        Err(RunError::FileNotFound(arg)) => {
-            tool_result(format!("Arquivo não encontrado: {arg}"), true)
-        }
-        Err(RunError::Io(msg)) => tool_result(msg, true),
+        Err(e) => tool_result(e.to_string(), true),
     }
 }
 
@@ -586,10 +577,7 @@ fn fmt_tool(file: &str) -> Value {
                 Err(e) => tool_result(format!("Falha ao serializar resultado: {e}"), true),
             }
         }
-        Err(RunError::FileNotFound(arg)) => {
-            tool_result(format!("Arquivo não encontrado: {arg}"), true)
-        }
-        Err(RunError::Io(msg)) => tool_result(msg, true),
+        Err(e) => tool_result(e.to_string(), true),
     }
 }
 
@@ -653,10 +641,7 @@ fn run_exe_tool(file: &str, opts: RunExeOptions<'_>) -> Value {
                 Err(e) => tool_result(format!("Falha ao serializar resultado: {e}"), true),
             }
         }
-        Err(RunError::FileNotFound(arg)) => {
-            tool_result(format!("Arquivo não encontrado: {arg}"), true)
-        }
-        Err(RunError::Io(msg)) => tool_result(msg, true),
+        Err(e) => tool_result(e.to_string(), true),
     }
 }
 
@@ -867,7 +852,8 @@ fn handle_message(msg: &Value) -> Option<Value> {
             let version = params
                 .get("protocolVersion")
                 .and_then(Value::as_str)
-                .unwrap_or(PROTOCOL_VERSION);
+                .filter(|v| PROTOCOL_VERSIONS.contains(v))
+                .unwrap_or(PROTOCOL_VERSIONS[0]);
             Some(result_response(
                 id,
                 json!({
@@ -889,8 +875,13 @@ fn handle_message(msg: &Value) -> Option<Value> {
 }
 
 /// Tratamento de uma linha do stdin: parse + despacho, resposta em uma linha.
-fn handle_line(line: &str) -> Option<String> {
-    match serde_json::from_str::<Value>(line) {
+/// Uma lista é um lote JSON-RPC: as respostas voltam juntas, em uma lista.
+fn handle_line(line: &[u8]) -> Option<String> {
+    match serde_json::from_slice::<Value>(line) {
+        Ok(Value::Array(batch)) if !batch.is_empty() => {
+            let responses: Vec<Value> = batch.iter().filter_map(handle_message).collect();
+            (!responses.is_empty()).then(|| Value::Array(responses).to_string())
+        }
         Ok(msg) => handle_message(&msg).map(|v| v.to_string()),
         Err(e) => Some(
             error_response(Value::Null, -32700, &format!("JSON inválido: {e}")).to_string(),
@@ -903,12 +894,14 @@ pub fn serve() -> ExitCode {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    for line in stdin.lock().lines() {
+    // Lê bytes, não texto: uma linha que não é UTF-8 vira erro de JSON na
+    // resposta em vez de derrubar o servidor.
+    for line in stdin.lock().split(b'\n') {
         let line = match line {
             Ok(line) => line,
             Err(_) => break,
         };
-        if line.trim().is_empty() {
+        if line.trim_ascii().is_empty() {
             continue;
         }
         if let Some(resp) = handle_line(&line) {
@@ -925,7 +918,7 @@ mod tests {
     use super::*;
 
     fn handle(line: &str) -> Option<Value> {
-        handle_line(line).map(|s| serde_json::from_str(&s).unwrap())
+        handle_line(line.as_bytes()).map(|s| serde_json::from_str(&s).unwrap())
     }
 
     #[test]
@@ -1035,8 +1028,12 @@ mod tests {
 
     #[test]
     fn non_object_returns_32600() {
-        let resp = handle("[1,2,3]").unwrap();
+        let resp = handle("42").unwrap();
         assert_eq!(resp["error"]["code"], -32600);
+        // Lista é um lote: um erro por item, como manda o JSON-RPC.
+        let resp = handle("[1,2,3]").unwrap();
+        assert_eq!(resp.as_array().map(Vec::len), Some(3));
+        assert_eq!(resp[0]["error"]["code"], -32600);
     }
 
     #[test]

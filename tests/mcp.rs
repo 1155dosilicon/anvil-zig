@@ -1799,3 +1799,121 @@ fn item5_scan_e_build_acham_std_mem_page_size_com_ficha_heap_page_size() {
     let build_cards = build_payload["cards"].as_array().unwrap();
     assert!(build_cards.iter().any(|c| c["id"] == "heap-page-size"), "{build_payload}");
 }
+// ---------------------------------------------------------------------------
+// Robustez do protocolo
+// ---------------------------------------------------------------------------
+
+/// Envia bytes crus e devolve as linhas de resposta já como JSON.
+fn mcp_raw(input: &[u8]) -> Vec<Value> {
+    let mut child = Command::new(BIN)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+#[test]
+fn linha_que_nao_e_utf8_vira_erro_e_o_servidor_continua() {
+    let resps = mcp_raw(b"{\"x\":\"\xff\"}\n{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\"}\n");
+    assert_eq!(resps.len(), 2, "{resps:?}");
+    assert_eq!(resps[0]["error"]["code"], -32700);
+    assert_eq!(resps[1]["id"], 5);
+    assert!(resps[1]["result"].is_object());
+}
+
+#[test]
+fn lote_responde_em_uma_lista_so_com_os_pedidos() {
+    let resps = mcp_raw(
+        concat!(
+            r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"nada"}]"#,
+            "\n",
+            r#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#,
+            "\n[]\n"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(resps.len(), 2, "{resps:?}");
+    let lote = resps[0].as_array().unwrap();
+    assert_eq!(lote.len(), 2);
+    assert_eq!(lote[0]["id"], 1);
+    assert_eq!(lote[1]["error"]["code"], -32601);
+    assert_eq!(resps[1]["error"]["code"], -32600, "lista vazia é inválida");
+}
+
+#[test]
+fn versao_de_protocolo_desconhecida_recebe_uma_suportada() {
+    let pedir = |v: &str| {
+        let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": v}});
+        mcp_raw(format!("{msg}\n").as_bytes())[0]["result"]["protocolVersion"].clone()
+    };
+    assert_eq!(pedir("2025-06-18"), "2025-06-18");
+    assert_eq!(pedir("1999-01-01"), "2025-11-25");
+}
+
+#[test]
+fn zig_search_acha_extern_c_e_aceita_builtin_extinto() {
+    if !toolchain_available() {
+        return;
+    }
+    let resps = mcp_session(
+        &[
+            call_msg(1, "zig_search", json!({"name": "pthread_create"})),
+            call_msg(2, "zig_search", json!({"name": "@Type"})),
+        ],
+        &toolchain_home(),
+    );
+    let texto = |i: usize| -> Value {
+        serde_json::from_str(resps[i]["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    assert!(
+        texto(0)["matches"][0]["signature"].as_str().unwrap().contains("extern \"c\" fn pthread_create"),
+        "{}", texto(0)
+    );
+    assert_eq!(texto(1)["cards"][0]["id"], "type-reify");
+}
+
+#[test]
+fn erros_sem_localizacao_trazem_o_motivo() {
+    if !toolchain_available() {
+        return;
+    }
+    let solto = zig_project(
+        "sem-loc-link",
+        &[("l.zig", "extern fn naoexiste() void;\npub fn main() void { naoexiste(); }\n")],
+    );
+    let panico = zig_project(
+        "sem-loc-panico",
+        &[("build.zig", "const std = @import(\"std\");\npub fn build(b: *std.Build) void {\n    _ = b.dependency(\"foo\", .{});\n}\n")],
+    );
+    let passo = zig_project(
+        "sem-loc-passo",
+        &[("build.zig", "const std = @import(\"std\");\npub fn build(b: *std.Build) void {\n    _ = b;\n}\n")],
+    );
+    let resps = mcp_session(
+        &[
+            call_msg(1, "zig_build", json!({"file": solto.join("l.zig")})),
+            call_msg(2, "zig_build", json!({"file": panico})),
+            call_msg(3, "zig_test", json!({"file": passo})),
+        ],
+        &toolchain_home(),
+    );
+    let texto = |i: usize| -> Value {
+        serde_json::from_str(resps[i]["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let link = texto(0);
+    assert_eq!(link[0]["message"], "undefined symbol: naoexiste", "{link}");
+    assert!(link[0]["detail"].as_str().unwrap().contains("referenced by"), "{link}");
+    let p = texto(1);
+    assert_eq!(p["diagnostics"][0]["message"], "pânico: no dependency named foo", "{p}");
+    assert_eq!(p["diagnostics"][0]["line"], 3, "{p}");
+    let s = texto(2);
+    assert_eq!(s["diagnostics"][0]["message"], "no such step: test", "{s}");
+    for d in [solto, panico, passo] {
+        let _ = fs::remove_dir_all(&d);
+    }
+}

@@ -1,5 +1,20 @@
 //! anvil-zig: ferramenta de apoio ao desenvolvimento Zig (somente Linux).
 
+/// Substitui o `println!` da std, que entra em pânico quando quem lê fecha a
+/// saída antes do fim (`anvil-zig cards | head`). Vale nos módulos abaixo.
+macro_rules! println {
+    ($($arg:tt)*) => { crate::write_stdout(format_args!("{}\n", format_args!($($arg)*))) };
+}
+macro_rules! print {
+    ($($arg:tt)*) => { crate::write_stdout(format_args!($($arg)*)) };
+}
+macro_rules! eprintln {
+    ($($arg:tt)*) => { crate::write_stderr(format_args!("{}\n", format_args!($($arg)*))) };
+}
+macro_rules! eprint {
+    ($($arg:tt)*) => { crate::write_stderr(format_args!($($arg)*)) };
+}
+
 mod cache;
 mod cards;
 mod diagnostics;
@@ -19,31 +34,52 @@ use std::process::ExitCode;
 
 use runner::Mode;
 
+/// Escreve no stdout ignorando só a saída fechada pelo leitor; outra falha
+/// (ex.: disco cheio) continua sendo erro, para não perder o resultado calado.
+fn write_stdout(args: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    if let Err(e) = std::io::stdout().write_fmt(args) {
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            panic!("falha ao escrever no stdout: {e}");
+        }
+    }
+}
+
+/// Escreve no stderr; se nem ele funciona, não há onde avisar.
+fn write_stderr(args: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let _ = std::io::stderr().write_fmt(args);
+}
+
+const USAGE: &str = "\
+Uso: anvil-zig <comando>
+Comandos:
+  help, --version    Mostra esta ajuda ou a versão do anvil-zig
+  doctor             Verifica a toolchain e mostra versão e caminho do Zig e do ZLS
+  build <arquivo.zig|pasta|build.zig> [--single] [--timeout-ms N]
+                       Compila (build-exe solto, ou zig build em projeto) e mostra JSON
+  test <arquivo.zig|pasta|build.zig> [--single] [--timeout-ms N]
+                       Roda os testes (zig test solto, ou zig build test em projeto)
+  run <arquivo.zig|pasta> [--single] [--bin NOME] [-- argumentos]
+                       Compila e executa no terminal herdando stdin/stdout/stderr
+  search <nome>        Procura declarações pub pelo nome exato na biblioteca padrão
+  members <tipo> [--grep <termo>]
+                       Lista campos, funções e tipos de um tipo/namespace da std via ZLS
+  scan <arquivo.zig|pasta>
+                       Varre código Zig em busca de APIs removidas e sintaxes antigas (JSON)
+  fmt <arquivo.zig>    Formata o arquivo no lugar com zig fmt
+  langref <termo>      Procura um termo na referência da linguagem e mostra os trechos
+  cards [--grep <termo>]
+                       Lista as fichas de migração 'antes -> agora' do Zig 0.17.1
+  notes <termo>        Procura um termo nas notas de versão oficiais (0.15.1 a 0.17.0)
+  update [--apply]     Compara com a estável mais nova do Zig; --apply baixa, confere
+                       o sha256, instala ao lado da atual e lista as fichas vencidas
+  mcp                Servidor MCP por stdio (JSON-RPC): zig_doctor, zig_build, zig_test,
+                     zig_fmt, zig_run, zig_search, zig_members, zig_scan, zig_langref,
+                     zig_cards, zig_notes, zig_hover";
+
 fn usage() {
-    eprintln!("Uso: anvil-zig <comando>");
-    eprintln!("Comandos:");
-    eprintln!("  doctor             Verifica a toolchain e mostra versão e caminho do Zig e do ZLS");
-    eprintln!("  build <arquivo.zig|pasta|build.zig> [--single] [--timeout-ms N]");
-    eprintln!("                       Compila (build-exe solto, ou zig build em projeto) e mostra JSON");
-    eprintln!("  test <arquivo.zig|pasta|build.zig> [--single] [--timeout-ms N]");
-    eprintln!("                       Roda os testes (zig test solto, ou zig build test em projeto)");
-    eprintln!("  run <arquivo.zig|pasta> [--single] [--bin NOME] [-- argumentos]");
-    eprintln!("                       Compila e executa no terminal herdando stdin/stdout/stderr");
-    eprintln!("  search <nome>        Procura declarações pub pelo nome exato na biblioteca padrão");
-    eprintln!("  members <tipo> [--grep <termo>]");
-    eprintln!("                       Lista campos, funções e tipos de um tipo/namespace da std via ZLS");
-    eprintln!("  scan <arquivo.zig|pasta>");
-    eprintln!("                       Varre código Zig em busca de APIs removidas e sintaxes antigas (JSON)");
-    eprintln!("  fmt <arquivo.zig>    Formata o arquivo no lugar com zig fmt");
-    eprintln!("  langref <termo>      Procura um termo na referência da linguagem e mostra os trechos");
-    eprintln!("  cards [--grep <termo>]");
-    eprintln!("                       Lista as fichas de migração 'antes -> agora' do Zig 0.17.1");
-    eprintln!("  notes <termo>        Procura um termo nas notas de versão oficiais (0.15.1 a 0.17.0)");
-    eprintln!("  update [--apply]     Compara com a estável mais nova do Zig; --apply baixa, confere");
-    eprintln!("                       o sha256, instala ao lado da atual e lista as fichas vencidas");
-    eprintln!("  mcp                Servidor MCP por stdio (JSON-RPC): zig_doctor, zig_build, zig_test,");
-    eprintln!("                     zig_fmt, zig_run, zig_search, zig_members, zig_scan, zig_langref,");
-    eprintln!("                     zig_cards, zig_notes, zig_hover");
+    eprintln!("{USAGE}");
 }
 
 /// Interpreta os argumentos de build/test: um caminho (arquivo, pasta ou
@@ -192,8 +228,28 @@ fn parse_timeout(val: &str) -> Result<u64, String> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let parsed: Result<Vec<String>, _> =
+        std::env::args_os().skip(1).map(|a| a.into_string()).collect();
+    let args = match parsed {
+        Ok(args) => args,
+        Err(bad) => {
+            eprintln!("Argumento não é UTF-8 válido: {}", bad.to_string_lossy());
+            return ExitCode::from(2);
+        }
+    };
+    // Depois de `--` os argumentos são do programa executado por `run`.
+    let own_args = args.iter().take_while(|a| *a != "--");
+    if args.first().is_some_and(|a| a == "help")
+        || own_args.into_iter().any(|a| a == "--help" || a == "-h")
+    {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     match args.first().map(String::as_str) {
+        Some("--version" | "-V") => {
+            println!("anvil-zig {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         Some("doctor") => doctor::run(),
         Some(cmd @ ("build" | "test")) => {
             let mode = if cmd == "build" { Mode::Build } else { Mode::Test };

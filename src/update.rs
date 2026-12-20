@@ -278,7 +278,16 @@ fn apply_inner(
         .ok_or_else(|| "tarball sem diretório contendo o binário zig".to_string())?;
     std::fs::create_dir_all(&tc.root).map_err(|e| e.to_string())?;
     if std::fs::rename(&extracted, dest).is_err() {
-        copy_dir_all(&extracted, dest)?;
+        // Outro dispositivo (ex.: /tmp em memória): copia para uma pasta
+        // provisória e só então renomeia, para uma cópia interrompida nunca
+        // ser escolhida como a versão mais nova.
+        let staging = tc.root.join(format!(".instalando-{}", std::process::id()));
+        let copied = copy_dir_all(&extracted, &staging)
+            .and_then(|()| std::fs::rename(&staging, dest).map_err(|e| e.to_string()));
+        if let Err(e) = copied {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(format!("instalação falhou: {e}"));
+        }
     }
 
     let new_tc = Toolchain {

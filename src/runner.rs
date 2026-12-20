@@ -159,8 +159,23 @@ impl Default for Options {
 pub enum RunError {
     /// O argumento não aponta para um arquivo/projeto existente.
     FileNotFound(String),
+    /// O argumento é uma pasta, mas não tem `build.zig`.
+    NotAProject(String),
     /// Falha de I/O (diretório temporário, spawn do Zig, etc.).
     Io(String),
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunError::FileNotFound(arg) => write!(f, "Arquivo não encontrado: {arg}"),
+            RunError::NotAProject(arg) => write!(
+                f,
+                "A pasta {arg} não tem build.zig. Aponte para um arquivo .zig ou para a pasta do projeto."
+            ),
+            RunError::Io(msg) => f.write_str(msg),
+        }
+    }
 }
 
 /// Resultado de uma execução do Zig, sem efeitos de saída.
@@ -278,7 +293,7 @@ fn resolve_target(arg: &str, single: bool) -> Result<Target, RunError> {
     if path.is_dir() {
         return match project::find_project(&path) {
             Some(p) => Ok(Target::Project(p)),
-            None => Err(RunError::FileNotFound(arg.to_string())),
+            None => Err(RunError::NotAProject(arg.to_string())),
         };
     }
     if !path.is_file() {
@@ -347,15 +362,18 @@ fn spawn_watchdog(child_pid: u32, work: &Path, own_group: bool) -> Option<Child>
     let script = format!(
         "while kill -0 {parent} 2>/dev/null; do sleep 0.05; done; \
          if kill -0 {child} 2>/dev/null; then kill -KILL {target} 2>/dev/null; fi; \
-         rm -rf '{work}' 2>/dev/null",
+         rm -rf -- \"$1\" 2>/dev/null",
         parent = parent,
         child = child_pid,
         target = kill_target,
-        work = work.display()
     );
     Command::new("sh")
         .arg("-c")
         .arg(script)
+        // A pasta vai como argumento: no texto do script, uma aspa no TMPDIR
+        // quebraria o comando.
+        .arg("anvil-zig-vigia")
+        .arg(work)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -585,15 +603,18 @@ fn find_test_decl(project: &Path, label: &str) -> Option<(String, u32)> {
     let mut stack = vec![project.to_path_buf()];
     let mut visited = 0;
     while let Some(dir) = stack.pop() {
-        for e in std::fs::read_dir(&dir).ok()?.filter_map(|e| e.ok()) {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.filter_map(|e| e.ok()) {
+            // Sem seguir links simbólicos: um link para a pasta pai daria voltas.
+            let Ok(ft) = e.file_type() else { continue };
             let p = e.path();
-            if p.is_dir() {
+            if ft.is_dir() {
                 let n = e.file_name().to_string_lossy().into_owned();
                 if n.starts_with('.') || n == "zig-out" {
                     continue;
                 }
                 stack.push(p);
-            } else if p.extension().map(|x| x == "zig").unwrap_or(false) {
+            } else if ft.is_file() && p.extension().map(|x| x == "zig").unwrap_or(false) {
                 visited += 1;
                 if visited > 500 {
                     return None;
@@ -798,6 +819,15 @@ fn outcome_from_output(
             }
         }
     }
+    if diags.is_empty() {
+        let tc_root = tc.root.display().to_string();
+        diags = diagnostics::parse_unlocated_errors(
+            &zr.stderr,
+            &fallback.display().to_string(),
+            &tc_root,
+        );
+        absolutize(&mut diags, base);
+    }
     let diagnostics_parsed = !diags.is_empty();
     if diags.is_empty() {
         diags.push(Diagnostic {
@@ -810,7 +840,7 @@ fn outcome_from_output(
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| "sinal".to_string())
             ),
-            detail: None,
+            detail: diagnostics::clean_detail(&zr.stderr),
             notes: Vec::new(),
         });
     }
@@ -940,7 +970,7 @@ pub fn fmt(tc: &Toolchain, file_arg: &str) -> Result<FmtOutcome, RunError> {
             line: 1,
             column: 1,
             message: format!("zig saiu com {}", output.status),
-            detail: None,
+            detail: diagnostics::clean_detail(&stderr),
             notes: Vec::new(),
         });
     }
@@ -1160,15 +1190,10 @@ fn run_exe_inner(
 }
 
 fn report_run_error(err: RunError) -> ExitCode {
+    eprintln!("{err}");
     match err {
-        RunError::FileNotFound(arg) => {
-            eprintln!("Arquivo não encontrado: {arg}");
-            ExitCode::from(2)
-        }
-        RunError::Io(msg) => {
-            eprintln!("{msg}");
-            ExitCode::FAILURE
-        }
+        RunError::FileNotFound(_) | RunError::NotAProject(_) => ExitCode::from(2),
+        RunError::Io(_) => ExitCode::FAILURE,
     }
 }
 
@@ -1500,9 +1525,9 @@ mod tests {
         let utf8 = dir.join("utf8.txt");
         let mut bytes = vec![b'x'; STREAM_HEAD_BYTES - 1];
         bytes.extend_from_slice("é".as_bytes());
-        bytes.extend(std::iter::repeat(b'm').take(20_000));
+        bytes.extend(std::iter::repeat_n(b'm', 20_000));
         bytes.extend_from_slice("é".as_bytes());
-        bytes.extend(std::iter::repeat(b'z').take(STREAM_TAIL_BYTES - 1));
+        bytes.extend(std::iter::repeat_n(b'z', STREAM_TAIL_BYTES - 1));
         let total = bytes.len();
         std::fs::write(&utf8, &bytes).unwrap();
 

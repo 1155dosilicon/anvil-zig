@@ -36,7 +36,7 @@ pub struct Diagnostic {
 
 /// Remove espaços das pontas e limita a `DETAIL_MAX_CHARS` caracteres em
 /// fronteira UTF-8, terminando em `... [cortado]` quando há corte.
-fn clean_detail(text: &str) -> Option<String> {
+pub fn clean_detail(text: &str) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
@@ -90,18 +90,99 @@ pub fn parse_compile_errors(stderr: &str) -> Vec<Diagnostic> {
     out
 }
 
+/// Teto de erros sem localização devolvidos de uma vez.
+const MAX_UNLOCATED_ERRORS: usize = 20;
+
+/// Linhas `error: ` que só repetem que algo falhou, sem dizer o motivo.
+fn is_boilerplate_error(msg: &str) -> bool {
+    msg.starts_with("the following ")
+        || msg.starts_with("configure command ")
+        || msg.ends_with(" compilation errors")
+}
+
+/// Falhas sem `arquivo:linha:coluna` na própria linha do erro: símbolo
+/// indefinido no link, passo inexistente, comando do build que falhou e pânico
+/// dentro do `build.zig` (apontado para o primeiro frame fora da toolchain).
+/// Vazio quando a saída não traz nenhum motivo reconhecível.
+pub fn parse_unlocated_errors(stderr: &str, fallback: &str, tc_root: &str) -> Vec<Diagnostic> {
+    let at_fallback = |message: String, detail: Option<String>| Diagnostic {
+        file: fallback.to_string(), line: 1, column: 1, message, detail, notes: Vec::new(),
+    };
+    // Depois do resumo só há a repetição da árvore de passos.
+    let lines: Vec<&str> =
+        stderr.lines().take_while(|l| !l.starts_with("Build Summary:")).collect();
+
+    if let Some((idx, msg)) = lines.iter().enumerate().find_map(|(i, l)| {
+        l.strip_prefix("panic: ").or_else(|| split_panic_line(l).map(|(_, m)| m)).map(|m| (i, m))
+    }) {
+        let mut diag = at_fallback(format!("pânico: {msg}"), clean_detail(&lines[..idx].join("\n")));
+        let frame = lines[idx + 1..]
+            .iter()
+            .filter_map(|l| parse_frame(l))
+            .find(|(f, _, _)| tc_root.is_empty() || !f.starts_with(tc_root));
+        if let Some((file, line, column)) = frame {
+            (diag.file, diag.line, diag.column) = (file, line, column);
+        }
+        return vec![diag];
+    }
+
+    // Cada erro distinto com as linhas indentadas que o seguem; o resto vai
+    // para `context` (ex.: a saída do comando que falhou).
+    let mut errors: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut context: Vec<&str> = Vec::new();
+    let mut current: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(msg) = line.strip_prefix("error: ") {
+            current = None;
+            if !is_boilerplate_error(msg) {
+                let pos = errors.iter().position(|(m, _)| *m == msg).unwrap_or_else(|| {
+                    errors.push((msg, Vec::new()));
+                    errors.len() - 1
+                });
+                current = Some(pos);
+            }
+        } else if let Some(cur) = current.filter(|_| line.starts_with(' ')) {
+            errors[cur].1.push(line.trim());
+        } else {
+            current = None;
+            let is_tree = |l: &str| l.trim_start().starts_with("+- ");
+            if !is_tree(line) && !lines.get(i + 1).is_some_and(|n| is_tree(n)) {
+                context.push(line);
+            }
+        }
+    }
+    let single = errors.len() == 1;
+    errors
+        .into_iter()
+        .take(MAX_UNLOCATED_ERRORS)
+        .map(|(msg, mut notes)| {
+            if notes.is_empty() && single {
+                notes = std::mem::take(&mut context);
+            }
+            at_fallback(msg.to_string(), clean_detail(&notes.join("\n")))
+        })
+        .collect()
+}
+
 /// Rótulo do teste após `.test.` (ex.: `a.test.foo` -> `foo`).
 pub fn test_label(name: &str) -> &str {
     name.split_once(".test.").map(|(_, l)| l).unwrap_or(name)
 }
 
-/// Procura a linha (base 1) de `test "<label>"` em um texto-fonte Zig.
+/// Procura a linha (base 1) de `test "<label>"` em um texto-fonte Zig. O Zig
+/// reporta o nome já sem escapes, então aspas e barras voltam à forma escrita;
+/// linhas de comentário não contam.
 pub fn find_test_line(source: &str, label: &str) -> Option<u32> {
     if source.is_empty() || label.is_empty() {
         return None;
     }
-    let needle = format!("test \"{label}\"");
-    source.lines().enumerate().find(|(_, l)| l.contains(&needle)).map(|(i, _)| (i + 1) as u32)
+    let escaped = label.replace('\\', "\\\\").replace('"', "\\\"");
+    let needle = format!("test \"{escaped}\"");
+    source
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains(&needle) && !l.trim_start().starts_with("//"))
+        .map(|(i, _)| (i + 1) as u32)
 }
 
 /// Frame de stack: `arquivo:linha:coluna: 0x... in símbolo (módulo)`.
@@ -486,6 +567,43 @@ fn parse_build_header(line: &str) -> Option<(&str, BuildBlockKind)> {
     None
 }
 
+/// Devolve ao bloco `cur` o fim da saída dele que foi parar no começo de `next`.
+///
+/// O `zig build` lê o stderr dos testes em pedaços: se o resultado de um teste
+/// chega antes do fim do texto dele, o bloco sai cortado (até no meio de uma
+/// linha) e o resto aparece no bloco seguinte. O frame `in test.<rótulo> (`
+/// diz com certeza de quem é o trecho; sem ele, nada muda.
+fn reclaim_spilled_output(name: &str, cur: &mut Vec<String>, next: &mut Vec<String>) {
+    let own_frame = format!(" in test.{} (", test_label(name));
+    let is_own = |l: &String| is_frame_line(l) && l.contains(&own_frame);
+    if cur.iter().any(is_own) {
+        return;
+    }
+    let Some(found) = next.iter().position(is_own) else { return };
+    // Um trace completo segue até `_start`, se vier antes de outro teste.
+    let end_frame = next[found + 1..]
+        .iter()
+        .take_while(|l| !l.contains(" in test."))
+        .position(|l| is_frame_line(l) && l.contains(" in _start ("))
+        .map_or(found, |p| found + 1 + p);
+    // Depois do frame vêm a linha de código e a do `^`.
+    let has_caret = next.get(end_frame + 2).is_some_and(|l| l.trim() == "^");
+    let end = end_frame + if has_caret { 3 } else { 1 };
+    let mut spilled = next.drain(..end);
+    let cut_mid_line = match cur.last() {
+        None => false,
+        // Cortado ainda na mensagem, antes de qualquer frame.
+        Some(_) if !cur.iter().any(|l| is_frame_line(l) || l.starts_with('/')) => true,
+        Some(last) => last.starts_with('/') && !(is_frame_line(last) && last.ends_with(')')),
+    };
+    if cut_mid_line {
+        if let (Some(last), Some(first)) = (cur.last_mut(), spilled.next()) {
+            last.push_str(&first);
+        }
+    }
+    cur.extend(spilled);
+}
+
 /// Falhas de teste do `zig build test`: cada bloco começa na coluna 0 com
 /// `error: 'nome' ...` e o corpo vem indentado por 7 espaços.
 pub fn parse_build_test_failures(
@@ -514,13 +632,25 @@ pub fn parse_build_test_failures(
         }
     }
 
+    // Remove a indentação fixa de 7 espaços do `zig build`, preservando o resto.
+    let mut bodies: Vec<Vec<String>> = blocks
+        .iter()
+        .map(|(_, _, lines)| {
+            lines
+                .iter()
+                .map(|l| l.strip_prefix("       ").unwrap_or(if l.trim().is_empty() { "" } else { l }))
+                .map(String::from)
+                .collect()
+        })
+        .collect();
+    for i in 1..bodies.len() {
+        let (head, tail) = bodies.split_at_mut(i);
+        reclaim_spilled_output(blocks[i - 1].0, &mut head[i - 1], &mut tail[0]);
+    }
+
     let mut out = Vec::new();
-    for (name, kind, lines) in &blocks {
-        // Remove a indentação fixa de 7 espaços do `zig build`, preservando o resto.
-        let stripped: Vec<&str> = lines
-            .iter()
-            .map(|l| l.strip_prefix("       ").unwrap_or(if l.trim().is_empty() { "" } else { l }))
-            .collect();
+    for ((name, kind, _), body) in blocks.iter().zip(&bodies) {
+        let stripped: Vec<&str> = body.iter().map(String::as_str).collect();
         match kind {
             BuildBlockKind::Failed => {
                 let (main, leaks) = split_leaks(&stripped);
@@ -659,6 +789,108 @@ test transitive failure
     fn parse_build_test_failures_ignores_passing_build() {
         let stderr = "Build Summary: 3/3 steps succeeded; 1/1 tests passed\n";
         assert!(parse_build_test_failures(stderr, "/proj/build.zig", "/tc").is_empty());
+    }
+
+    /// Saída real do `zig build test` sob carga: o trace de `igual` foi cortado
+    /// no meio da linha e terminou dentro do bloco do teste seguinte.
+    #[test]
+    fn trace_cortado_pelo_zig_volta_para_o_teste_certo() {
+        let montar = |corte: &str, resto: &str, segundo: &str, fim: &str| {
+            format!(
+                "error: 'main.test.igual' failed:\n{corte}\n\
+                 error: 'main.test.{segundo}:\n       {resto}\n\
+                 \x20      /proj/src/main.zig:3:5: 0x125136b in test.igual (main.zig)\n\
+                 \x20          try std.testing.expectEqual(3, 2);\n\
+                 \x20          ^\n{fim}"
+            )
+        };
+        let inteiro = "       expected 3, found 2\n       /tc/lib/std/testing.zig:93:17: 0x12512b4 in expectEqualInner__func_96";
+        let vaza = "       [SafeAllocator] (err): leaked [addr: 7f, len: 10 (0xa) align: 1] allocated at: \n       /proj/src/main.zig:6:40: 0x1251206 in test.vaza (main.zig)\n";
+        let stderr = montar(inteiro, "1 (std.zig)", "vaza' leaked 1 allocations", vaza);
+        let diags = parse_build_test_failures(&stderr, "/proj/build.zig", "/tc");
+        assert_eq!(diags.len(), 2, "{diags:?}");
+        assert_eq!((diags[0].file.as_str(), diags[0].line), ("/proj/src/main.zig", 3));
+        assert_eq!(diags[0].detail.as_deref(), Some("expected 3, found 2"));
+        assert_eq!(diags[1].line, 6);
+
+        // Cortado ainda na mensagem, e o teste seguinte também falha: cada um
+        // fica com a própria linha e a própria mensagem.
+        let outro = "       expected 8, found 9\n       /proj/src/main.zig:9:5: 0x1 in test.b (main.zig)\n";
+        let resto = "nd 2\n       /tc/lib/std/testing.zig:93:17: 0x12 in expectEqualInner (std.zig)";
+        let stderr = montar("       expected 3, fou", resto, "b' failed", outro);
+        let diags = parse_build_test_failures(&stderr, "/proj/build.zig", "/tc");
+        assert_eq!(diags.len(), 2, "{diags:?}");
+        assert_eq!(diags[0].line, 3);
+        assert_eq!(diags[0].detail.as_deref(), Some("expected 3, found 2"));
+        assert_eq!(diags[1].line, 9);
+        assert_eq!(diags[1].detail.as_deref(), Some("expected 8, found 9"));
+    }
+
+    #[test]
+    fn erro_de_link_sem_localizacao_traz_simbolo_e_referencias() {
+        let stderr = "\
+install
++- install app
+   +- compile exe app debug native 2 errors
+error: undefined symbol: naoexiste
+    note: referenced by main.o:main.main
+error: undefined symbol: naoexiste
+    note: referenced by main.o:.debug_info
+error: 2 compilation errors
+failed command: /tc/zig build-exe
+
+Build Summary: 0/3 steps succeeded (1 failed)
+";
+        let diags = parse_unlocated_errors(stderr, "/proj/build.zig", "/tc");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].message, "undefined symbol: naoexiste");
+        assert_eq!(
+            diags[0].detail.as_deref(),
+            Some("note: referenced by main.o:main.main\nnote: referenced by main.o:.debug_info")
+        );
+    }
+
+    #[test]
+    fn panico_no_build_zig_aponta_para_a_linha_do_usuario() {
+        let stderr = "\
+info: all dependencies used by build.zig must be declared in corresponding build.zig.zon
+panic: no dependency named foo
+/tc/lib/std/Build.zig:1919:35: 0x12e1a34 in findPkgHashOrFatal (std.zig)
+    if (b.pkg_hash.len == 0) panic(\"no dependency named {s}\", .{name});
+/proj/build.zig:3:21: 0x12c0ea2 in build (build.zig)
+error: configure command terminated with signal ABRT: /cache/configurer
+";
+        let diags = parse_unlocated_errors(stderr, "/proj/build.zig", "/tc");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!((diags[0].line, diags[0].column), (3, 21));
+        assert_eq!(diags[0].message, "pânico: no dependency named foo");
+        assert!(diags[0].detail.as_deref().unwrap().contains("build.zig.zon"));
+    }
+
+    #[test]
+    fn comando_do_build_que_falha_traz_a_saida_e_o_comando() {
+        let stderr = "\
+falhei
+install
++- run sh failure
+error: process exited with code 3
+failed command: sh -c \"exit 3\"
+
+Build Summary: 0/2 steps succeeded (1 failed)
+";
+        let diags = parse_unlocated_errors(stderr, "/proj/build.zig", "/tc");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].message, "process exited with code 3");
+        assert_eq!(diags[0].detail.as_deref(), Some("falhei\nfailed command: sh -c \"exit 3\""));
+        // Só frases genéricas: nada a dizer, o chamador usa o recuo dele.
+        let vazio = "error: the following command failed with exit code 1:\n";
+        assert!(parse_unlocated_errors(vazio, "/a.zig", "/tc").is_empty());
+    }
+
+    #[test]
+    fn find_test_line_acha_nome_com_aspas_e_ignora_comentario() {
+        let src = "// test \"com \\\"aspas\\\"\"\ntest \"com \\\"aspas\\\"\" {}\n";
+        assert_eq!(find_test_line(src, "com \"aspas\""), Some(2));
     }
 
     #[test]

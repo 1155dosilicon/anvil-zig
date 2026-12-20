@@ -1245,3 +1245,108 @@ fn zls_rodando_de_dentro_do_projeto_nao_cria_nada_na_pasta() {
         assert_eq!(names, ["build.zig", "main.zig", "tc"], "{args:?} criou algo no projeto");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Uso no terminal: ajuda, saída fechada, argumentos e variáveis de ambiente
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ajuda_e_versao_saem_no_stdout_com_codigo_0() {
+    for args in [&["--help"][..], &["-h"], &["help"], &["build", "--help"]] {
+        let out = run_bin(args, None);
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("Uso: anvil-zig"), "{args:?}");
+    }
+    let out = run_bin(&["--version"], None);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("anvil-zig {}", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
+fn saida_fechada_pelo_leitor_nao_derruba_o_programa() {
+    use std::process::Stdio;
+    let mut child = Command::new(BIN)
+        .arg("cards")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take()); // como `anvil-zig cards | head` depois do head sair
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn argumento_que_nao_e_utf8_sai_com_2_sem_panico() {
+    use std::os::unix::ffi::OsStrExt;
+    let out = Command::new(BIN)
+        .arg("build")
+        .arg(std::ffi::OsStr::from_bytes(b"\xff.zig"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("UTF-8"), "{stderr}");
+}
+
+#[test]
+fn termo_vazio_ou_nome_invalido_sai_com_2() {
+    for args in [["notes", ""], ["langref", " "], ["search", ""], ["search", "*"]] {
+        let out = run_bin(&args, None);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn variaveis_de_ambiente_vazias_contam_como_nao_definidas() {
+    let home = fake_toolchain("env-vazio");
+    let base = home.join("base");
+    fs::create_dir_all(&base).unwrap();
+    std::os::unix::fs::symlink(&home, base.join("toolchain")).unwrap();
+    let out = Command::new(BIN)
+        .arg("doctor")
+        .current_dir(&base)
+        .env("ANVIL_ZIG_HOME", "")
+        .env("ANVIL_ZIG_VERSION", "")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn pasta_sem_build_zig_explica_o_motivo() {
+    let home = fake_toolchain("pasta-solta");
+    let out = run_bin(&["build", home.to_str().unwrap()], Some(&home));
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("não tem build.zig"), "{stderr}");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn cache_relativo_nao_cria_pasta_ao_lado_do_codigo() {
+    // O zig falso cria o cache onde mandarem, como o de verdade.
+    let home = fake_toolchain("cache-rel");
+    let zig = home.join("zig-0.17.1/zig");
+    fs::write(&zig, "#!/bin/sh\nmkdir -p \"$ZIG_GLOBAL_CACHE_DIR/usado\"\n").unwrap();
+    let src = home.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.zig"), "pub fn main() void {}\n").unwrap();
+    let out = Command::new(BIN)
+        .args(["build", "src/a.zig"])
+        .current_dir(&home)
+        .env("ANVIL_ZIG_HOME", &home)
+        .env("ANVIL_ZIG_CACHE_DIR", "meucache")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(home.join("meucache/global/usado").is_dir());
+    assert!(!src.join("meucache").exists(), "cache criado ao lado do código");
+    let _ = fs::remove_dir_all(&home);
+}
