@@ -1206,3 +1206,42 @@ fn cli_langref_notes_members_tetos_e_search_formatado() {
         }
     }
 }
+
+/// Rodar de dentro do projeto é o caso normal de uma IA: o ZLS não pode criar
+/// `.zig-cache` ali, e `ANVIL_ZIG_HOME` relativo continua valendo.
+#[test]
+fn zls_rodando_de_dentro_do_projeto_nao_cria_nada_na_pasta() {
+    if !real_zls_available() {
+        return;
+    }
+    let dir = zig_project(
+        "zls-cwd",
+        &[
+            ("build.zig", "const std = @import(\"std\");\npub fn build(b: *std.Build) void {\n    _ = b;\n}\n"),
+            ("main.zig", "const std = @import(\"std\");\npub fn main() void {\n    std.debug.print(\"oi\\n\", .{});\n}\n"),
+        ],
+    );
+    std::os::unix::fs::symlink(real_toolchain(), dir.join("tc")).unwrap();
+    let mut results = Vec::new();
+    for args in [&["scan", "."][..], &["members", "std.process.Init"], &["build", "main.zig", "--single"]] {
+        let out = Command::new(BIN)
+            .args(args)
+            .current_dir(&dir)
+            .env("ANVIL_ZIG_HOME", "tc")
+            .env("ANVIL_ZIG_CACHE_DIR", std::env::temp_dir().join("anvil-zig-test-xdg/anvil-zig"))
+            .output()
+            .unwrap();
+        let mut names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        results.push((args, out, names));
+    }
+    let _ = fs::remove_file(dir.join("tc"));
+    let _ = fs::remove_dir_all(&dir);
+    for (args, out, names) in results {
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(names, ["build.zig", "main.zig", "tc"], "{args:?} criou algo no projeto");
+    }
+}

@@ -98,7 +98,7 @@ const BASE: Card = Card {
     extra_after: &[],
 };
 
-/// Fichas das APIs migradas no Zig 0.17.1 (63 no total).
+/// Fichas das APIs migradas no Zig 0.17.1 (64 no total).
 pub const CARDS: &[Card] = &[
     Card {
         id: "fs-cwd",
@@ -1364,6 +1364,35 @@ pub fn main(init: std.process.Init) !void {
         ..BASE
     },
     Card {
+        id: "fmt-tamanho-duracao",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    const bytes: u64 = 2048;
+    const ns: u64 = 1_500_000_000;
+    std.debug.print("{} {}\n", .{ std.fmt.fmtIntSizeBin(bytes), std.fmt.fmtDuration(ns) });
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() void {
+    const bytes: u64 = 2048;
+    const d: std.Io.Duration = .fromNanoseconds(1_500_000_000);
+    std.debug.print("{Bi} {B} {f} {f}\n", .{ bytes, bytes, d, std.ascii.hexEscape("a\x01", .lower) });
+}
+"#,
+        explanation: "Funções de std.fmt viraram especificadores: fmtIntSizeBin -> {Bi} e fmtIntSizeDec -> {B} no próprio inteiro. fmtDuration (e o {D} da 0.15) -> std.Io.Duration com {f}. fmtSliceEscapeLower/Upper -> std.ascii.hexEscape com {f}.",
+        source: "notas oficiais 0.15.1 (Deletions and Deprecations); lib/std/Io/Writer.zig; lib/std/Io.zig (Duration); lib/std/ascii.zig (hexEscape)",
+        triggers: &[
+            "has no member named 'fmtIntSizeBin'",
+            "has no member named 'fmtIntSizeDec'",
+            "has no member named 'fmtDuration'",
+            "has no member named 'fmtDurationSigned'",
+            "has no member named 'fmtSliceEscapeLower'",
+            "has no member named 'fmtSliceEscapeUpper'",
+            "invalid format string 'D' for type",
+        ],
+        ..BASE
+    },
+    Card {
         id: "format",
         before: r#"const std = @import("std");
 const P = struct {
@@ -2147,6 +2176,7 @@ mod tests {
             ("root source file struct 'std' has no member named 'rand'", "rand"),
             ("root source file struct 'crypto' has no member named 'random'", "random-io"),
             ("no field named 'Struct' in union 'lang.Type'", "type-info"),
+            ("root source file struct 'fmt' has no member named 'fmtIntSizeBin'", "fmt-tamanho-duracao"),
             ("type 'void' does not support array initialization syntax", "void"),
         ];
         let com_trigger = CARDS.iter().filter(|c| !c.triggers.is_empty()).count();
@@ -2176,6 +2206,7 @@ mod tests {
             ("root source file struct 'mem' has no member named 'trimRight'", "mem-trim"),
             ("root source file struct 'fmt' has no member named 'formatIntBuf'", "fmt-nomes"),
             ("root source file struct 'fmt' has no member named 'fmtSliceHexLower'", "fmt-nomes"),
+            ("invalid format string 'D' for type 'u64'", "fmt-tamanho-duracao"),
             ("root source file struct 'fs' has no member named 'selfExePath'", "fs-absolute"),
             ("struct 'bit_set.Integer(8)' has no member named 'initFull'", "bitset"),
             ("enum 'lang.AtomicOrder' has no member named 'Monotonic'", "minusculas"),

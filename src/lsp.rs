@@ -198,10 +198,14 @@ impl Drop for LspSession {
 impl LspSession {
     /// Inicia o ZLS e executa o handshake LSP (`initialize` → `initialized`).
     pub(crate) fn start(tc: &Toolchain, root_uri: &str) -> Result<Self, LspError> {
-        let mut child = Command::new(&tc.zls)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+        let mut cmd = Command::new(&tc.zls);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        // Perto de um build.zig o ZLS roda `zig build` por conta própria; sem
+        // isto ele criaria `.zig-cache` na pasta do projeto.
+        if let Ok((local, global)) = crate::cache::ensure() {
+            cmd.env("ZIG_LOCAL_CACHE_DIR", local).env("ZIG_GLOBAL_CACHE_DIR", global);
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| LspError::Io(format!("Falha ao iniciar {}: {e}", tc.zls.display())))?;
 

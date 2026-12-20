@@ -82,10 +82,12 @@ impl Toolchain {
         }
     }
 
-    /// Resolve usando o ambiente real do processo.
+    /// Resolve usando o ambiente real do processo. Um `ANVIL_ZIG_HOME`
+    /// relativo vale a partir da pasta atual e vira absoluto, porque o Zig e o
+    /// ZLS são iniciados em outras pastas.
     pub fn from_env() -> Self {
-        let home = std::env::var_os("ANVIL_ZIG_HOME").map(PathBuf::from);
         let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let home = std::env::var_os("ANVIL_ZIG_HOME").map(|home| base.join(home));
         Self::resolve(home.as_deref(), &base)
     }
 
