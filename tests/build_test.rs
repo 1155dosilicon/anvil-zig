@@ -876,3 +876,24 @@ fn test_que_nao_roda_nenhum_teste_avisa() {
     assert_project_clean(&dir);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// `print("{s}", .{1})` errado é acusado dentro de Io/Writer.zig; o
+/// diagnóstico precisa apontar para a linha do usuário, solto ou em projeto.
+#[test]
+fn erro_acusado_dentro_da_std_aponta_para_o_usuario() {
+    if !toolchain_available() {
+        return;
+    }
+    let fonte = "const std = @import(\"std\");\npub fn main() void {\n    std.debug.print(\"{s}\\n\", .{1});\n}\n";
+    let dir = make_project("erro-std", fonte);
+    let main = dir.join("src/main.zig");
+    let solto = run_bin(&["build", main.to_str().unwrap(), "--single"], &toolchain_home());
+    let projeto = run_bin(&["build", dir.to_str().unwrap()], &toolchain_home());
+    for diags in [stdout_json(&solto), stdout_json(&projeto)["diagnostics"].clone()] {
+        let d = &diags[0];
+        assert!(d["message"].as_str().unwrap().contains("invalid format string"), "{diags}");
+        assert_eq!((d["file"].as_str(), d["line"].as_u64()), (main.to_str(), Some(3)), "{diags}");
+        assert!(d["notes"][0]["file"].as_str().unwrap().ends_with("Io/Writer.zig"), "{diags}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

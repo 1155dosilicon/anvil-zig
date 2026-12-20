@@ -43,6 +43,10 @@ pub enum Pattern {
     Keyword(&'static str),
     /// `@typeInfo(...).Tag` com tag maiúscula antiga de `std.lang.Type`.
     TypeInfoOldTag,
+    /// Chamada de builtin com a quantidade antiga de argumentos.
+    BuiltinArgs(&'static str, usize),
+    /// `asm` com clobber em texto: `::: "memory"`.
+    AsmClobberText,
     /// `for (itens) |x, i|`: um só operando e mais de uma captura.
     ForIndex,
     /// Chamada `.nome()` sem argumentos (ignorada se o arquivo define `fn nome`).
@@ -100,7 +104,7 @@ const BASE: Card = Card {
     extra_after: &[],
 };
 
-/// Fichas das APIs migradas no Zig 0.17.1 (75 no total).
+/// Fichas das APIs migradas no Zig 0.17.1 (89 no total).
 pub const CARDS: &[Card] = &[
     Card {
         id: "fs-cwd",
@@ -198,6 +202,7 @@ Io — std.Io.sleep(io, duração, relógio), com duração em std.Io.Duration \
 (.fromMilliseconds) e relógio .awake (monotônico) ou .real.",
         source: "notas oficiais 0.16.0 (I/O as an Interface); lib/std/Io.zig",
         triggers: &[
+            "struct 'posix' has no member named 'nanosleep'",
             "struct 'Thread' has no member named 'sleep'",
             "struct 'time' has no member named 'sleep'",
         ],
@@ -703,6 +708,7 @@ pub fn main(init: std.process.Init) !void {
         explanation: "std.process.getEnvVarOwned saiu: com o main 'juicy' (std.process.Init), o ambiente já vem em init.environ_map — use .get(\"VAR\").",
         source: "notas oficiais 0.16.0 (Juicy Main); lib/std/process.zig",
         triggers: &[
+            "struct 'process' has no member named 'hasEnvVar'",
             "has no member named 'getEnvVarOwned'",
             "has no member named 'getenv'",
             "struct 'process' has no member named 'getEnvMap'",
@@ -815,9 +821,12 @@ pub fn main(init: std.process.Init) !void {
     _ = elapsed;
 }
 "#,
-        explanation: "std.time.Timer foi removido: meça intervalos com std.Io.Timestamp.now(io, .awake) e start.durationTo(agora).",
+        explanation: "std.time.Timer e std.time.Instant foram removidos: meça intervalos com std.Io.Timestamp.now(io, .awake) e start.durationTo(agora).",
         source: "notas oficiais 0.16.0; lib/std/Io.zig",
-        triggers: &["struct 'time' has no member named 'Timer'"],
+        triggers: &[
+            "struct 'time' has no member named 'Instant'",
+            "struct 'posix' has no member named 'clock_gettime'",
+            "struct 'time' has no member named 'Timer'"],
         ..BASE
     },
     Card {
@@ -1234,7 +1243,7 @@ pub fn main() !void {
 "#,
         explanation: "Builtins de conversão como @intCast/@floatCast/@ptrCast recebem só o valor (1 argumento): o tipo de destino vem da anotação da variável ou de @as(T, @intCast(x)).",
         source: "lib/std/zig/BuiltinFn.zig (@intCast com 1 parâmetro)",
-        triggers: &["expected 1 argument, found 2"],
+        patterns: &[Pattern::BuiltinArgs("@intCast", 2), Pattern::BuiltinArgs("@floatCast", 2), Pattern::BuiltinArgs("@ptrCast", 2), Pattern::BuiltinArgs("@alignCast", 2), Pattern::BuiltinArgs("@bitCast", 2), Pattern::BuiltinArgs("@truncate", 2)],
         ..BASE
     },
     Card {
@@ -1377,9 +1386,10 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("{s} {s} {x}\n", .{ z, b[0..n], "ab" });
 }
 "#,
-        explanation: "std.fmt.allocPrintZ virou allocator.printSentinel(..., 0), formatIntBuf virou std.fmt.printInt, e fmtSliceHexLower/Upper foram removidos em favor dos especificadores {x}/{X}.",
+        explanation: "std.fmt.allocPrintZ virou allocator.printSentinel(..., 0), std.fmt.format(w, fmt, args) virou w.print(fmt, args), formatIntBuf virou std.fmt.printInt, e fmtSliceHexLower/Upper foram removidos em favor dos especificadores {x}/{X}.",
         source: "notas oficiais 0.15.1, 0.16.0 e 0.17.0 (fmt.allocPrint moved to mem.Allocator); lib/std/mem/Allocator.zig; lib/std/fmt.zig",
         triggers: &[
+            "struct 'fmt' has no member named 'format'",
             "has no member named 'allocPrintZ'",
             "has no member named 'formatIntBuf'",
             "has no member named 'fmtSliceHexLower'",
@@ -1544,9 +1554,8 @@ pub fn main() !void {
     std.debug.print("{d}\n", .{it.valor});
 }
 "#,
-        explanation: "std.SinglyLinkedList e std.DoublyLinkedList deixaram de ser genéricos (SinglyLinkedList(T)): agora são listas intrusivas — embuta .Node na struct e recupere o item com @fieldParentPtr.",
+        explanation: "std.SinglyLinkedList e std.DoublyLinkedList (antes TailQueue) deixaram de ser genéricos (SinglyLinkedList(T)): agora são listas intrusivas — embuta .Node na struct e recupere o item com @fieldParentPtr.",
         source: "notas oficiais 0.15.1 (De-Genericify Linked Lists); lib/std/SinglyLinkedList.zig; lib/std/DoublyLinkedList.zig",
-        triggers: &[],
         patterns: &[
             Pattern::Seq(&["std", ".", "SinglyLinkedList", "("]),
             Pattern::Seq(&["std", ".", "DoublyLinkedList", "("]),
@@ -1634,9 +1643,15 @@ pub fn main() void {
     _ = a.fetchAdd(1, .monotonic);
 }
 "#,
-        explanation: "Tags de CallingConvention e AtomicOrder passaram para minúsculas: callconv(.C) virou callconv(.c), e .Monotonic/.SeqCst/.Acquire/.Release/.AcqRel viraram .monotonic/.seq_cst/.acquire/.release/.acq_rel.",
+        explanation: "Tags de CallingConvention e AtomicOrder passaram para minúsculas: callconv(.C) virou callconv(.c), e .Monotonic/.SeqCst/.Acquire/.Release/.AcqRel viraram .monotonic/.seq_cst/.acquire/.release/.acq_rel. Também o modo (builtin.mode == .debug, .safe, .fast, .small) e a ordem de bytes (.little, .big).",
         source: "lib/std/lang.zig (CallingConvention e AtomicOrder)",
         triggers: &[
+            "named 'Debug' in enum 'lang.Optimize'",
+            "named 'ReleaseSafe' in enum 'lang.Optimize'",
+            "named 'ReleaseFast' in enum 'lang.Optimize'",
+            "named 'ReleaseSmall' in enum 'lang.Optimize'",
+            "named 'Little' in enum 'lang.Endian'",
+            "named 'Big' in enum 'lang.Endian'",
             "union 'lang.CallingConvention' has no member named 'C'",
             "enum 'lang.AtomicOrder' has no member named 'Monotonic'",
             "enum 'lang.AtomicOrder' has no member named 'SeqCst'",
@@ -1930,9 +1945,10 @@ pub fn main() void {
     std.process.exit(0);
 }
 "#,
-        explanation: "std.os.exit mudou para std.process.exit.",
+        explanation: "std.os.exit e std.posix.exit mudaram para std.process.exit.",
         source: "lib/std/process.zig",
         triggers: &[
+            "struct 'posix' has no member named 'exit'",
             "struct 'os' has no member named 'exit'",
         ],
         ..BASE
@@ -1975,9 +1991,10 @@ pub fn main() void {
     std.debug.print("{d}\n", .{@abs(x)});
 }
 "#,
-        explanation: "std.math.absCast, absInt e fabs deram lugar ao builtin @abs, que para inteiro com sinal devolve o tipo sem sinal de mesmo tamanho.",
+        explanation: "std.math.absCast, absInt, fabs e o builtin @fabs deram lugar ao builtin @abs, que para inteiro com sinal devolve o tipo sem sinal de mesmo tamanho.",
         source: "lib/std/math.zig; lib/std/zig/BuiltinFn.zig",
         triggers: &[
+            "invalid builtin function: '@fabs'",
             "struct 'math' has no member named 'absCast'",
             "struct 'math' has no member named 'absInt'",
             "struct 'math' has no member named 'fabs'",
@@ -2103,6 +2120,362 @@ pub fn main() !void {
         ],
         ..BASE
     },
+    Card {
+        id: "math-builtins",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    const a: f32 = 2;
+    std.debug.print("{d} {d}\n", .{ std.math.max(a, 1), std.math.min(a, 1) });
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() void {
+    const a: f32 = 2;
+    std.debug.print("{d} {d}\n", .{ @max(a, 1), @min(a, 1) });
+}
+"#,
+        explanation: "std.math.max, min e ln deram lugar a builtins: @max(a, b), @min(a, b) e @log(x). Para limitar a um intervalo, std.math.clamp continua.",
+        source: "lib/std/math.zig; lib/std/zig/BuiltinFn.zig",
+        triggers: &[
+            "struct 'math' has no member named 'max'",
+            "struct 'math' has no member named 'min'",
+            "struct 'math' has no member named 'ln'",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "mem-set",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    var a: [2]u8 = undefined;
+    std.mem.set(u8, &a, 0);
+    std.debug.print("{any}\n", .{a});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() void {
+    var a: [2]u8 = undefined;
+    @memset(&a, 0);
+    std.debug.print("{any}\n", .{a});
+}
+"#,
+        explanation: "std.mem.set foi removido: use o builtin @memset(fatia, valor), sem o tipo.",
+        source: "lib/std/mem.zig; lib/std/zig/BuiltinFn.zig",
+        triggers: &[
+            "struct 'mem' has no member named 'set'",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "mem-int-endian",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    var b: [2]u8 = undefined;
+    std.mem.writeIntBig(u16, &b, 1);
+    std.debug.print("{d}\n", .{std.mem.readIntLittle(u16, &b)});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() void {
+    var b: [2]u8 = undefined;
+    std.mem.writeInt(u16, &b, 1, .big);
+    std.debug.print("{d}\n", .{std.mem.readInt(u16, &b, .little)});
+}
+"#,
+        explanation: "readIntBig/Little/Native e writeIntBig/Little/Native viraram std.mem.readInt(T, &buf, .big) e std.mem.writeInt(T, &buf, valor, .little): a ordem dos bytes é o último argumento. O buffer é um ponteiro para array do tamanho exato (fatia[0..2]).",
+        source: "lib/std/mem.zig",
+        triggers: &[
+            "struct 'mem' has no member named 'readIntBig'",
+            "struct 'mem' has no member named 'readIntLittle'",
+            "struct 'mem' has no member named 'readIntNative'",
+            "struct 'mem' has no member named 'writeIntBig'",
+            "struct 'mem' has no member named 'writeIntLittle'",
+            "struct 'mem' has no member named 'writeIntNative'",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "static-string-map",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    const mapa = std.ComptimeStringMap(u8, .{.{ "a", 1 }});
+    std.debug.print("{?d}\n", .{mapa.get("a")});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() void {
+    const mapa: std.StaticStringMap(u8) = .initComptime(.{.{ "a", 1 }});
+    std.debug.print("{?d}\n", .{mapa.get("a")});
+}
+"#,
+        explanation: "std.ComptimeStringMap(V, pares) virou std.StaticStringMap(V).initComptime(pares); get, has e keys continuam.",
+        source: "lib/std/static_string_map.zig",
+        triggers: &[
+            "struct 'std' has no member named 'ComptimeStringMap'",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "thread-sync",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    var trava: std.Thread.RwLock = .{};
+    trava.lock();
+    trava.unlock();
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    var trava: std.Io.RwLock = .init;
+    try trava.lock(io);
+    trava.unlock(io);
+    var evento: std.Io.Event = .unset;
+    evento.set(io);
+    try evento.wait(io);
+}
+"#,
+        explanation: "Sincronização saiu de std.Thread e foi para std.Io, recebendo io em cada chamada: RwLock -> std.Io.RwLock (.init), Semaphore -> std.Io.Semaphore (.{}), ResetEvent -> std.Io.Event (.unset, set/wait/reset), Futex.wait/wake -> io.futexWait/io.futexWake.",
+        source: "notas oficiais 0.16.0; lib/std/Io.zig",
+        triggers: &[
+            "struct 'Thread' has no member named 'RwLock'",
+            "struct 'Thread' has no member named 'Semaphore'",
+            "struct 'Thread' has no member named 'ResetEvent'",
+            "struct 'Thread' has no member named 'Futex'",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "posix-arquivos",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    _ = std.posix.write(1, "oi\n") catch {};
+    std.posix.close(9);
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const saida = std.Io.File.stdout();
+    try saida.writeStreamingAll(io, "oi\n");
+    const arq = std.Io.Dir.cwd().openFile(io, "a", .{}) catch return;
+    arq.close(io);
+}
+"#,
+        explanation: "std.posix perdeu as funções de alto nível (open, write, close, isatty, socket...): use std.Io.Dir/std.Io.File (openFile, writeStreamingAll, close(io), isTty(io)) e std.Io.net para rede. Para a chamada crua do sistema, std.os.linux ou std.c.",
+        source: "notas oficiais 0.16.0; lib/std/posix.zig",
+        triggers: &[
+            "struct 'posix' has no member named 'open'",
+            "struct 'posix' has no member named 'write'",
+            "struct 'posix' has no member named 'close'",
+            "struct 'posix' has no member named 'isatty'",
+            "struct 'posix' has no member named 'socket'",
+            "struct 'posix' has no member named 'connect'",
+            "struct 'posix' has no member named 'accept'",
+            "struct 'posix' has no member named 'bind'",
+            "struct 'posix' has no member named 'listen'",
+            "struct 'posix' has no member named 'fstat'",
+            "struct 'posix' has no member named 'unlink'",
+            "struct 'posix' has no member named 'mkdir'",
+            "struct 'posix' has no member named 'pipe'",
+            "struct 'posix' has no member named 'dup2'",
+            "struct 'posix' has no member named 'fork'",
+            "struct 'posix' has no member named 'execveZ'",
+            "struct 'posix' has no member named 'waitpid'",
+            "struct 'posix' has no member named 'ftruncate'",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "deque",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    var fila = std.fifo.LinearFifo(u8, .Dynamic).init(std.heap.page_allocator);
+    defer fila.deinit();
+    try fila.writeItem(1);
+    _ = fila.readItem();
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    var fila: std.Deque(u8) = .empty;
+    defer fila.deinit(init.gpa);
+    try fila.pushBack(init.gpa, 1);
+    _ = fila.popFront();
+}
+"#,
+        explanation: "std.fifo e std.RingBuffer foram removidos: para fila use std.Deque(T), com .empty, pushBack(gpa, x) e popFront(); para bytes em fluxo, o buffer de std.Io.Reader/Writer. std.SegmentedList também saiu, sem substituto direto (std.ArrayList, ou std.heap.MemoryPool se os ponteiros precisam ser estáveis).",
+        source: "lib/std/deque.zig",
+        triggers: &[
+            "struct 'std' has no member named 'fifo'",
+            "struct 'std' has no member named 'RingBuffer'",
+            "struct 'std' has no member named 'SegmentedList'",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "compress-flate",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    var r: std.Io.Reader = .fixed("");
+    var d = std.compress.gzip.decompressor(&r);
+    _ = &d;
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() !void {
+    var r: std.Io.Reader = .fixed("");
+    var janela: [std.compress.flate.max_window_len]u8 = undefined;
+    var d: std.compress.flate.Decompress = .init(&r, .gzip, &janela);
+    _ = &d.reader;
+}
+"#,
+        explanation: "std.compress.gzip e std.compress.zlib foram unidos em std.compress.flate: Decompress.init(&entrada, .gzip/.zlib/.raw, &janela), com buffer de flate.max_window_len; leia pelo campo .reader (um std.Io.Reader).",
+        source: "notas oficiais 0.15.1; lib/std/compress/flate.zig",
+        triggers: &[
+            "struct 'compress' has no member named 'gzip'",
+            "struct 'compress' has no member named 'zlib'",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "memory-pool",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    var pool = std.heap.MemoryPool(u32).init(std.heap.page_allocator);
+    defer pool.deinit();
+    _ = try pool.create();
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    var pool: std.heap.MemoryPool(u32) = .empty;
+    defer pool.deinit(init.gpa);
+    _ = try pool.create(init.gpa);
+}
+"#,
+        explanation: "std.heap.MemoryPool não guarda mais o alocador: comece com .empty (ou initCapacity(gpa, n)) e passe gpa em create e deinit; destroy(ptr) continua sem ele.",
+        source: "lib/std/heap/memory_pool.zig",
+        triggers: &[
+            "struct 'heap.memory_pool.",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "builtins-argumentos",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    const P = struct { a: u8 };
+    var p: P = .{ .a = 1 };
+    const q = @fieldParentPtr(P, "a", &p.a);
+    const v = @splat(4, @as(u8, 1));
+    std.debug.print("{d} {any}\n", .{ q.a, v });
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() void {
+    const P = struct { a: u8 };
+    var p: P = .{ .a = 1 };
+    const q: *P = @fieldParentPtr("a", &p.a);
+    const v: @Vector(4, u8) = @splat(1);
+    const soma = @addWithOverflow(@as(u8, 255), 2);
+    std.debug.print("{d} {any} {d} {d}\n", .{ q.a, v, soma[0], soma[1] });
+}
+"#,
+        explanation: "Builtins que perderam argumentos: @fieldParentPtr(\"campo\", ptr) e @splat(x) tiram o tipo do contexto (const p: *T = ...); @addWithOverflow(a, b), e os de sub, mul e shl, devolvem a tupla { resultado, bit de estouro } em vez de receber o ponteiro; @call(.auto, f, args) recebe o modificador direto; @export recebe um ponteiro: @export(&f, .{ .name = \"f\" }).",
+        source: "lib/std/zig/BuiltinFn.zig",
+        patterns: &[Pattern::Seq(&["@call", "(", ".", "{"]), Pattern::BuiltinArgs("@fieldParentPtr", 3), Pattern::BuiltinArgs("@splat", 2), Pattern::BuiltinArgs("@addWithOverflow", 4), Pattern::BuiltinArgs("@subWithOverflow", 4), Pattern::BuiltinArgs("@mulWithOverflow", 4), Pattern::BuiltinArgs("@shlWithOverflow", 4)],
+        ..BASE
+    },
+    Card {
+        id: "asm-clobbers",
+        before: r#"pub fn main() void {
+    asm volatile ("" ::: "memory");
+}
+"#,
+        after: r#"pub fn main() void {
+    asm volatile ("" ::: .{ .memory = true });
+}
+"#,
+        explanation: "Os clobbers do asm não são mais textos: use uma struct, ::: .{ .memory = true, .rcx = true }.",
+        source: "notas oficiais 0.15.1; lib/std/lang/assembly.zig",
+        triggers: &[
+            "expected type 'lang.assembly.Clobbers",
+        ],
+        patterns: &[Pattern::AsmClobberText],
+        ..BASE
+    },
+    Card {
+        id: "fn-ponteiro",
+        before: r#"fn a() void {}
+pub fn main() void {
+    var f: fn () void = a;
+    f = a;
+    f();
+}
+"#,
+        after: r#"fn a() void {}
+pub fn main() void {
+    var f: *const fn () void = a;
+    f = &a;
+    f();
+}
+"#,
+        explanation: "fn () void é um tipo só de comptime: variável, campo ou argumento escolhido em execução usa o ponteiro *const fn () void. A chamada f() não muda.",
+        source: "lib/std/zig/AstGen.zig",
+        triggers: &[
+            "variable of type 'fn (",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "meta-nomes",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    const E = enum { a };
+    const S = struct { x: u8 };
+    std.debug.print("{s} {d}\n", .{ std.meta.tagName(E.a), std.meta.fields(S).len });
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() void {
+    const E = enum { a };
+    const S = struct { x: u8 };
+    std.debug.print("{s}\n", .{@tagName(E.a)});
+    const info = @typeInfo(S).@"struct";
+    inline for (info.field_names, info.field_types) |nome, tipo| {
+        std.debug.print("{s}: {s}\n", .{ nome, @typeName(tipo) });
+    }
+}
+"#,
+        explanation: "std.meta.fields saiu em favor de @typeInfo, que no 0.17 traz listas paralelas: @typeInfo(S).@\"struct\".field_names e .field_types (só os nomes: std.meta.fieldNames(S)). std.meta.tagName virou @tagName, e std.meta.trait saiu: compare @typeInfo(T) direto.",
+        source: "lib/std/meta.zig; lib/std/lang.zig",
+        triggers: &[
+            "struct 'meta' has no member named 'tagName'",
+            "struct 'meta' has no member named 'trait'",
+            "deprecated in favor of @typeInfo",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "crypto-timing",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    std.debug.print("{}\n", .{std.crypto.utils.timingSafeEql([1]u8, .{1}, .{1})});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() void {
+    std.debug.print("{}\n", .{std.crypto.timing_safe.eql([1]u8, .{1}, .{1})});
+}
+"#,
+        explanation: "std.crypto.utils virou std.crypto.timing_safe: timingSafeEql -> eql, timingSafeCompare -> compare. secureZero agora é std.crypto.secureZero.",
+        source: "lib/std/crypto/timing_safe.zig; lib/std/crypto.zig",
+        triggers: &[
+            "struct 'crypto' has no member named 'utils'",
+        ],
+        ..BASE
+    },
 ];
 
 /// Métodos antigos de tipos da std, tirados dos triggers `named 'M' in 'T'`:
@@ -2139,6 +2512,14 @@ fn cards_by_context(d: &crate::diagnostics::Diagnostic) -> Vec<&'static str> {
             let path = format!("std{dot}{owner}.{}", name.trim_end_matches('\''));
             return crate::search::extinct_card(&path).map(|c| c.id).into_iter().collect();
         }
+    }
+    // `const x = @intCast(y);`: falta o tipo de destino.
+    if d.message.ends_with(" must have a known result type") {
+        return vec!["cast"];
+    }
+    // `.{}` em tipo que hoje começa com `.empty`.
+    if d.message == "missing struct field: items" && declared_in("/lib/std/array_list.zig") {
+        return vec!["arraylist"];
     }
     if let Some((expected, found)) = d
         .message
@@ -2533,7 +2914,6 @@ mod tests {
             ("no field or member function named 'addStaticLibrary' in 'Build'", "build-addlibrary"),
             ("no field named 'args' in struct 'Build'", "build-args"),
             ("struct 'bit_set.Integer(8)' has no member named 'initEmpty'", "bitset"),
-            ("expected 1 argument, found 2", "cast"),
             ("invalid builtin function: '@cImport'", "cimport"),
             ("root source file struct 'Thread' has no member named 'Condition'", "thread-condition"),
             ("no field named 'env_map' in struct 'Build.Graph'", "build-environ"),
@@ -2563,6 +2943,19 @@ mod tests {
             ("root source file struct 'atomic' has no member named 'Atomic'", "atomic-value"),
             ("no field or member function named 'makeDir' in 'Io.Dir'", "dir-metodos"),
             ("no field or member function named 'readByte' in 'Io.Reader'", "reader-writer-metodos"),
+            ("struct 'math' has no member named 'max'", "math-builtins"),
+            ("struct 'mem' has no member named 'set'", "mem-set"),
+            ("struct 'mem' has no member named 'readIntBig'", "mem-int-endian"),
+            ("struct 'std' has no member named 'ComptimeStringMap'", "static-string-map"),
+            ("struct 'Thread' has no member named 'RwLock'", "thread-sync"),
+            ("struct 'posix' has no member named 'write'", "posix-arquivos"),
+            ("struct 'std' has no member named 'fifo'", "deque"),
+            ("struct 'compress' has no member named 'gzip'", "compress-flate"),
+            ("struct 'heap.memory_pool.Extra(u8,.{ .alignment = null, .growable = true })' has no member named 'init'", "memory-pool"),
+            ("expected type 'lang.assembly.Clobbers__struct_32', found '*const [6:0]u8'", "asm-clobbers"),
+            ("variable of type 'fn () void' must be const or comptime", "fn-ponteiro"),
+            ("struct 'meta' has no member named 'tagName'", "meta-nomes"),
+            ("struct 'crypto' has no member named 'utils'", "crypto-timing"),
         ];
         let com_trigger = CARDS.iter().filter(|c| !c.triggers.is_empty()).count();
         assert_eq!(casos.len(), com_trigger);
@@ -2579,6 +2972,14 @@ mod tests {
             ("no field or member function named 'writeAll' in 'Io.File'", "fs-file-write"),
             ("no field or member function named 'print' in 'Io.File.Writer'", "fs-file-write"),
             ("no field or member function named 'takeByte' in 'Io.File.Reader'", "reader-writer-metodos"),
+            ("root source file struct 'posix' has no member named 'exit'", "process-exit"),
+            ("root source file struct 'posix' has no member named 'nanosleep'", "thread-sleep"),
+            ("root source file struct 'time' has no member named 'Instant'", "time-timer"),
+            ("root source file struct 'process' has no member named 'hasEnvVar'", "process-env"),
+            ("root source file struct 'fmt' has no member named 'format'", "fmt-nomes"),
+            ("invalid builtin function: '@fabs'", "math-abs"),
+            ("no field named 'Debug' in enum 'lang.Optimize'", "minusculas"),
+            ("no field named 'Little' in enum 'lang.Endian'", "minusculas"),
             ("no field or member function named 'spawnAndWait' in 'process.Child'", "child-spawn"),
             ("root source file struct 'time' has no member named 'sleep'", "thread-sleep"),
             ("root source file struct 'time' has no member named 'nanoTimestamp'", "time-timestamp"),
@@ -2644,6 +3045,16 @@ mod tests {
         // Erro genérico de sintaxe: vale a linha apontada, só ela.
         let file = std::env::temp_dir().join(format!("anvil-ctx-{}.zig", std::process::id()));
         std::fs::write(&file, "const A = struct {};\nusingnamespace A;\nfn f() void\n").unwrap();
+        assert_eq!(ids(diag("@intCast must have a known result type")), ["cast"]);
+        // Mesma mensagem, builtins diferentes: decide o código da linha.
+        let aridade = std::env::temp_dir().join(format!("anvil-ctx-b-{}.zig", std::process::id()));
+        std::fs::write(&aridade, "const a = @intCast(u8, x);\nconst b = @splat(4, x);\nconst c = @sizeOf(x, y);\n").unwrap();
+        for (line, ficha) in [(1, vec!["cast"]), (2, vec!["builtins-argumentos"]), (3, vec![])] {
+            let mut d = diag("expected 1 argument, found 2");
+            (d.file, d.line) = (aridade.display().to_string(), line);
+            assert_eq!(ids(d), ficha, "linha {line}");
+        }
+        let _ = std::fs::remove_file(&aridade);
         let na_linha = |line: u32| {
             let mut d = diag("expected ',' after field");
             (d.file, d.line) = (file.display().to_string(), line);
@@ -2668,10 +3079,10 @@ mod tests {
     }
 
     #[test]
-    fn indice_de_fichas_tem_uma_linha_por_ficha_e_cabe_perto_de_7k() {
+    fn indice_de_fichas_tem_uma_linha_por_ficha_e_cabe_em_12k() {
         let index = format_index();
         let len = index.chars().count();
-        assert!(len < 10_000, "índice grande demais: {len} chars");
+        assert!(len < 12_000, "índice grande demais: {len} chars");
         assert!(index.contains("zig_cards"), "falta instrução no fim: {index}");
         let card_lines: Vec<&str> = index
             .lines()

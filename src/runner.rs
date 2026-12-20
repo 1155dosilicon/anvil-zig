@@ -903,7 +903,7 @@ fn outcome_from_output(
         };
     }
 
-    let mut diags = diagnostics::parse_compile_errors(&zr.stderr);
+    let mut diags = diagnostics::parse_compile_errors(&zr.stderr, &tc.root.display().to_string());
     let test_start = diags.len();
     let mut single_source = String::new();
     if mode == Mode::Test {
@@ -1002,6 +1002,10 @@ pub fn execute(mode: Mode, tc: &Toolchain, arg: &str, opts: Options) -> Result<R
     result
 }
 
+/// Por padrão o Zig esconde o fim do rastro de um erro, justamente onde está a
+/// linha do usuário quando o erro é acusado dentro da std.
+const REFERENCE_TRACE: &str = "-freference-trace=64";
+
 fn execute_inner(
     mode: Mode,
     tc: &Toolchain,
@@ -1024,7 +1028,7 @@ fn execute_inner(
             let mut cmd = Command::new(&tc.zig);
             cmd.arg(mode.zig_subcommand())
                 .arg(file)
-                .args(["--color", "off"])
+                .args(["--color", "off", REFERENCE_TRACE])
                 // -femit-bin tem valor opcional: precisa da forma anexada com '='.
                 .arg(format!("-femit-bin={}", work.join("out").display()))
                 .current_dir(&base);
@@ -1043,7 +1047,7 @@ fn execute_inner(
             }
             // `--summary all` lista os passos: mostra se algo foi mesmo
             // compilado ou testado.
-            cmd.args(["--summary", "all", "--color", "off"])
+            cmd.args(["--summary", "all", "--color", "off", REFERENCE_TRACE])
                 .arg("--prefix")
                 .arg(work.join("out"))
                 .current_dir(proj);
@@ -1100,7 +1104,7 @@ pub fn fmt(tc: &Toolchain, file_arg: &str) -> Result<FmtOutcome, RunError> {
         return Ok(FmtOutcome { success: true, changed, diagnostics: Vec::new() });
     }
 
-    let mut diags = diagnostics::parse_compile_errors(&stderr);
+    let mut diags = diagnostics::parse_compile_errors(&stderr, "");
     absolutize(&mut diags, file.parent().unwrap_or(Path::new(".")));
     if diags.is_empty() {
         diags.push(Diagnostic {

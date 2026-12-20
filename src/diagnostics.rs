@@ -61,13 +61,27 @@ fn split_location(head: &str) -> Option<(String, u32, u32)> {
     Some((file.to_string(), line, column))
 }
 
+/// Nota com o ponto da std que acusou o erro, quando o diagnóstico passa a
+/// apontar para o código do usuário.
+const RAISED_HERE: &str = "erro acusado aqui, dentro da biblioteca padrão";
+
+/// Aponta `d` para `frame`, guardando o lugar original como nota.
+fn move_to_user(d: &mut Diagnostic, (file, line, column): (String, u32, u32)) {
+    let std_file = std::mem::replace(&mut d.file, file);
+    d.notes.push(Note { file: std_file, line: d.line, column: d.column, message: RAISED_HERE.into() });
+    (d.line, d.column) = (line, column);
+}
+
 /// Erros de compilação localizados (`: error: `) e as notas (`: note: `) que
 /// os seguem. Notas sem erro anterior e erros sem localização são ignorados.
 /// Um erro idêntico repetido (arquivo usado por dois executáveis do projeto)
-/// aparece uma vez só.
-pub fn parse_compile_errors(stderr: &str) -> Vec<Diagnostic> {
+/// aparece uma vez só. Erro dentro de `tc_root` (a std) passa para a linha do
+/// usuário que levou a ele, achada em `referenced by:` ou nas notas.
+pub fn parse_compile_errors(stderr: &str, tc_root: &str) -> Vec<Diagnostic> {
     let mut out: Vec<Diagnostic> = Vec::new();
     let mut accept_notes = false;
+    let in_std = |file: &str| !tc_root.is_empty() && file.starts_with(tc_root);
+    let mut in_trace = false;
     for line in stderr.lines() {
         if let Some((i, (file, l, c))) =
             line.find(": error: ").and_then(|i| split_location(&line[..i]).map(|loc| (i, loc)))
@@ -77,7 +91,19 @@ pub fn parse_compile_errors(stderr: &str) -> Vec<Diagnostic> {
                 detail: None, notes: Vec::new(),
             });
             accept_notes = true;
+            in_trace = false;
+        } else if line == "referenced by:" {
+            in_trace = true;
+        } else if in_trace && line.starts_with(' ') {
+            // `    main: src/main.zig:6:20`
+            let frame = line.rsplit_once(": ").and_then(|(_, loc)| split_location(loc));
+            if let (Some(last), Some(frame)) = (out.last_mut(), frame) {
+                if in_std(&last.file) && !in_std(&frame.0) {
+                    move_to_user(last, frame);
+                }
+            }
         } else if accept_notes {
+            in_trace = false;
             if let Some((i, (file, l, c))) =
                 line.find(": note: ").and_then(|i| split_location(&line[..i]).map(|loc| (i, loc)))
             {
@@ -90,8 +116,19 @@ pub fn parse_compile_errors(stderr: &str) -> Vec<Diagnostic> {
         }
     }
     let mut unique: Vec<Diagnostic> = Vec::with_capacity(out.len());
-    for d in out {
-        if !unique.contains(&d) {
+    for mut d in out {
+        if in_std(&d.file) {
+            let user_note = d.notes.iter().find(|n| !in_std(&n.file));
+            if let Some(frame) = user_note.map(|n| (n.file.clone(), n.line, n.column)) {
+                move_to_user(&mut d, frame);
+            }
+        }
+        // Vários pontos da std com o mesmo erro na mesma linha do usuário.
+        let moved = d.notes.last().is_some_and(|n| n.message == RAISED_HERE);
+        let same = |u: &Diagnostic| {
+            (&u.file, u.line, u.column, &u.message) == (&d.file, d.line, d.column, &d.message)
+        };
+        if !(unique.contains(&d) || moved && unique.iter().any(same)) {
             unique.push(d);
         }
     }
@@ -741,7 +778,7 @@ error: the following command failed with exit code 1:
 
     #[test]
     fn parse_compile_errors_extracts_location_and_message() {
-        let diags = parse_compile_errors(COMPILE_STDERR);
+        let diags = parse_compile_errors(COMPILE_STDERR, "/tc");
         assert_eq!(diags.len(), 1);
         assert_eq!(
             diags[0],
@@ -754,6 +791,31 @@ error: the following command failed with exit code 1:
                 notes: Vec::new(),
             }
         );
+    }
+
+    /// Saída real do Zig 0.17.1 com `-freference-trace`.
+    #[test]
+    fn erro_dentro_da_std_aponta_para_a_linha_do_usuario() {
+        let erro = |linha: u32| {
+            format!(
+                "/tc/lib/std/Io/Writer.zig:1935:5: error: invalid format string 's' for type 'comptime_int'\n    @compileError(\"x\");\n    ^~~\nreferenced by:\n    printValue__func_8: /tc/lib/std/Io/Writer.zig:1271:40\n    f [inlined]: src/m.zig:{linha}:20\n    main: src/m.zig:2:5\n    start: /tc/lib/std/std.zig:114:27\n\n"
+            )
+        };
+        // Dois usos errados: um diagnóstico para cada linha, sem repetir.
+        let diags = parse_compile_errors(&format!("{}{}{}", erro(6), erro(9), erro(6)), "/tc");
+        let locs: Vec<_> = diags.iter().map(|d| (d.file.as_str(), d.line, d.column)).collect();
+        assert_eq!(locs, [("src/m.zig", 6, 20), ("src/m.zig", 9, 20)]);
+        assert_eq!((diags[0].notes[0].line, diags[0].notes[0].message.as_str()), (1935, RAISED_HERE));
+
+        // Sem frame do usuário: vale a nota que aponta para o arquivo dele.
+        let sem_main = "/tc/lib/std/start.zig:787:43: error: root source file struct 'v' has no member named 'main'\nv.zig:1:1: note: struct declared here\nreferenced by:\n    start: /tc/lib/std/std.zig:114:27\n";
+        let d = &parse_compile_errors(sem_main, "/tc")[0];
+        assert_eq!((d.file.as_str(), d.line), ("v.zig", 1));
+
+        // Erro no código do usuário não muda de lugar.
+        let dele = "m.zig:3:1: error: x\nreferenced by:\n    main: m.zig:9:9\n";
+        let d = &parse_compile_errors(dele, "/tc")[0];
+        assert_eq!((d.line, d.notes.len()), (3, 0));
     }
 
     #[test]
@@ -779,7 +841,7 @@ error: the following command failed with exit code 1:
     fn erro_identico_de_dois_executaveis_aparece_uma_vez() {
         let erro = "src/c.zig:1:33: error: ruim\nsrc/c.zig:2:1: note: aqui\n";
         let outro = "src/c.zig:1:33: error: outro\n";
-        let diags = parse_compile_errors(&format!("{erro}{erro}{outro}"));
+        let diags = parse_compile_errors(&format!("{erro}{erro}{outro}"), "/tc");
         assert_eq!(diags.len(), 2, "{diags:?}");
         assert_eq!(diags[0].notes.len(), 1);
     }
@@ -790,7 +852,7 @@ error: the following command failed with exit code 1:
 good.zig:1:1: note: struct declared here
 error: the following command failed with exit code 1:
 ";
-        assert!(parse_compile_errors(stderr).is_empty());
+        assert!(parse_compile_errors(stderr, "/tc").is_empty());
     }
 
     #[test]
@@ -1036,7 +1098,7 @@ ola mundao
     #[test]
     fn amostra_compilacao_notas() {
         let stderr = include_str!("../tests/amostras/compilacao_notas.txt");
-        let diags = parse_compile_errors(stderr);
+        let diags = parse_compile_errors(stderr, "/tc");
         assert_eq!(
             diags,
             vec![

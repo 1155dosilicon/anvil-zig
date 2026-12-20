@@ -1,6 +1,7 @@
 //! Varredura estática (`scan` e `zig_scan`): encontra APIs removidas e
 //! sintaxes antigas do Zig sem compilar (Camada 1 via ZLS + Camada 2 simbólica).
 
+use std::borrow::Cow;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -147,6 +148,18 @@ fn scan_quoted(bytes: &[u8], mut i: usize, quote: u8) -> usize {
 fn advance(bytes: &[u8], mut i: usize, pred: fn(u8) -> bool) -> usize {
     while i < bytes.len() && pred(bytes[i]) { i += 1; }
     i
+}
+
+/// Texto do arquivo; cada byte fora de UTF-8 vira um `?`, para as colunas (em
+/// bytes) continuarem iguais às do Zig.
+fn decode(bytes: &[u8]) -> Cow<'_, str> {
+    if let Ok(text) = std::str::from_utf8(bytes) { return Cow::Borrowed(text); }
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
+        out.extend(chunk.invalid().iter().map(|_| '?'));
+    }
+    Cow::Owned(out)
 }
 
 /// Tokeniza Zig ignorando comentários e mantendo literais como `Str`, com offsets exatos.
@@ -413,7 +426,7 @@ fn project_fn_names(files: &[PathBuf]) -> HashSet<String> {
     let mut queue = files.to_vec();
     while let Some(path) = queue.pop() {
         let Ok(bytes) = std::fs::read(&path) else { continue };
-        let src = String::from_utf8_lossy(&bytes);
+        let src = decode(&bytes);
         let tokens = tokenize(&src);
         names.extend(fn_names(&tokens).map(String::from));
         for w in tokens.windows(3).filter(|w| w[0].text == "@import" && w[1].text == "(") {
@@ -521,6 +534,22 @@ fn is_after_fn_header(tokens: &[Tok<'_>], mut j: usize) -> bool {
     false
 }
 
+/// Quantos argumentos há entre os parênteses de uma chamada (vírgula final não
+/// conta).
+fn arg_count(inner: &[Tok<'_>]) -> usize {
+    let mut depth = 0usize;
+    let mut count = usize::from(!inner.is_empty());
+    for (k, t) in inner.iter().enumerate() {
+        match t.text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            "," if depth == 0 && k + 1 < inner.len() => count += 1,
+            _ => {}
+        }
+    }
+    count
+}
+
 /// Avalia um padrão simbólico da Camada 2 na posição `i` dos tokens.
 fn match_pattern(
     tokens: &[Tok<'_>], i: usize, pat: Pattern, fns: &HashSet<&str>, build_param: Option<&str>,
@@ -555,22 +584,23 @@ fn match_pattern(
             (tok_at(tokens, close + 1) == Some(".") && OLD_TYPE_TAGS.contains(&tag))
                 .then(|| format!("@typeInfo(...).{tag}"))
         }
+        Pattern::BuiltinArgs(name, count) if tok_eq(tokens, i, &[name, "("]) => {
+            let close = match_delim(tokens, i + 1, "(", ")", true)?;
+            (arg_count(&tokens[i + 2..close]) == count).then(|| format!("{name} com {count} argumentos"))
+        }
+        Pattern::AsmClobberText if tokens[i].text == "asm" => {
+            let open = i + 1 + usize::from(tok_at(tokens, i + 1) == Some("volatile"));
+            let close = match_delim(tokens, open, "(", ")", true)?;
+            let colon = (open..close).filter(|&k| tokens[k].text == ":").nth(2)?;
+            let text = tokens.get(colon + 1).is_some_and(|t| t.kind == TokKind::Str);
+            text.then(|| "clobber de asm em texto".into())
+        }
         Pattern::ForIndex if tok_eq(tokens, i, &["for", "("]) => {
             let close = match_delim(tokens, i + 1, "(", ")", true)?;
             if tok_at(tokens, close + 1) != Some("|") { return None; }
             let end = capture_end(tokens, close + 1)?;
             if !tokens[close + 1..end].iter().any(|t| t.text == ",") { return None; }
-            // Vírgula fora de qualquer grupo: já há mais de um operando.
-            let mut depth = 0usize;
-            for t in &tokens[i + 2..close] {
-                match t.text {
-                    "(" | "[" | "{" => depth += 1,
-                    ")" | "]" | "}" => depth = depth.saturating_sub(1),
-                    "," if depth == 0 => return None,
-                    _ => {}
-                }
-            }
-            Some("for (...) |x, i|".into())
+            (arg_count(&tokens[i + 2..close]) == 1).then(|| "for (...) |x, i|".into())
         }
         Pattern::EmptyMethod(m) if !fns.contains(m) && tok_eq(tokens, i, &[".", m, "(", ")"]) =>
             Some(format!(".{m}()")),
@@ -620,7 +650,7 @@ fn scan_layer2_tokens(file: &str, starts: &[usize], tokens: &[Tok<'_>], out: &mu
 pub fn cards_at_line(file: &Path, line: u32) -> Vec<&'static str> {
     if file.extension().is_none_or(|e| e != "zig") { return Vec::new(); }
     let Ok(bytes) = std::fs::read(file) else { return Vec::new() };
-    let src = String::from_utf8_lossy(&bytes);
+    let src = decode(&bytes);
     let mut found = Vec::new();
     scan_layer2_tokens(&file.display().to_string(), &line_starts(&src), &tokenize(&src), &mut found);
     found.into_iter().filter(|f| f.line == line).filter_map(|f| f.card).collect()
@@ -717,7 +747,7 @@ pub fn scan_path(tc: &Toolchain, target: &str) -> Result<ScanReport, ScanError> 
     for p in &files {
         let bytes = std::fs::read(p)
             .map_err(|e| ScanError::Io(format!("Falha ao ler {}: {e}", p.display())))?;
-        let src = String::from_utf8_lossy(&bytes);
+        let src = decode(&bytes);
         let file_str = p.display().to_string();
         let starts = line_starts(&src);
         let tokens = tokenize(&src);
@@ -1034,7 +1064,7 @@ pub fn build(builder: *B) void {
         ("build-root-module", ".root_source_file continua válido dentro de createModule"),
         ("build-zon-fingerprint", "mudança está em build.zig.zon, não em arquivo .zig"),
         ("build-zon-name", "mudança está em build.zig.zon, não em arquivo .zig"),
-        ("cast", "mudança é aridade de @intCast (1 vs 2 argumentos), não nome extinto"),
+        ("fn-ponteiro", "o erro depende do tipo da variável, não de um nome extinto"),
         ("packed-union", "erro depende do @bitSizeOf dos campos da packed union"),
     ];
 
@@ -1095,6 +1125,12 @@ fn f(io: std.Io, file: std.Io.File, d: std.Io.Dir, w: *std.Io.Writer, x: anytype
         );
         assert!(!marca.exists(), "o scan executou o build.zig");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_mantem_as_colunas_de_arquivo_fora_de_utf8() {
+        assert_eq!(decode("ação".as_bytes()), "ação");
+        assert_eq!(decode(b"a\xe9\xffb\xf0\x9f"), "a??b??");
     }
 
     /// As tabelas precisam acompanhar a std instalada e as fichas.

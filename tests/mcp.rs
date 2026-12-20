@@ -613,7 +613,7 @@ fn zig_cards_devolve_fichas_mesmo_sem_toolchain() {
     assert_eq!(idx_resp["result"]["isError"], false, "resposta: {idx_resp}");
     let index = tool_text(idx_resp);
     assert!(serde_json::from_str::<Value>(index).is_err(), "índice deve ser texto, não JSON");
-    assert!(index.chars().count() < 10_000, "índice longo: {}", index.chars().count());
+    assert!(index.chars().count() < 12_000, "índice longo: {}", index.chars().count());
     let card_lines: Vec<&str> = index.lines().take_while(|l| !l.is_empty()).collect();
     assert!(card_lines.len() >= 63, "esperadas >= 63 fichas, vieram {}", card_lines.len());
     let first_five: Vec<&str> = card_lines[..5]
