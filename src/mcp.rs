@@ -9,6 +9,7 @@
 
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -18,7 +19,7 @@ use crate::doctor::{self, DoctorError};
 use crate::langref::{self, LangrefError};
 use crate::lsp;
 use crate::notes;
-use crate::runner::{self, Mode, RunError, RunExeOutcome};
+use crate::runner::{self, Mode, RunError, RunExeOptions, RunExeOutcome};
 use crate::scan::{self, ScanError};
 use crate::search::{self, SearchError};
 use crate::toolchain::Toolchain;
@@ -92,13 +93,28 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "zig_run",
-            "description": "Compila e executa um arquivo .zig ou projeto (pasta/build.zig), com tempo limite e stdout/stderr capturados. Devolve JSON {\"exit_code\", \"timed_out\", \"stdout\", \"stderr\", \"diagnostics\"}; em projeto acrescenta \"project\" (pasta absoluta) e usa zig build + zig build run. Se a compilação falhar, exit_code é null e diagnostics traz os erros. 'single' força arquivo solto.",
+            "description": "Compila e executa um arquivo .zig ou projeto (pasta/build.zig), com argumentos ('args'), entrada ('stdin') e tempo limite. Em projeto, após zig build --prefix, roda direto o executável único de <prefixo>/bin (ou o escolhido em 'bin' quando há vários; sem nenhum, cai para zig build run) e devolve 'project' e 'ran'. Limite de saída: 16 MiB em disco ('output_limit': true) e 32 KiB por fluxo na resposta (24 KiB iniciais + 8 KiB finais). Morto por sinal traz 'signal'. Falha de compilação traz 'diagnostics', 'cards' (quando casar) e stderr vazio quando entendida.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "file": {
                         "type": "string",
                         "description": "Arquivo .zig, pasta do projeto ou build.zig a compilar e rodar."
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "description": "Lista de argumentos passados ao programa."
+                    },
+                    "stdin": {
+                        "type": "string",
+                        "description": "Texto enviado na entrada padrão do programa (sem ele, entrada vazia)."
+                    },
+                    "bin": {
+                        "type": "string",
+                        "description": "Nome do executável a rodar em projeto com vários executáveis em <prefixo>/bin."
                     },
                     "single": {
                         "type": "boolean",
@@ -231,6 +247,47 @@ fn tool_definitions() -> Value {
     ])
 }
 
+/// Fonte única das definições de ferramentas (reusada por `tools/list` e pela
+/// validação de parâmetros em `call_tool`).
+fn tools_schema() -> &'static Value {
+    static SCHEMA: OnceLock<Value> = OnceLock::new();
+    SCHEMA.get_or_init(tool_definitions)
+}
+
+/// Valida o nome da ferramenta e rejeita qualquer parâmetro ausente do
+/// `inputSchema` dela, usando o próprio esquema como fonte única.
+fn validate_tool_call(name: &str, args: &Value) -> Result<(), String> {
+    let tools = tools_schema()
+        .as_array()
+        .ok_or_else(|| "Esquema de ferramentas inválido.".to_string())?;
+    let tool = tools
+        .iter()
+        .find(|t| t["name"].as_str() == Some(name))
+        .ok_or_else(|| format!("Ferramenta desconhecida: {name}"))?;
+    let obj = args
+        .as_object()
+        .ok_or_else(|| "Parâmetro 'arguments' deve ser um objeto JSON.".to_string())?;
+    let props = tool["inputSchema"]["properties"].as_object();
+    for key in obj.keys() {
+        let known = props.is_some_and(|p| p.contains_key(key));
+        if !known {
+            let accepted: Vec<&str> = props
+                .map(|p| p.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            if accepted.is_empty() {
+                return Err(format!(
+                    "Parâmetro desconhecido '{key}' em {name}. Esta ferramenta não aceita parâmetros."
+                ));
+            }
+            return Err(format!(
+                "Parâmetro desconhecido '{key}' em {name}. Parâmetros aceitos: {}.",
+                accepted.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn result_response(id: Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
@@ -269,7 +326,7 @@ fn doctor_tool() -> Value {
 /// derruba quem só conhece Zig antigo e qual ferramenta usar. Teto de
 /// 2500 caracteres, conferido em teste.
 pub const INSTRUCTIONS: &str = concat!(
-    "anvil-zig: apoio a Zig 0.17.1 para quem vem de Zig antigo (0.14/0.15).\n\n",
+    "anvil-zig: apoio a Zig 0.17.1 (migração de 0.14/0.15).\n\n",
     "Mudanças críticas:\n",
     "- I/O reescrito (Writergate): std.io.getStdOut/bufferedWriter/bufferedReader/fixedBufferStream sumiram. Escreva via std.Io.File.stdout().writeStreamingAll(io,...) ou writer(io,&buf).interface; leia via file.reader(io,&buf).interface (io vem de main(init: std.process.Init)).\n",
     "- std.fs.cwd() -> std.Io.Dir.cwd(); openFile/createFile/deleteFile/rename/stat exigem io; readFileAlloc/readToEndAlloc exigem io+limite. makePath -> createDirPath.\n",
@@ -279,11 +336,12 @@ pub const INSTRUCTIONS: &str = concat!(
     "- json.stringifyAlloc -> std.json.Stringify.valueAlloc; net.Address/tcpConnectToHost -> std.Io.net.IpAddress/connect.\n",
     "- build.zig: addExecutable sem root_source_file; use b.createModule(.{.root_source_file=...}) e .root_module. build.zig.zon exige .name (enum literal) e .fingerprint.\n\n",
     "Ferramentas:\n",
-    "- zig_scan('file'): varre arquivo .zig ou pasta SEM compilar e lista de uma vez APIs removidas e sintaxes antigas com as fichas ('cards').\n",
-    "- zig_members('type','filter'?): primeiro lugar a olhar para campos/funções de um tipo ou namespace da std (ex.: std.process.Init, std.Io.Dir, std.ArrayList(u8)).\n",
-    "- zig_build/zig_test('file','single'?,'timeout_ms'? máx 600000): aceitam .zig/build.zig/pasta; em projeto devolvem {'project','diagnostics'} (+'cards' se API extinta); 'single':true força solto. zig_run('file','single'?,'timeout_ms'? padrão 7300) adiciona 'project' em projeto.\n",
-    "- zig_search('name') busca pub solto na lib/std. zig_cards lista fichas. zig_notes('term') busca notas 0.15.1-0.17.0. zig_langref('term') busca referência. zig_hover('file','line','column' base 0) dá hover do ZLS. zig_fmt formata no lugar. zig_doctor confere toolchain.\n\n",
-    "Cache em $XDG_CACHE_HOME/anvil-zig (~/.cache/anvil-zig ou ANVIL_ZIG_CACHE_DIR); nada no projeto. Compilação: 120000 ms (cache pronto) ou 600000 ms (1ª vez). Usa maior zig/zls (ANVIL_ZIG_VERSION fixa). Fluxo para código antigo: zig_scan primeiro -> aplicar as fichas -> zig_build; consulte zig_members/zig_search/zig_notes.",
+    "- zig_scan('file'): varre .zig/pasta SEM compilar e lista APIs removidas e sintaxes antigas com 'cards'.\n",
+    "- zig_members('type','filter'?): campos/funções de tipo/namespace da std (ex.: std.process.Init, std.Io.Dir, std.ArrayList(u8)).\n",
+    "- zig_build/zig_test('file','single'?,'timeout_ms'? máx 600000): .zig/build.zig/pasta; em projeto {'project','diagnostics'} (+'cards'); 'single':true força solto.\n",
+    "- zig_run('file','args'?,'stdin'?,'bin'?,'single'?,'timeout_ms'? 7300): roda .zig/projeto (bin/ direto ou 'bin'; 'ran','signal','output_limit'; 16 MiB disco, 32 KiB/fluxo; 'cards' se falhar).\n",
+    "- zig_search('name') busca pub na lib/std. zig_cards lista fichas. zig_notes('term') notas 0.15.1-0.17.0. zig_langref('term') referência. zig_hover('file','line','column' base 0) hover ZLS. zig_fmt formata no lugar. zig_doctor confere toolchain.\n\n",
+    "Cache: $XDG_CACHE_HOME/anvil-zig (ou ANVIL_ZIG_CACHE_DIR); nada no projeto. Compilação: 120s/600s (1ª vez). Usa maior zig/zls (ANVIL_ZIG_VERSION fixa). Parâmetro fora do schema -> -32602. Fluxo: zig_scan primeiro -> aplicar fichas -> zig_build; consulte zig_members/zig_search/zig_notes.",
 );
 
 /// Extrai o parâmetro obrigatório `file` dos argumentos da ferramenta.
@@ -394,6 +452,62 @@ fn single_arg(args: &Value) -> Result<bool, String> {
     }
 }
 
+/// Valida `args` (opcional): lista de textos passados ao programa.
+fn args_arg(args: &Value) -> Result<Vec<String>, String> {
+    let Some(value) = args.get("args") else {
+        return Ok(Vec::new());
+    };
+    let items = value
+        .as_array()
+        .ok_or_else(|| "Parâmetro 'args' deve ser uma lista de textos.".to_string())?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let s = item
+            .as_str()
+            .ok_or_else(|| "Parâmetro 'args' deve ser uma lista de textos.".to_string())?;
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+/// Valida `stdin` (opcional): texto enviado na entrada padrão do programa.
+fn stdin_arg(args: &Value) -> Result<Option<&str>, String> {
+    match args.get("stdin") {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| "Parâmetro 'stdin' deve ser texto.".to_string()),
+    }
+}
+
+/// Valida `bin` (opcional): nome do executável em projeto com vários binários.
+fn bin_arg(args: &Value) -> Result<Option<&str>, String> {
+    match args.get("bin") {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| "Parâmetro 'bin' deve ser texto.".to_string()),
+    }
+}
+
+/// Acrescenta `diagnostics`, `project` (quando houver) e `cards` (quando a
+/// falha casa uma ficha) ao objeto JSON. Usado por `zig_build`, `zig_test` e
+/// pela falha de compilação do `zig_run`.
+fn attach_compile_outcome(payload: &mut Value, outcome: &runner::RunOutcome) {
+    payload["diagnostics"] = json!(outcome.diagnostics);
+    if let Some(proj) = &outcome.project {
+        payload["project"] = json!(proj);
+    }
+    if !outcome.success {
+        let matched = cards::matching_cards(&outcome.diagnostics);
+        if !matched.is_empty() {
+            payload["cards"] = json!(matched);
+        }
+    }
+}
+
 /// Ferramentas `zig_build` / `zig_test`: diagnósticos como JSON no texto.
 /// No modo projeto o JSON é sempre um objeto com `project` (pasta absoluta)
 /// e `diagnostics`; quando a falha casa uma ficha, traz também `cards`.
@@ -406,21 +520,12 @@ fn run_tool(mode: Mode, file: &str, single: bool, timeout: Option<Duration>) -> 
     let opts = runner::Options { single, timeout };
     match runner::execute(mode, &tc, file, opts) {
         Ok(outcome) => {
-            let cards = if outcome.success {
-                Vec::new()
+            let mut obj = json!({});
+            attach_compile_outcome(&mut obj, &outcome);
+            let payload = if obj.as_object().is_some_and(|m| m.len() == 1) {
+                obj["diagnostics"].take()
             } else {
-                cards::matching_cards(&outcome.diagnostics)
-            };
-            let payload = if let Some(proj) = &outcome.project {
-                if cards.is_empty() {
-                    json!({ "project": proj, "diagnostics": outcome.diagnostics })
-                } else {
-                    json!({ "project": proj, "diagnostics": outcome.diagnostics, "cards": cards })
-                }
-            } else if cards.is_empty() {
-                json!(outcome.diagnostics)
-            } else {
-                json!({ "diagnostics": outcome.diagnostics, "cards": cards })
+                obj
             };
             match serde_json::to_string_pretty(&payload) {
                 Ok(json) => tool_result(json, !outcome.success),
@@ -459,34 +564,41 @@ fn fmt_tool(file: &str) -> Value {
 }
 
 /// Ferramenta `zig_run`: saída capturada como texto JSON; isError marca
-/// erro de compilação, exit code != 0 ou tempo limite estourado. No modo
-/// projeto acrescenta o campo `project` (pasta absoluta).
-fn run_exe_tool(file: &str, timeout: Duration, single: bool) -> Value {
+/// erro de compilação, erro de escolha de binário, exit code != 0, sinal,
+/// tempo limite ou limite de saída. No modo projeto acrescenta `project` e `ran`.
+fn run_exe_tool(file: &str, opts: RunExeOptions<'_>) -> Value {
     let tc = Toolchain::from_env();
     if let Some(msg) = tc.missing_report() {
         return tool_result(msg, true);
     }
-    match runner::run_exe(&tc, file, timeout, single) {
+    match runner::run_exe(&tc, file, opts) {
         Ok(RunExeOutcome::CompileFailed(outcome)) => {
-            // Mesmo formato do caso executado: exit_code null (não rodou)
-            // e os erros de compilação em diagnostics.
+            let stderr = if outcome.diagnostics_parsed {
+                String::new()
+            } else {
+                runner::truncate_stream_text(&outcome.stderr)
+            };
             let mut payload = json!({
                 "exit_code": Value::Null,
-                "timed_out": false,
+                "timed_out": outcome.timed_out,
                 "stdout": "",
-                "stderr": outcome.stderr,
-                "diagnostics": outcome.diagnostics,
+                "stderr": stderr,
             });
-            if let Some(proj) = &outcome.project {
-                payload["project"] = json!(proj);
+            if outcome.output_limit {
+                payload["output_limit"] = json!(true);
             }
+            attach_compile_outcome(&mut payload, &outcome);
             match serde_json::to_string_pretty(&payload) {
                 Ok(text) => tool_result(text, true),
                 Err(e) => tool_result(format!("Falha ao serializar diagnósticos: {e}"), true),
             }
         }
-        Ok(RunExeOutcome::Executed { report, project }) => {
-            let is_error = report.timed_out || report.exit_code != Some(0);
+        Ok(RunExeOutcome::BinError(err)) => {
+            tool_result(err.format_message("o parâmetro 'bin'"), true)
+        }
+        Ok(RunExeOutcome::Executed { report, project, ran }) => {
+            let is_error =
+                report.timed_out || report.output_limit || report.exit_code != Some(0);
             let mut payload = json!({
                 "exit_code": report.exit_code,
                 "timed_out": report.timed_out,
@@ -494,8 +606,17 @@ fn run_exe_tool(file: &str, timeout: Duration, single: bool) -> Value {
                 "stderr": report.stderr,
                 "diagnostics": [],
             });
+            if let Some(sig) = &report.signal {
+                payload["signal"] = json!(sig);
+            }
+            if report.output_limit {
+                payload["output_limit"] = json!(true);
+            }
             if let Some(proj) = &project {
                 payload["project"] = json!(proj);
+            }
+            if let Some(ran) = &ran {
+                payload["ran"] = json!(ran);
             }
             match serde_json::to_string_pretty(&payload) {
                 Ok(text) => tool_result(text, is_error),
@@ -622,7 +743,11 @@ fn call_tool(params: &Value) -> Result<Value, String> {
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| "Parâmetro 'name' ausente ou inválido.".to_string())?;
-    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let args = match params.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(v) => v.clone(),
+    };
+    validate_tool_call(name, &args)?;
     match name {
         "zig_doctor" => Ok(doctor_tool()),
         "zig_build" | "zig_test" => {
@@ -637,7 +762,17 @@ fn call_tool(params: &Value) -> Result<Value, String> {
             let file = file_arg(&args)?;
             let single = single_arg(&args)?;
             let ms = timeout_ms_arg(&args, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)?;
-            Ok(run_exe_tool(file, Duration::from_millis(ms), single))
+            let bin = bin_arg(&args)?;
+            let prog_args = args_arg(&args)?;
+            let stdin = stdin_arg(&args)?;
+            let opts = RunExeOptions {
+                timeout: Duration::from_millis(ms),
+                single,
+                bin,
+                args: &prog_args,
+                stdin,
+            };
+            Ok(run_exe_tool(file, opts))
         }
         "zig_search" => match search_name_arg(&args)? {
             SearchName::Simple(name) => Ok(search_tool(name)),
@@ -710,7 +845,7 @@ fn handle_message(msg: &Value) -> Option<Value> {
             ))
         }
         "ping" => Some(result_response(id, json!({}))),
-        "tools/list" => Some(result_response(id, json!({"tools": tool_definitions()}))),
+        "tools/list" => Some(result_response(id, json!({"tools": tools_schema()}))),
         "tools/call" => Some(match call_tool(&params) {
             Ok(result) => result_response(id, result),
             Err(msg) => error_response(id, -32602, &msg),
@@ -790,6 +925,10 @@ mod tests {
         assert_eq!(run["required"], json!(["file"]));
         assert_eq!(run["properties"]["timeout_ms"]["type"], "integer");
         assert_eq!(run["properties"]["timeout_ms"]["maximum"], json!(MAX_TIMEOUT_MS));
+        assert_eq!(run["properties"]["args"]["type"], "array");
+        assert_eq!(run["properties"]["args"]["items"]["type"], "string");
+        assert_eq!(run["properties"]["stdin"]["type"], "string");
+        assert_eq!(run["properties"]["bin"]["type"], "string");
         let search = &tools[5]["inputSchema"];
         assert_eq!(search["required"], json!(["name"]));
         assert_eq!(search["properties"]["name"]["type"], "string");
@@ -1015,5 +1154,62 @@ mod tests {
         let resp = handle(req).unwrap();
         assert_eq!(resp["id"], "p1");
         assert_eq!(resp["result"], json!({}));
+    }
+
+    #[test]
+    fn parametro_desconhecido_vira_32602_com_nome_e_aceitos_do_esquema() {
+        // Ferramenta com parâmetros: lista os aceitos do inputSchema.
+        let req = json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": {"name": "zig_build", "arguments": {"file": "a.zig", "bogus": 1}}
+        });
+        let resp = handle(&req.to_string()).unwrap();
+        assert_eq!(resp["error"]["code"], -32602);
+        let msg = resp["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("bogus"), "{msg}");
+        assert!(msg.contains("file"), "{msg}");
+        assert!(msg.contains("single"), "{msg}");
+        assert!(msg.contains("timeout_ms"), "{msg}");
+
+        // Ferramenta sem parâmetros: avisa que não aceita parâmetros.
+        let req = json!({
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": {"name": "zig_doctor", "arguments": {"extra": true}}
+        });
+        let resp = handle(&req.to_string()).unwrap();
+        assert_eq!(resp["error"]["code"], -32602);
+        let msg = resp["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("extra"), "{msg}");
+        assert!(msg.contains("não aceita parâmetros"), "{msg}");
+    }
+
+    #[test]
+    fn zig_run_valida_args_stdin_e_bin() {
+        assert_eq!(args_arg(&json!({})).unwrap(), Vec::<String>::new());
+        assert_eq!(args_arg(&json!({"args": ["a", "--help"]})).unwrap(), vec!["a", "--help"]);
+        for bad in [json!("a"), json!(123), json!([1]), json!(["ok", null]), json!(null)] {
+            let req = json!({
+                "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                "params": {"name": "zig_run", "arguments": {"file": "x.zig", "args": bad}}
+            });
+            let resp = handle(&req.to_string()).unwrap();
+            assert_eq!(resp["error"]["code"], -32602, "args={bad}");
+        }
+        for bad in [json!(42), json!(["a"]), json!(true), json!(null)] {
+            let req = json!({
+                "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+                "params": {"name": "zig_run", "arguments": {"file": "x.zig", "stdin": bad}}
+            });
+            let resp = handle(&req.to_string()).unwrap();
+            assert_eq!(resp["error"]["code"], -32602, "stdin={bad}");
+        }
+        for bad in [json!(42), json!(null)] {
+            let req = json!({
+                "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+                "params": {"name": "zig_run", "arguments": {"file": "x.zig", "bin": bad}}
+            });
+            let resp = handle(&req.to_string()).unwrap();
+            assert_eq!(resp["error"]["code"], -32602, "bin={bad}");
+        }
     }
 }

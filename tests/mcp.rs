@@ -379,6 +379,7 @@ fn zig_run_erro_de_compilacao_e_arquivo_inexistente() {
     assert_eq!(bad["result"]["isError"], true, "resposta: {bad}");
     let payload = tool_diags(bad);
     assert_eq!(payload["exit_code"], Value::Null);
+    assert_eq!(payload["stderr"], "", "stderr deveria ser vazio quando os diagnósticos foram entendidos: {payload}");
     let diags = payload["diagnostics"].as_array().unwrap();
     assert!(
         diags.iter().any(|d| d["message"].as_str().unwrap().contains("cannot represent")),
@@ -961,6 +962,7 @@ fn mcp_run_projeto_adiciona_project_e_captura_saida() {
     assert_eq!(resp["result"]["isError"], false, "resposta: {resp}");
     let payload = tool_diags(resp);
     assert_eq!(payload["project"].as_str().unwrap(), dir.to_str().unwrap());
+    assert_eq!(payload["ran"], "bin/demo");
     assert_eq!(payload["exit_code"], 0);
     assert_eq!(payload["timed_out"], false);
     assert!(payload["stdout"].as_str().unwrap().contains("ola stdout"), "payload: {payload}");
@@ -983,7 +985,9 @@ fn mcp_run_projeto_reporta_codigo_de_saida_real() {
     assert_eq!(resp["result"]["isError"], true, "resposta: {resp}");
     let payload = tool_diags(resp);
     assert_eq!(payload["project"].as_str().unwrap(), dir.to_str().unwrap());
+    assert_eq!(payload["ran"], "bin/demo");
     assert_eq!(payload["exit_code"], 3, "payload: {payload}");
+    assert_eq!(payload["stderr"], "", "stderr não deve vir sujo do zig build: {payload}");
     assert_eq!(payload["timed_out"], false);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1221,4 +1225,286 @@ fn zig_scan_mcp_de_ponta_a_ponta_e_members_de_funcao() {
     assert!(!t_fn.contains("(u8)"), "{t_fn}");
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Item 4: limites de saída, args/stdin, parâmetro desconhecido, projetos sem
+// passo run / vários executáveis / fallback zig build run, sinais e cards.
+// ---------------------------------------------------------------------------
+
+const RUN_ARGS_STDIN_ZIG: &str = concat!(
+    "const std = @import(\"std\");\n",
+    "pub fn main(init: std.process.Init) !void {\n",
+    "    const out = std.Io.File.stdout();\n",
+    "    var it = std.process.Args.Iterator.init(init.minimal.args);\n",
+    "    _ = it.next();\n",
+    "    while (it.next()) |a| {\n",
+    "        try out.writeStreamingAll(init.io, \"[\");\n",
+    "        try out.writeStreamingAll(init.io, a);\n",
+    "        try out.writeStreamingAll(init.io, \"]\\n\");\n",
+    "    }\n",
+    "    var buf: [128]u8 = undefined;\n",
+    "    while (true) {\n",
+    "        const n = std.Io.File.stdin().readStreaming(init.io, &.{&buf}) catch |e| switch (e) {\n",
+    "            error.EndOfStream => break,\n",
+    "            else => return e,\n",
+    "        };\n",
+    "        try out.writeStreamingAll(init.io, buf[0..n]);\n",
+    "    }\n",
+    "}\n",
+);
+
+const RUN_SPAM_ZIG: &str = concat!(
+    "const std = @import(\"std\");\n",
+    "pub fn main(init: std.process.Init) !void {\n",
+    "    var buf: [4096]u8 = @splat('a');\n",
+    "    buf[4095] = '\\n';\n",
+    "    const out = std.Io.File.stdout();\n",
+    "    while (true) try out.writeStreamingAll(init.io, &buf);\n",
+    "}\n",
+);
+
+const RUN_PANIC_ZIG: &str = "pub fn main() void {\n    @panic(\"boom\");\n}\n";
+
+const BUILD_NO_RUN_ZIG: &str = r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const exe = b.addExecutable(.{
+        .name = "semrun",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    b.installArtifact(exe);
+}
+"#;
+
+const BUILD_TWO_BINS_ZIG: &str = r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    for ([_][2][]const u8{ .{ "alfa", "src/a.zig" }, .{ "beta", "src/b.zig" } }) |pair| {
+        const exe = b.addExecutable(.{
+            .name = pair[0],
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(pair[1]),
+                .target = b.graph.host,
+                .optimize = .Debug,
+            }),
+        });
+        b.installArtifact(exe);
+    }
+}
+"#;
+
+const BUILD_ONLY_RUN_STEP_ZIG: &str = r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const exe = b.addExecutable(.{
+        .name = "nobin",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.addPassthruArgs();
+    b.step("run", "Run").dependOn(&run_cmd.step);
+}
+"#;
+
+fn make_custom_project(tag: &str, build_zig: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("anvil-mcp-item4-{}-{tag}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("build.zig"), build_zig).unwrap();
+    fs::write(dir.join("build.zig.zon"), PROJ_BUILD_ZON).unwrap();
+    for (rel, content) in files {
+        fs::write(dir.join(rel), content).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn zig_run_args_com_espaco_help_e_stdin_solto_e_projeto_sem_passo_run() {
+    if !toolchain_available() {
+        return;
+    }
+    let solo = zig_project("item4-solo", &[("echo.zig", RUN_ARGS_STDIN_ZIG)]);
+    let proj = make_custom_project("sem-run", BUILD_NO_RUN_ZIG, &[("src/main.zig", RUN_ARGS_STDIN_ZIG)]);
+    let fallback = make_custom_project(
+        "fallback-run",
+        BUILD_ONLY_RUN_STEP_ZIG,
+        &[("src/main.zig", RUN_ARGS_STDIN_ZIG)],
+    );
+
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_run", json!({
+            "file": solo.join("echo.zig").to_str().unwrap(),
+            "args": ["ola mundo", "--help"],
+            "stdin": "linha 1\nlinha 2\n"
+        })),
+        call_msg(3, "zig_run", json!({
+            "file": proj.to_str().unwrap(),
+            "args": ["ola mundo", "--help"],
+            "stdin": "linha 1\nlinha 2\n"
+        })),
+        call_msg(4, "zig_run", json!({
+            "file": fallback.to_str().unwrap(),
+            "args": ["um dois", "--help"],
+            "stdin": "a\nb\n"
+        })),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 4);
+
+    let r_solo = &responses[1];
+    assert_eq!(r_solo["result"]["isError"], false, "resposta: {r_solo}");
+    let p_solo = tool_diags(r_solo);
+    assert_eq!(p_solo["exit_code"], 0);
+    assert_eq!(p_solo["stdout"], "[ola mundo]\n[--help]\nlinha 1\nlinha 2\n");
+    assert!(p_solo.get("ran").is_none());
+    assert!(p_solo.get("output_limit").is_none());
+    assert!(p_solo.get("signal").is_none());
+
+    let r_proj = &responses[2];
+    assert_eq!(r_proj["result"]["isError"], false, "resposta: {r_proj}");
+    let p_proj = tool_diags(r_proj);
+    assert_eq!(p_proj["exit_code"], 0);
+    assert_eq!(p_proj["project"], proj.to_str().unwrap());
+    assert_eq!(p_proj["ran"], "bin/semrun");
+    assert_eq!(p_proj["stdout"], "[ola mundo]\n[--help]\nlinha 1\nlinha 2\n");
+
+    let r_fb = &responses[3];
+    assert_eq!(r_fb["result"]["isError"], false, "resposta: {r_fb}");
+    let p_fb = tool_diags(r_fb);
+    assert_eq!(p_fb["exit_code"], 0);
+    assert_eq!(p_fb["project"], fallback.to_str().unwrap());
+    assert_eq!(p_fb["ran"], "zig build run");
+    assert_eq!(p_fb["stdout"], "[um dois]\n[--help]\na\nb\n");
+
+    let _ = fs::remove_dir_all(&solo);
+    let _ = fs::remove_dir_all(&proj);
+    let _ = fs::remove_dir_all(&fallback);
+}
+
+#[test]
+fn zig_run_impressao_sem_fim_bate_output_limit_e_resposta_menor_que_100kb() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = zig_project("item4-spam", &[("spam.zig", RUN_SPAM_ZIG)]);
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_run", json!({"file": dir.join("spam.zig").to_str().unwrap()})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    let resp = &responses[1];
+    let raw = resp.to_string();
+    assert!(raw.len() < 100_000, "resposta grande demais: {} bytes", raw.len());
+    assert_eq!(resp["result"]["isError"], true, "resposta: {resp}");
+    let payload = tool_diags(resp);
+    assert_eq!(payload["output_limit"], true, "payload: {payload}");
+    assert_eq!(payload["timed_out"], false);
+    assert_eq!(payload["exit_code"], Value::Null);
+    assert!(payload.get("signal").is_none());
+    let stdout = payload["stdout"].as_str().unwrap();
+    assert!(stdout.contains("[... ") && stdout.contains(" bytes omitidos ...]"), "stdout len={}", stdout.len());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zig_run_projeto_com_dois_executaveis_com_e_sem_bin() {
+    if !toolchain_available() {
+        return;
+    }
+    let a = "const std = @import(\"std\");\npub fn main(init: std.process.Init) !void { try std.Io.File.stdout().writeStreamingAll(init.io, \"sou-alfa\\n\"); }\n";
+    let b = "const std = @import(\"std\");\npub fn main(init: std.process.Init) !void { try std.Io.File.stdout().writeStreamingAll(init.io, \"sou-beta\\n\"); }\n";
+    let dir = make_custom_project("dois-bins", BUILD_TWO_BINS_ZIG, &[("src/a.zig", a), ("src/b.zig", b)]);
+
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_run", json!({"file": dir.to_str().unwrap()})),
+        call_msg(3, "zig_run", json!({"file": dir.to_str().unwrap(), "bin": "naoexiste"})),
+        call_msg(4, "zig_run", json!({"file": dir.to_str().unwrap(), "bin": "beta"})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 4);
+
+    let sem_bin = &responses[1];
+    assert_eq!(sem_bin["result"]["isError"], true, "resposta: {sem_bin}");
+    let t = tool_text(sem_bin);
+    assert!(t.contains("alfa") && t.contains("beta"), "{t}");
+
+    let bin_invalido = &responses[2];
+    assert_eq!(bin_invalido["result"]["isError"], true, "resposta: {bin_invalido}");
+    let t = tool_text(bin_invalido);
+    assert!(t.contains("naoexiste") && t.contains("alfa") && t.contains("beta"), "{t}");
+
+    let com_bin = &responses[3];
+    assert_eq!(com_bin["result"]["isError"], false, "resposta: {com_bin}");
+    let payload = tool_diags(com_bin);
+    assert_eq!(payload["exit_code"], 0);
+    assert_eq!(payload["ran"], "bin/beta");
+    assert_eq!(payload["stdout"], "sou-beta\n");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zig_run_panico_reporta_sigabrt_e_falha_compilacao_traz_cards() {
+    if !toolchain_available() {
+        return;
+    }
+    let old_fs = concat!(
+        "const std = @import(\"std\");\n",
+        "pub fn main() !void {\n",
+        "    const f = try std.fs.cwd().createFile(\"x\", .{});\n",
+        "    defer f.close();\n",
+        "}\n",
+    );
+    let dir = zig_project("item4-sig-card", &[("panic.zig", RUN_PANIC_ZIG), ("old.zig", old_fs)]);
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_run", json!({"file": dir.join("panic.zig").to_str().unwrap()})),
+        call_msg(3, "zig_run", json!({"file": dir.join("old.zig").to_str().unwrap()})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 3);
+
+    let r_panic = &responses[1];
+    assert_eq!(r_panic["result"]["isError"], true, "resposta: {r_panic}");
+    let p_panic = tool_diags(r_panic);
+    assert_eq!(p_panic["exit_code"], Value::Null);
+    assert_eq!(p_panic["signal"], "SIGABRT", "payload: {p_panic}");
+    assert_eq!(p_panic["timed_out"], false);
+
+    let r_old = &responses[2];
+    assert_eq!(r_old["result"]["isError"], true, "resposta: {r_old}");
+    let p_old = tool_diags(r_old);
+    assert_eq!(p_old["exit_code"], Value::Null);
+    assert_eq!(p_old["stderr"], "", "stderr deve ser vazio quando entendido: {p_old}");
+    let cards = p_old["cards"].as_array().expect("esperava cards na falha de compilação do zig_run");
+    assert!(cards.iter().any(|c| c["id"] == "fs-cwd"), "cards: {cards:?}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_parametro_desconhecido_em_duas_ferramentas_vira_32602() {
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_run", json!({"file": "a.zig", "flag_errada": true})),
+        call_msg(3, "zig_build", json!({"file": "a.zig", "args": ["x"]})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 3);
+
+    assert_eq!(responses[1]["error"]["code"], -32602);
+    let m1 = responses[1]["error"]["message"].as_str().unwrap();
+    assert!(m1.contains("flag_errada") && m1.contains("args") && m1.contains("stdin"), "{m1}");
+
+    assert_eq!(responses[2]["error"]["code"], -32602);
+    let m2 = responses[2]["error"]["message"].as_str().unwrap();
+    assert!(m2.contains("args") && m2.contains("file") && m2.contains("timeout_ms"), "{m2}");
 }

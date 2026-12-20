@@ -942,3 +942,180 @@ fn scan_cli_arquivo_limpo_projeto_com_subpasta_inexistente_e_sem_zls() {
     let _ = fs::remove_dir_all(&base);
     let _ = fs::remove_dir_all(&home);
 }
+
+// ---------- run (CLI interativo) ----------
+
+#[test]
+fn cli_run_codigo_saida_7_pipe_args_sinal_erro_compilacao_e_dois_bins() {
+    if !real_toolchain_available() {
+        return;
+    }
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let exit7 = "const std = @import(\"std\");\npub fn main() void { std.process.exit(7); }\n";
+    let pipe_args = concat!(
+        "const std = @import(\"std\");\n",
+        "pub fn main(init: std.process.Init) !void {\n",
+        "    const out = std.Io.File.stdout();\n",
+        "    var it = std.process.Args.Iterator.init(init.minimal.args);\n",
+        "    _ = it.next();\n",
+        "    while (it.next()) |a| {\n",
+        "        try out.writeStreamingAll(init.io, \"[\");\n",
+        "        try out.writeStreamingAll(init.io, a);\n",
+        "        try out.writeStreamingAll(init.io, \"]\\n\");\n",
+        "    }\n",
+        "    var buf: [128]u8 = undefined;\n",
+        "    while (true) {\n",
+        "        const n = std.Io.File.stdin().readStreaming(init.io, &.{&buf}) catch |e| switch (e) {\n",
+        "            error.EndOfStream => break,\n",
+        "            else => return e,\n",
+        "        };\n",
+        "        try out.writeStreamingAll(init.io, buf[0..n]);\n",
+        "    }\n",
+        "}\n",
+    );
+    let panic_src = "pub fn main() void { @panic(\"boom\"); }\n";
+    let bad_src = "pub fn main() void { const x: u8 = 300; _ = x; }\n";
+    let dir = zig_project(
+        "cli-run",
+        &[
+            ("exit7.zig", exit7),
+            ("pipe.zig", pipe_args),
+            ("panic.zig", panic_src),
+            ("bad.zig", bad_src),
+        ],
+    );
+
+    // Código de saída 7.
+    let out = run_bin(&["run", dir.join("exit7.zig").to_str().unwrap()], Some(&real_toolchain()));
+    assert_eq!(out.status.code(), Some(7), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    // Pipe na entrada + argumentos com espaço e --help após --.
+    let mut child = Command::new(BIN)
+        .args(["run", dir.join("pipe.zig").to_str().unwrap(), "--", "ola mundo", "--help"])
+        .env("ANVIL_ZIG_HOME", real_toolchain())
+        .env("ANVIL_ZIG_CACHE_DIR", std::env::temp_dir().join("anvil-zig-test-xdg/anvil-zig"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"linha 1\nlinha 2\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "[ola mundo]\n[--help]\nlinha 1\nlinha 2\n");
+
+    // Pânico (SIGABRT = 6) -> 128 + 6 = 134.
+    let out = run_bin(&["run", dir.join("panic.zig").to_str().unwrap()], Some(&real_toolchain()));
+    assert_eq!(out.status.code(), Some(134), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    // Falha de compilação -> imprime mesmo JSON do build em stdout e sai com 1.
+    let out = run_bin(&["run", dir.join("bad.zig").to_str().unwrap()], Some(&real_toolchain()));
+    assert_eq!(out.status.code(), Some(1));
+    let diags: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(diags.as_array().unwrap().iter().any(|d| d["message"].as_str().unwrap().contains("cannot represent")));
+
+    // Projeto com dois executáveis: exige --bin, e funciona com --bin beta.
+    let proj = std::env::temp_dir().join(format!("anvil-cli-run-proj-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&proj);
+    fs::create_dir_all(proj.join("src")).unwrap();
+    fs::write(
+        proj.join("build.zig"),
+        r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    for ([_][2][]const u8{ .{ "alfa", "src/a.zig" }, .{ "beta", "src/b.zig" } }) |p| {
+        const exe = b.addExecutable(.{
+            .name = p[0],
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(p[1]),
+                .target = b.graph.host,
+                .optimize = .Debug,
+            }),
+        });
+        b.installArtifact(exe);
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        proj.join("build.zig.zon"),
+        ".{ .name = .demo, .version = \"0.0.0\", .fingerprint = 0xd642dfa0649c3741, .paths = .{ \"build.zig\", \"build.zig.zon\", \"src\" } }\n",
+    )
+    .unwrap();
+    fs::write(proj.join("src/a.zig"), "pub fn main() void {}\n").unwrap();
+    fs::write(
+        proj.join("src/b.zig"),
+        "const std = @import(\"std\");\npub fn main(init: std.process.Init) !void { try std.Io.File.stdout().writeStreamingAll(init.io, \"ok-beta\\n\"); }\n",
+    )
+    .unwrap();
+
+    let out = run_bin(&["run", proj.to_str().unwrap()], Some(&real_toolchain()));
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("alfa") && err.contains("beta"), "stderr: {err}");
+
+    let out = run_bin(&["run", proj.to_str().unwrap(), "--bin", "beta"], Some(&real_toolchain()));
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ok-beta\n");
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&proj);
+}
+
+#[test]
+fn cli_run_ctrl_c_encerra_os_dois_e_remove_pasta_temporaria() {
+    if !real_toolchain_available() {
+        return;
+    }
+    use std::process::Stdio;
+    let dir = zig_project("cli-run-sigint", &[("loop.zig", "pub fn main() void { while (true) {} }\n")]);
+    let mut child = Command::new(BIN)
+        .args(["run", dir.join("loop.zig").to_str().unwrap()])
+        .env("ANVIL_ZIG_HOME", real_toolchain())
+        .env("ANVIL_ZIG_CACHE_DIR", std::env::temp_dir().join("anvil-zig-test-xdg/anvil-zig"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let apid = child.id();
+    let prefix = format!("anvil-zig-run-{apid}-");
+
+    // Espera o binário compilado <tempdir>/out realmente iniciar.
+    let mut started = false;
+    for _ in 0..300 {
+        let ps = Command::new("ps").args(["-eo", "cmd"]).output().unwrap();
+        let text = String::from_utf8_lossy(&ps.stdout);
+        if text.lines().any(|l| l.contains(&prefix) && l.contains("/out")) {
+            started = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(started, "binário compilado não iniciou a tempo");
+
+    let _ = Command::new("kill").args(["-INT", &apid.to_string()]).status();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(130), "status: {status:?}");
+
+    let leftover: Vec<String> = std::env::temp_dir()
+        .read_dir()
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(&prefix))
+        .collect();
+    assert!(leftover.is_empty(), "pasta temporária deixada para trás: {leftover:?}");
+
+    let ps = Command::new("ps").args(["-eo", "pid,cmd"]).output().unwrap();
+    let text = String::from_utf8_lossy(&ps.stdout);
+    let orphans: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains(&prefix) && !l.contains("ps -eo"))
+        .collect();
+    assert!(orphans.is_empty(), "processos órfãos após Ctrl+C: {orphans:?}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

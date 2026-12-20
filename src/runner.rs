@@ -2,19 +2,23 @@
 //!
 //! Modo projeto: quando o caminho é a pasta do projeto, o `build.zig` ou um
 //! `.zig` dentro de um projeto (acha o `build.zig` subindo as pastas), usa
-//! `zig build`, `zig build test` e `zig build run` na pasta do projeto, com
-//! cache e prefixo fora dela (nada é criado na pasta do projeto). O JSON
-//! ganha o campo `project`. Fora de projeto (ou com `single`), o arquivo é
-//! compilado solto, como sempre.
+//! `zig build` e `zig build test` na pasta do projeto, com cache e prefixo
+//! fora dela (nada é criado na pasta do projeto). O JSON ganha o campo
+//! `project`. No `run`/`zig_run`, após `zig build --prefix`, inspeciona
+//! `<prefixo>/bin`: roda o executável único direto (ou o escolhido por `bin`),
+//! caindo para `zig build run` se não houver executável instalado. Fora de
+//! projeto (ou com `single`), o arquivo é compilado solto, como sempre.
 //!
 //! A lógica fica em `execute`, `fmt` e `run_exe`, reutilizada também pelo
-//! servidor MCP; `run`/`run_fmt` são os wrappers do CLI. O cache local e
-//! global ficam em `crate::cache` (persistente, compartilhado).
+//! servidor MCP; `run`, `run_fmt` e `run_cli` são os wrappers do CLI. O cache
+//! local e global ficam em `crate::cache` (persistente, compartilhado).
 
-use std::os::unix::process::CommandExt;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::cache;
@@ -30,6 +34,49 @@ pub const DEFAULT_BUILD_TIMEOUT_MS: u64 = 120_000;
 pub const FIRST_BUILD_TIMEOUT_MS: u64 = 600_000;
 /// Maior limite aceito para build/test quando o chamador o informa.
 pub const MAX_BUILD_TIMEOUT_MS: u64 = 600_000;
+/// Teto de saída em disco (stdout + stderr somados): 16 MiB.
+pub const MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
+/// Teto de cada fluxo (stdout ou stderr) na resposta do `zig_run`: 32 KiB.
+const MAX_STREAM_BYTES: usize = 32 * 1024;
+/// Trecho inicial mantido quando um fluxo excede 32 KiB: 24 KiB.
+const STREAM_HEAD_BYTES: usize = 24 * 1024;
+/// Trecho final mantido quando um fluxo excede 32 KiB: 8 KiB.
+const STREAM_TAIL_BYTES: usize = 8 * 1024;
+
+const SIGINT: i32 = 2;
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" {
+    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+extern "C" fn on_sigint(_sig: i32) {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+fn install_sigint_handler() {
+    INTERRUPTED.store(false, Ordering::SeqCst);
+    unsafe {
+        signal(SIGINT, on_sigint);
+    }
+}
+
+/// Nome do sinal para os sinais comuns no Linux; para os outros, o número.
+pub fn signal_name(sig: i32) -> String {
+    match sig {
+        6 => "SIGABRT".to_string(),
+        11 => "SIGSEGV".to_string(),
+        4 => "SIGILL".to_string(),
+        8 => "SIGFPE".to_string(),
+        7 => "SIGBUS".to_string(),
+        9 => "SIGKILL".to_string(),
+        15 => "SIGTERM".to_string(),
+        13 => "SIGPIPE".to_string(),
+        other => other.to_string(),
+    }
+}
 
 /// Limite padrão de compilação conforme o cache global está pronto (puro,
 /// testável sem compilar): 120000 ms com marcador, 600000 ms na primeira vez.
@@ -124,6 +171,10 @@ pub struct RunOutcome {
     pub stderr: String,
     /// Pasta do projeto no modo projeto; `None` no modo arquivo solto.
     pub project: Option<PathBuf>,
+    /// `true` quando os diagnósticos foram entendidos (sem cair no genérico).
+    pub diagnostics_parsed: bool,
+    pub timed_out: bool,
+    pub output_limit: bool,
 }
 
 /// Resultado do `zig fmt` sobre um arquivo (formatação no lugar).
@@ -138,21 +189,75 @@ pub struct FmtOutcome {
 /// Saída capturada da execução do binário compilado.
 #[derive(Debug)]
 pub struct ExecReport {
-    /// Código de saída; `None` se morto por sinal ou pelo tempo limite.
+    /// Código de saída; `None` se morto por sinal, tempo limite ou limite de saída.
     pub exit_code: Option<i32>,
+    /// Nome do sinal (ex.: `"SIGABRT"`) ou número se morto por sinal.
+    pub signal: Option<String>,
     pub stdout: String,
     pub stderr: String,
     pub timed_out: bool,
+    pub output_limit: bool,
+}
+
+/// Erro na escolha do executável em modo projeto.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BinError {
+    /// Projeto gerou vários executáveis e nenhum nome foi informado.
+    Ambiguous(Vec<String>),
+    /// Executável pedido não existe em `<prefixo>/bin`.
+    NotFound { requested: String, available: Vec<String> },
+    /// `bin` informado em modo arquivo solto.
+    OnlyForProject,
+}
+
+impl BinError {
+    pub fn format_message(&self, param: &str) -> String {
+        match self {
+            BinError::Ambiguous(names) => format!(
+                "Projeto gerou vários executáveis ({}). Informe qual rodar com {param}.",
+                names.join(", ")
+            ),
+            BinError::NotFound { requested, available } if available.is_empty() => format!(
+                "Executável '{requested}' não encontrado: o projeto não instalou executáveis em bin/."
+            ),
+            BinError::NotFound { requested, available } => format!(
+                "Executável '{requested}' não encontrado. Disponíveis: {}.",
+                available.join(", ")
+            ),
+            BinError::OnlyForProject => {
+                format!("{param} só se aplica a projetos (com build.zig).")
+            }
+        }
+    }
+}
+
+/// Opções de compilação e execução para `run_exe` (`zig_run`).
+pub struct RunExeOptions<'a> {
+    pub timeout: Duration,
+    pub single: bool,
+    pub bin: Option<&'a str>,
+    pub args: &'a [String],
+    pub stdin: Option<&'a str>,
+}
+
+/// Opções do comando `run` no CLI.
+pub struct CliRunOptions {
+    pub single: bool,
+    pub bin: Option<String>,
+    pub args: Vec<String>,
 }
 
 /// Resultado de compilar-e-rodar: ou a compilação falhou (diagnósticos),
-/// ou o programa rodou (saída capturada).
+/// ou a escolha do executável falhou, ou o programa rodou (saída capturada).
 #[derive(Debug)]
 pub enum RunExeOutcome {
     CompileFailed(RunOutcome),
+    BinError(BinError),
     Executed {
         report: ExecReport,
         project: Option<PathBuf>,
+        /// `"bin/<nome>"` ou `"zig build run"` no modo projeto; `None` em arquivo solto.
+        ran: Option<String>,
     },
 }
 
@@ -232,18 +337,20 @@ fn kill_tree(child: &mut Child) {
 }
 
 /// Vigia destacado: se o anvil-zig morrer (inclusive por SIGKILL, que não
-/// pode ser capturado), mata o grupo de processos do filho e apaga a pasta
-/// temporária. Fica em outra sessão (`process_group(0)`), então sobrevive à
-/// morte do pai; ao fim normal da invocação é dispensado por `dismiss`.
-/// Só age quando o pai some — durante a operação normal fica apenas esperando.
-fn spawn_watchdog(child_pid: u32, work: &Path) -> Option<Child> {
+/// pode ser capturado), mata o filho (ou o grupo de processos do filho quando
+/// `own_group` é `true`) e apaga a pasta temporária. Fica em outra sessão
+/// (`process_group(0)`), então sobrevive à morte do pai; ao fim normal da
+/// invocação é dispensado por `dismiss`.
+fn spawn_watchdog(child_pid: u32, work: &Path, own_group: bool) -> Option<Child> {
     let parent = std::process::id();
+    let kill_target = if own_group { format!("-{child_pid}") } else { format!("{child_pid}") };
     let script = format!(
         "while kill -0 {parent} 2>/dev/null; do sleep 0.05; done; \
-         if kill -0 {child} 2>/dev/null; then kill -KILL -{child} 2>/dev/null; fi; \
+         if kill -0 {child} 2>/dev/null; then kill -KILL {target} 2>/dev/null; fi; \
          rm -rf '{work}' 2>/dev/null",
         parent = parent,
         child = child_pid,
+        target = kill_target,
         work = work.display()
     );
     Command::new("sh")
@@ -266,22 +373,133 @@ fn dismiss_watchdog(watchdog: &mut Option<Child>) {
     }
 }
 
-/// Saída capturada de um comando zig, com estado de timeout.
+/// Saída capturada de um comando zig, com estado de timeout e limite de saída.
 struct ZigRun {
     status: Option<ExitStatus>,
-    stdout: String,
     stderr: String,
     timed_out: bool,
+    output_limit: bool,
 }
 
-fn read_lossy(path: &Path) -> String {
-    std::fs::read(path)
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default()
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn total_output_bytes(out_path: &Path, err_path: &Path) -> u64 {
+    file_len(out_path).saturating_add(file_len(err_path))
+}
+
+/// Lê até `limit` bytes de `path`, nunca alocando acima do teto.
+fn read_capped(path: &Path, limit: u64) -> String {
+    let Ok(file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = file.take(limit).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Largura esperada em bytes de um caractere UTF-8 dado o primeiro byte.
+fn utf8_char_width(b: u8) -> usize {
+    if b < 0x80 {
+        1
+    } else if (b & 0xE0) == 0xC0 {
+        2
+    } else if (b & 0xF0) == 0xE0 {
+        3
+    } else if (b & 0xF8) == 0xF0 {
+        4
+    } else {
+        1
+    }
+}
+
+/// Remove do fim uma sequência UTF-8 incompleta cortada no meio.
+fn trim_head_utf8(buf: &[u8]) -> &[u8] {
+    let mut i = buf.len();
+    while i > 0 && buf.len() - i < 4 {
+        i -= 1;
+        let b = buf[i];
+        if (b & 0xC0) != 0x80 {
+            let avail = buf.len() - i;
+            if utf8_char_width(b) > avail {
+                return &buf[..i];
+            }
+            break;
+        }
+    }
+    buf
+}
+
+/// Pula bytes de continuação UTF-8 no início de uma fatia cortada no meio.
+fn trim_tail_utf8(buf: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i < buf.len() && i < 3 && (buf[i] & 0xC0) == 0x80 {
+        i += 1;
+    }
+    &buf[i..]
+}
+
+/// Junta cabeça e cauda cortadas em fronteira UTF-8 com a linha de omissão.
+fn join_head_tail(head: &[u8], tail: &[u8], total_len: u64) -> String {
+    let head = trim_head_utf8(head);
+    let tail = trim_tail_utf8(tail);
+    let omitted = total_len.saturating_sub(head.len() as u64 + tail.len() as u64);
+    let head_str = String::from_utf8_lossy(head);
+    let tail_str = String::from_utf8_lossy(tail);
+    let mut out = String::with_capacity(head_str.len() + tail_str.len() + 64);
+    out.push_str(&head_str);
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!("[... {omitted} bytes omitidos ...]\n"));
+    out.push_str(&tail_str);
+    out
+}
+
+fn read_up_to(file: &mut std::fs::File, limit: usize) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(limit);
+    let _ = file.by_ref().take(limit as u64).read_to_end(&mut buf);
+    buf
+}
+
+/// Lê um fluxo de saída para `zig_run` sem nunca carregar o arquivo inteiro
+/// em memória: até 32 KiB lê tudo; acima disso lê só os primeiros 24 KiB e os
+/// últimos 8 KiB, cortando em fronteira de caractere UTF-8.
+pub fn read_stream_bounded(path: &Path) -> String {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return String::new();
+    };
+    let len = meta.len();
+    if len <= MAX_STREAM_BYTES as u64 {
+        let buf = read_up_to(&mut file, len as usize);
+        return String::from_utf8_lossy(&buf).into_owned();
+    }
+    let head = read_up_to(&mut file, STREAM_HEAD_BYTES);
+    let tail_offset = len - STREAM_TAIL_BYTES as u64;
+    if file.seek(SeekFrom::Start(tail_offset)).is_err() {
+        return join_head_tail(&head, &[], len);
+    }
+    let tail = read_up_to(&mut file, STREAM_TAIL_BYTES);
+    join_head_tail(&head, &tail, len)
+}
+
+/// Corta um texto já em memória com o mesmo teto de 32 KiB (24 KiB + aviso + 8 KiB).
+pub fn truncate_stream_text(text: &str) -> String {
+    let bytes = text.as_bytes();
+    if bytes.len() <= MAX_STREAM_BYTES {
+        return text.to_string();
+    }
+    let head = &bytes[..STREAM_HEAD_BYTES];
+    let tail = &bytes[bytes.len() - STREAM_TAIL_BYTES..];
+    join_head_tail(head, tail, bytes.len() as u64)
 }
 
 fn io_err(e: std::io::Error) -> RunError {
-    RunError::Io(format!("Falha ao executar zig: {e}"))
+    RunError::Io(format!("Falha ao executar comando: {e}"))
 }
 
 /// Código de saída real do programa no `zig build run`, que o Zig reporta
@@ -291,6 +509,25 @@ fn parse_program_exit(stderr: &str) -> Option<i32> {
         if let Some(rest) = line.trim().strip_prefix("error: process exited with code ") {
             if let Ok(n) = rest.trim().parse::<i32>() {
                 return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// Sinal real do programa no fallback `zig build run`, quando reportado pelo Zig.
+fn parse_program_signal(stderr: &str) -> Option<String> {
+    for line in stderr.lines() {
+        if let Some((_, rest)) = line.split_once("terminated with signal ") {
+            let sig = rest.trim().trim_end_matches(':');
+            if !sig.is_empty() {
+                let name = match sig {
+                    "ABRT" | "SEGV" | "ILL" | "FPE" | "BUS" | "KILL" | "TERM" | "PIPE" => {
+                        format!("SIG{sig}")
+                    }
+                    other => other.to_string(),
+                };
+                return Some(name);
             }
         }
     }
@@ -372,26 +609,62 @@ fn find_test_decl(project: &Path, label: &str) -> Option<(String, u32)> {
     None
 }
 
-/// Roda um comando zig com stdout/stderr em arquivos (sem deadlock de pipe),
-/// em grupo de processos próprio, e mata a árvore se o tempo limite estourar.
-fn run_zig_captured(cmd: &mut Command, work: &Path, timeout: Duration) -> Result<ZigRun, RunError> {
-    let out_path = work.join("zig-stdout");
-    let err_path = work.join("zig-stderr");
+/// Resultado bruto da espera por um processo capturado em arquivos.
+struct WaitResult {
+    status: Option<ExitStatus>,
+    timed_out: bool,
+    output_limit: bool,
+    out_path: PathBuf,
+    err_path: PathBuf,
+}
+
+/// Roda `cmd` com stdout/stderr em arquivos na pasta `work`, stdin opcional em
+/// arquivo (ou nulo), em grupo de processos próprio com vigia, e espera em
+/// ciclos de 20 ms respeitando `timeout`, teto de 16 MiB em disco e Ctrl+C.
+fn spawn_captured(
+    cmd: &mut Command,
+    work: &Path,
+    prefix: &str,
+    stdin: Option<&str>,
+    timeout: Duration,
+) -> Result<WaitResult, RunError> {
+    let out_path = work.join(format!("{prefix}-stdout"));
+    let err_path = work.join(format!("{prefix}-stderr"));
+    let stdin_stdio = match stdin {
+        Some(text) => {
+            let in_path = work.join(format!("{prefix}-stdin"));
+            std::fs::write(&in_path, text).map_err(io_err)?;
+            Stdio::from(std::fs::File::open(&in_path).map_err(io_err)?)
+        }
+        None => Stdio::null(),
+    };
+    let out_file = std::fs::File::create(&out_path).map_err(io_err)?;
+    let err_file = std::fs::File::create(&err_path).map_err(io_err)?;
     let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(std::fs::File::create(&out_path).map_err(io_err)?))
-        .stderr(Stdio::from(std::fs::File::create(&err_path).map_err(io_err)?))
+        .stdin(stdin_stdio)
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file))
         .process_group(0)
         .spawn()
         .map_err(io_err)?;
-    let mut watchdog = spawn_watchdog(child.id(), work);
+    let mut watchdog = spawn_watchdog(child.id(), work, true);
 
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
+    let mut output_limit = false;
     let status = loop {
         match child.try_wait().map_err(io_err)? {
             Some(s) => break Some(s),
             None => {
+                if INTERRUPTED.load(Ordering::SeqCst) {
+                    kill_tree(&mut child);
+                    break None;
+                }
+                if total_output_bytes(&out_path, &err_path) > MAX_OUTPUT_BYTES {
+                    kill_tree(&mut child);
+                    output_limit = true;
+                    break None;
+                }
                 if Instant::now() >= deadline {
                     kill_tree(&mut child);
                     timed_out = true;
@@ -402,16 +675,28 @@ fn run_zig_captured(cmd: &mut Command, work: &Path, timeout: Duration) -> Result
         }
     };
     dismiss_watchdog(&mut watchdog);
+    Ok(WaitResult { status, timed_out, output_limit, out_path, err_path })
+}
+
+/// Roda um comando zig (build/test) com stdout/stderr em arquivos e teto de
+/// 16 MiB em disco, preservando o texto para o analisador de diagnósticos.
+fn run_zig_captured(cmd: &mut Command, work: &Path, timeout: Duration) -> Result<ZigRun, RunError> {
+    let w = spawn_captured(cmd, work, "zig", None, timeout)?;
+    let stderr = if w.output_limit {
+        read_stream_bounded(&w.err_path)
+    } else {
+        read_capped(&w.err_path, MAX_OUTPUT_BYTES)
+    };
     Ok(ZigRun {
-        status,
-        stdout: read_lossy(&out_path),
-        stderr: read_lossy(&err_path),
-        timed_out,
+        status: w.status,
+        stderr,
+        timed_out: w.timed_out,
+        output_limit: w.output_limit,
     })
 }
 
 /// Converte a saída do Zig em `RunOutcome` (diagnósticos estruturados),
-/// com caminhos absolutos e tratamento de tempo limite.
+/// com caminhos absolutos e tratamento de tempo limite e limite de saída.
 fn outcome_from_output(
     zr: ZigRun,
     mode: Mode,
@@ -435,6 +720,27 @@ fn outcome_from_output(
             }],
             stderr: zr.stderr,
             project,
+            diagnostics_parsed: true,
+            timed_out: true,
+            output_limit: false,
+        };
+    }
+    if zr.output_limit {
+        return RunOutcome {
+            success: false,
+            diagnostics: vec![Diagnostic {
+                file: fallback.display().to_string(),
+                line: 1,
+                column: 1,
+                message: "limite de saída de 16 MiB estourado; processos encerrados".to_string(),
+                detail: None,
+                notes: Vec::new(),
+            }],
+            stderr: zr.stderr,
+            project,
+            diagnostics_parsed: true,
+            timed_out: false,
+            output_limit: true,
         };
     }
     if zr.status.map(|s| s.success()).unwrap_or(false) {
@@ -443,6 +749,9 @@ fn outcome_from_output(
             diagnostics: Vec::new(),
             stderr: zr.stderr,
             project,
+            diagnostics_parsed: true,
+            timed_out: false,
+            output_limit: false,
         };
     }
 
@@ -489,6 +798,7 @@ fn outcome_from_output(
             }
         }
     }
+    let diagnostics_parsed = !diags.is_empty();
     if diags.is_empty() {
         diags.push(Diagnostic {
             file: fallback.display().to_string(),
@@ -509,6 +819,9 @@ fn outcome_from_output(
         diagnostics: diags,
         stderr: zr.stderr,
         project,
+        diagnostics_parsed,
+        timed_out: false,
+        output_limit: false,
     }
 }
 
@@ -634,64 +947,177 @@ pub fn fmt(tc: &Toolchain, file_arg: &str) -> Result<FmtOutcome, RunError> {
     Ok(FmtOutcome { success: false, changed: false, diagnostics: diags })
 }
 
-/// Roda o binário com stdout/stderr redirecionados a arquivos temporários
-/// (evita deadlock de pipe cheio) e espera com tempo limite, matando a
-/// árvore inteira de processos se ele estourar o prazo.
+/// Roda `cmd` com stdout/stderr limitados a 16 MiB em disco e 32 KiB por
+/// fluxo na resposta, stdin opcional via arquivo temporário e tempo limite.
 fn exec_with_timeout(
-    bin: &Path,
-    cwd: &Path,
+    cmd: &mut Command,
+    stdin: Option<&str>,
     timeout: Duration,
     work: &Path,
 ) -> Result<ExecReport, RunError> {
-    let out_path = work.join("run-stdout");
-    let err_path = work.join("run-stderr");
-    let mut child = Command::new(bin)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(std::fs::File::create(&out_path).map_err(io_err)?))
-        .stderr(Stdio::from(std::fs::File::create(&err_path).map_err(io_err)?))
-        .process_group(0)
-        .spawn()
-        .map_err(io_err)?;
-    let mut watchdog = spawn_watchdog(child.id(), work);
-
-    let deadline = Instant::now() + timeout;
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait().map_err(io_err)? {
-            Some(status) => break Some(status),
-            None => {
-                if Instant::now() >= deadline {
-                    kill_tree(&mut child);
-                    timed_out = true;
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-    };
-    dismiss_watchdog(&mut watchdog);
+    let w = spawn_captured(cmd, work, "run", stdin, timeout)?;
+    let exit_code = w.status.and_then(|s| s.code());
+    let signal = w.status.and_then(|s| s.signal()).map(signal_name);
     Ok(ExecReport {
-        exit_code: status.and_then(|s| s.code()),
-        stdout: read_lossy(&out_path),
-        stderr: read_lossy(&err_path),
-        timed_out,
+        exit_code,
+        signal,
+        stdout: read_stream_bounded(&w.out_path),
+        stderr: read_stream_bounded(&w.err_path),
+        timed_out: w.timed_out,
+        output_limit: w.output_limit,
     })
 }
 
-/// Compila o alvo e, se a compilação passar, roda com tempo limite e saída
-/// capturada. No modo arquivo solto o limite vale para a execução do
-/// programa (a compilação usa o limite de 120 s). No modo projeto, compila
-/// com `zig build` (120 s) e roda com `zig build run` (limite de execução).
+/// Lista, em ordem alfabética, os arquivos executáveis regulares em `bin_dir`.
+fn list_executables(bin_dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(bin_dir) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for entry in entries.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names.sort();
+    names
+}
+
+/// Escolhe o executável a rodar em `<prefixo>/bin`. `Ok(Some(nome))` roda
+/// `bin/<nome>`; `Ok(None)` indica nenhum executável (fallback `zig build run`).
+fn select_executable(bins: &[String], requested: Option<&str>) -> Result<Option<String>, BinError> {
+    match requested {
+        Some(req) => {
+            if bins.iter().any(|b| b == req) {
+                Ok(Some(req.to_string()))
+            } else {
+                Err(BinError::NotFound {
+                    requested: req.to_string(),
+                    available: bins.to_vec(),
+                })
+            }
+        }
+        None => match bins.len() {
+            0 => Ok(None),
+            1 => Ok(Some(bins[0].clone())),
+            _ => Err(BinError::Ambiguous(bins.to_vec())),
+        },
+    }
+}
+
+/// Executável escolhido após a compilação bem-sucedida, compartilhado entre
+/// `zig_run` (MCP) e `anvil-zig run` (CLI).
+enum PreparedRun {
+    Binary {
+        bin: PathBuf,
+        cwd: PathBuf,
+        project: Option<PathBuf>,
+        ran: Option<String>,
+    },
+    BuildRun {
+        proj: PathBuf,
+        prefix: PathBuf,
+        local: PathBuf,
+        global: PathBuf,
+    },
+}
+
+enum PrepareOutcome {
+    Ready(PreparedRun),
+    CompileFailed(RunOutcome),
+    BinError(BinError),
+}
+
+/// Compila o alvo (reaproveitando `execute_inner`) e escolhe o executável a
+/// rodar. Compartilhado entre `zig_run` e `anvil-zig run`.
+fn prepare_run(
+    tc: &Toolchain,
+    target: &Target,
+    work: &Path,
+    bin: Option<&str>,
+) -> Result<PrepareOutcome, RunError> {
+    if matches!(target, Target::File(_)) && bin.is_some() {
+        return Ok(PrepareOutcome::BinError(BinError::OnlyForProject));
+    }
+    let outcome = execute_inner(Mode::Build, tc, target, work, None)?;
+    if !outcome.success {
+        return Ok(PrepareOutcome::CompileFailed(outcome));
+    }
+    let out = work.join("out");
+    match target {
+        Target::File(file) => {
+            let cwd = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+            Ok(PrepareOutcome::Ready(PreparedRun::Binary {
+                bin: out,
+                cwd,
+                project: None,
+                ran: None,
+            }))
+        }
+        Target::Project(proj) => {
+            let bin_dir = out.join("bin");
+            let bins = list_executables(&bin_dir);
+            match select_executable(&bins, bin) {
+                Ok(Some(name)) => Ok(PrepareOutcome::Ready(PreparedRun::Binary {
+                    bin: bin_dir.join(&name),
+                    cwd: proj.clone(),
+                    project: Some(proj.clone()),
+                    ran: Some(format!("bin/{name}")),
+                })),
+                Ok(None) => {
+                    let (local, global) = cache::ensure()
+                        .map_err(|e| RunError::Io(format!("Falha ao criar cache: {e}")))?;
+                    Ok(PrepareOutcome::Ready(PreparedRun::BuildRun {
+                        proj: proj.clone(),
+                        prefix: out,
+                        local,
+                        global,
+                    }))
+                }
+                Err(err) => Ok(PrepareOutcome::BinError(err)),
+            }
+        }
+    }
+}
+
+/// Monta o `Command` final a partir de um `PreparedRun` e dos argumentos.
+fn command_for_prepared(tc: &Toolchain, prepared: &PreparedRun, args: &[String]) -> Command {
+    match prepared {
+        PreparedRun::Binary { bin, cwd, .. } => {
+            let mut cmd = Command::new(bin);
+            cmd.args(args).current_dir(cwd);
+            cmd
+        }
+        PreparedRun::BuildRun { proj, prefix, local, global } => {
+            let mut cmd = Command::new(&tc.zig);
+            cmd.args(["build", "run"])
+                .args(["--color", "off"])
+                .arg("--prefix")
+                .arg(prefix)
+                .current_dir(proj);
+            add_cache(&mut cmd, local, global);
+            if !args.is_empty() {
+                cmd.arg("--").args(args);
+            }
+            cmd
+        }
+    }
+}
+
+/// Compila o alvo e, se a compilação passar, roda com tempo limite, limite de
+/// saída, argumentos e stdin capturados.
 pub fn run_exe(
     tc: &Toolchain,
     arg: &str,
-    timeout: Duration,
-    single: bool,
+    opts: RunExeOptions<'_>,
 ) -> Result<RunExeOutcome, RunError> {
-    let target = resolve_target(arg, single)?;
+    let target = resolve_target(arg, opts.single)?;
     let work = temp_workdir()?;
-    let result = run_exe_inner(tc, &target, &work, timeout);
+    let result = run_exe_inner(tc, &target, &work, &opts);
     let _ = std::fs::remove_dir_all(&work);
     result
 }
@@ -700,91 +1126,48 @@ fn run_exe_inner(
     tc: &Toolchain,
     target: &Target,
     work: &Path,
-    timeout: Duration,
+    opts: &RunExeOptions<'_>,
 ) -> Result<RunExeOutcome, RunError> {
-    let (local, global) =
-        cache::ensure().map_err(|e| RunError::Io(format!("Falha ao criar cache: {e}")))?;
-    // A compilação do zig_run segue o mesmo padrão adaptativo do build/test:
-    // 120000 ms com cache pronto, 600000 ms na primeira vez. O limite de
-    // execução do programa (`timeout`) é o do chamador e não se mistura.
-    let kind = target_kind(target);
-    let version = tc.zig_version();
-    let ready = cache::is_ready(&global, &version, kind);
-    let compile_timeout = Duration::from_millis(default_build_timeout_ms(ready));
-    match target {
-        Target::File(file) => {
-            let base = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-            let mut cmd = Command::new(&tc.zig);
-            cmd.arg("build-exe")
-                .arg(file)
-                .args(["--color", "off"])
-                .arg(format!("-femit-bin={}", work.join("out").display()))
-                .current_dir(&base);
-            add_cache(&mut cmd, &local, &global);
-            let zr = run_zig_captured(&mut cmd, work, compile_timeout)?;
-            if zr.timed_out || !zr.status.map(|s| s.success()).unwrap_or(false) {
-                return Ok(RunExeOutcome::CompileFailed(outcome_from_output(
-                    zr,
-                    Mode::Build,
-                    tc,
-                    &base,
-                    file,
-                    None,
-                    compile_timeout,
-                    ready,
-                )));
-            }
-            cache::mark_ready(&global, &version, kind);
-            let report = exec_with_timeout(&work.join("out"), &base, timeout, work)?;
-            Ok(RunExeOutcome::Executed { report, project: None })
+    let prepared = match prepare_run(tc, target, work, opts.bin)? {
+        PrepareOutcome::Ready(p) => p,
+        PrepareOutcome::CompileFailed(outcome) => return Ok(RunExeOutcome::CompileFailed(outcome)),
+        PrepareOutcome::BinError(err) => return Ok(RunExeOutcome::BinError(err)),
+    };
+    let mut cmd = command_for_prepared(tc, &prepared, opts.args);
+    let mut report = exec_with_timeout(&mut cmd, opts.stdin, opts.timeout, work)?;
+    match prepared {
+        PreparedRun::Binary { project, ran, .. } => {
+            Ok(RunExeOutcome::Executed { report, project, ran })
         }
-        Target::Project(proj) => {
-            let fallback = proj.join("build.zig");
-            // 1) compila com o limite de compilação adaptativo (120/600 s).
-            let mut build_cmd = Command::new(&tc.zig);
-            build_cmd
-                .arg("build")
-                .args(["--color", "off"])
-                .arg("--prefix")
-                .arg(work.join("out"))
-                .current_dir(proj);
-            add_cache(&mut build_cmd, &local, &global);
-            let zr = run_zig_captured(&mut build_cmd, work, compile_timeout)?;
-            if zr.timed_out || !zr.status.map(|s| s.success()).unwrap_or(false) {
-                return Ok(RunExeOutcome::CompileFailed(outcome_from_output(
-                    zr,
-                    Mode::Build,
-                    tc,
-                    proj,
-                    &fallback,
-                    Some(proj.clone()),
-                    compile_timeout,
-                    ready,
-                )));
+        PreparedRun::BuildRun { proj, .. } => {
+            // `zig build run` sai 1 quando o programa falha ou morre por sinal;
+            // extrai código ou sinal real da saída do Zig quando houver.
+            if !report.timed_out && !report.output_limit {
+                if let Some(code) = parse_program_exit(&report.stderr) {
+                    report.exit_code = Some(code);
+                } else if let Some(sig) = parse_program_signal(&report.stderr) {
+                    report.exit_code = None;
+                    report.signal = Some(sig);
+                }
             }
-            cache::mark_ready(&global, &version, kind);
-            // 2) roda com o limite de execução (cache quente: compilação ~0,5 s).
-            let mut run_cmd = Command::new(&tc.zig);
-            run_cmd
-                .args(["build", "run"])
-                .args(["--color", "off"])
-                .arg("--prefix")
-                .arg(work.join("out"))
-                .current_dir(proj);
-            add_cache(&mut run_cmd, &local, &global);
-            let zr = run_zig_captured(&mut run_cmd, work, timeout)?;
-            // `zig build run` sai 1 quando o programa falha; o código real do
-            // programa aparece em "error: process exited with code N".
-            let exit_code = parse_program_exit(&zr.stderr).or_else(|| zr.status.and_then(|s| s.code()));
             Ok(RunExeOutcome::Executed {
-                report: ExecReport {
-                    exit_code,
-                    stdout: zr.stdout,
-                    stderr: zr.stderr,
-                    timed_out: zr.timed_out,
-                },
-                project: Some(proj.clone()),
+                report,
+                project: Some(proj),
+                ran: Some("zig build run".to_string()),
             })
+        }
+    }
+}
+
+fn report_run_error(err: RunError) -> ExitCode {
+    match err {
+        RunError::FileNotFound(arg) => {
+            eprintln!("Arquivo não encontrado: {arg}");
+            ExitCode::from(2)
+        }
+        RunError::Io(msg) => {
+            eprintln!("{msg}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -798,14 +1181,7 @@ pub fn run_fmt(file_arg: &str) -> ExitCode {
     };
     let outcome = match fmt(&tc, file_arg) {
         Ok(outcome) => outcome,
-        Err(RunError::FileNotFound(arg)) => {
-            eprintln!("Arquivo não encontrado: {arg}");
-            return ExitCode::from(2);
-        }
-        Err(RunError::Io(msg)) => {
-            eprintln!("{msg}");
-            return ExitCode::FAILURE;
-        }
+        Err(err) => return report_run_error(err),
     };
     let payload = serde_json::json!({
         "changed": outcome.changed,
@@ -825,23 +1201,33 @@ pub fn run_fmt(file_arg: &str) -> ExitCode {
     }
 }
 
+/// Monta o JSON de falha do comando `build` (compartilhado com `anvil-zig run`).
+fn build_failure_payload(outcome: &RunOutcome) -> serde_json::Value {
+    let cards = crate::cards::matching_cards(&outcome.diagnostics);
+    if let Some(proj) = &outcome.project {
+        if cards.is_empty() {
+            serde_json::json!({ "project": proj, "diagnostics": outcome.diagnostics })
+        } else {
+            serde_json::json!({
+                "project": proj,
+                "diagnostics": outcome.diagnostics,
+                "cards": cards,
+            })
+        }
+    } else {
+        serde_json::json!(outcome.diagnostics)
+    }
+}
+
 /// Ponto de entrada dos comandos `build` e `test` no CLI.
 pub fn run(mode: Mode, arg: &str, opts: Options) -> ExitCode {
     let tc = match Toolchain::require() {
         Ok(tc) => tc,
         Err(code) => return code,
     };
-
     let outcome = match execute(mode, &tc, arg, opts) {
         Ok(outcome) => outcome,
-        Err(RunError::FileNotFound(arg)) => {
-            eprintln!("Arquivo não encontrado: {arg}");
-            return ExitCode::from(2);
-        }
-        Err(RunError::Io(msg)) => {
-            eprintln!("{msg}");
-            return ExitCode::FAILURE;
-        }
+        Err(err) => return report_run_error(err),
     };
 
     if outcome.success {
@@ -857,21 +1243,114 @@ pub fn run(mode: Mode, arg: &str, opts: Options) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let cards = crate::cards::matching_cards(&outcome.diagnostics);
-    let payload = if let Some(proj) = &outcome.project {
-        if cards.is_empty() {
-            serde_json::json!({ "project": proj, "diagnostics": outcome.diagnostics })
-        } else {
-            serde_json::json!({
-                "project": proj,
-                "diagnostics": outcome.diagnostics,
-                "cards": cards,
-            })
-        }
-    } else {
-        serde_json::json!(outcome.diagnostics)
+    print_json(&build_failure_payload(&outcome));
+    ExitCode::FAILURE
+}
+
+/// Ponto de entrada do comando `run` no CLI: compila (reaproveitando
+/// `prepare_run`), herda stdin/stdout/stderr sem limite de tempo nem de saída,
+/// sai com o código do programa (128 + sinal se morrer por sinal) e limpa a
+/// pasta temporária inclusive ao receber Ctrl+C.
+pub fn run_cli(arg: &str, opts: CliRunOptions) -> ExitCode {
+    let tc = match Toolchain::require() {
+        Ok(tc) => tc,
+        Err(code) => return code,
     };
-    print_json(&payload);
+    let target = match resolve_target(arg, opts.single) {
+        Ok(t) => t,
+        Err(err) => return report_run_error(err),
+    };
+    let work = match temp_workdir() {
+        Ok(w) => w,
+        Err(err) => return report_run_error(err),
+    };
+    install_sigint_handler();
+    let code = run_cli_inner(&tc, &target, &work, &opts);
+    let _ = std::fs::remove_dir_all(&work);
+    code
+}
+
+fn run_cli_inner(tc: &Toolchain, target: &Target, work: &Path, opts: &CliRunOptions) -> ExitCode {
+    let prepared = match prepare_run(tc, target, work, opts.bin.as_deref()) {
+        Ok(PrepareOutcome::Ready(p)) => p,
+        Ok(PrepareOutcome::CompileFailed(outcome)) => {
+            if INTERRUPTED.load(Ordering::SeqCst) {
+                return ExitCode::from((128 + SIGINT) as u8);
+            }
+            print_json(&build_failure_payload(&outcome));
+            return ExitCode::FAILURE;
+        }
+        Ok(PrepareOutcome::BinError(err)) => {
+            eprintln!("{}", err.format_message("--bin"));
+            return ExitCode::FAILURE;
+        }
+        Err(err) => return report_run_error(err),
+    };
+    if INTERRUPTED.load(Ordering::SeqCst) {
+        return ExitCode::from((128 + SIGINT) as u8);
+    }
+    let mut cmd = command_for_prepared(tc, &prepared, &opts.args);
+    let mut child = match cmd
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Falha ao executar programa: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut watchdog = spawn_watchdog(child.id(), work, false);
+    let status = wait_interactive(&mut child);
+    dismiss_watchdog(&mut watchdog);
+    match status {
+        Some(s) => exit_code_from_status(s),
+        None => ExitCode::from((128 + SIGINT) as u8),
+    }
+}
+
+fn wait_interactive(child: &mut Child) -> Option<ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if INTERRUPTED.load(Ordering::SeqCst) {
+                    return terminate_on_sigint(child);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn terminate_on_sigint(child: &mut Child) -> Option<ExitStatus> {
+    if let Ok(Some(status)) = child.try_wait() {
+        return Some(status);
+    }
+    unsafe {
+        kill(child.id() as i32, SIGINT);
+    }
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(10));
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+fn exit_code_from_status(status: ExitStatus) -> ExitCode {
+    if let Some(code) = status.code() {
+        return ExitCode::from((code & 0xff) as u8);
+    }
+    if let Some(sig) = status.signal() {
+        return ExitCode::from(((128 + sig) & 0xff) as u8);
+    }
     ExitCode::FAILURE
 }
 
@@ -976,7 +1455,6 @@ mod tests {
 
     #[test]
     fn outcome_from_output_cobre_falha_nao_reconhecida_com_diagnostico_generico() {
-        use std::os::unix::process::ExitStatusExt;
         let tc = Toolchain {
             root: PathBuf::from("/opt/toolchain"),
             zig: PathBuf::from("/opt/toolchain/zig-0.17.1/zig"),
@@ -984,9 +1462,9 @@ mod tests {
         };
         let zr = ZigRun {
             status: Some(ExitStatus::from_raw(1 << 8)),
-            stdout: String::new(),
             stderr: "saida desconhecida sem formato de erro nem de teste\n".into(),
             timed_out: false,
+            output_limit: false,
         };
         let out = outcome_from_output(
             zr,
@@ -999,9 +1477,84 @@ mod tests {
             true,
         );
         assert!(!out.success);
+        assert!(!out.diagnostics_parsed);
         assert_eq!(out.diagnostics.len(), 1);
         assert_eq!(out.diagnostics[0].file, "/proj/t.zig");
         assert!(out.diagnostics[0].message.contains("zig saiu com"));
+    }
+
+    #[test]
+    fn read_stream_bounded_mantem_pequenos_e_corta_pontas_em_utf8() {
+        let dir = std::env::temp_dir().join(format!("anvil-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Exatamente 32 KiB: sem corte.
+        let exact = dir.join("exact.txt");
+        let exact_data = "a".repeat(MAX_STREAM_BYTES);
+        std::fs::write(&exact, &exact_data).unwrap();
+        assert_eq!(read_stream_bounded(&exact), exact_data);
+
+        // Acima de 32 KiB com caractere UTF-8 de 2 bytes ('é') cruzando as
+        // fronteiras de 24 KiB e len - 8 KiB: sem U+FFFD, contagem exata.
+        let utf8 = dir.join("utf8.txt");
+        let mut bytes = vec![b'x'; STREAM_HEAD_BYTES - 1];
+        bytes.extend_from_slice("é".as_bytes());
+        bytes.extend(std::iter::repeat(b'm').take(20_000));
+        bytes.extend_from_slice("é".as_bytes());
+        bytes.extend(std::iter::repeat(b'z').take(STREAM_TAIL_BYTES - 1));
+        let total = bytes.len();
+        std::fs::write(&utf8, &bytes).unwrap();
+
+        let out = read_stream_bounded(&utf8);
+        assert!(!out.contains('\u{FFFD}'), "não deveria corromper UTF-8");
+        assert!(out.starts_with("xxxx"));
+        assert!(out.ends_with("zzzz"));
+        // 1 byte cortado do 'é' na ponta inicial + 1 byte cortado na final.
+        let expected_omitted = total - (STREAM_HEAD_BYTES - 1) - (STREAM_TAIL_BYTES - 1);
+        let marker = format!("[... {expected_omitted} bytes omitidos ...]");
+        assert!(out.contains(&marker), "marker esperado {marker} em:\n{}", &out[STREAM_HEAD_BYTES - 10..STREAM_HEAD_BYTES + 80]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signal_name_mapeia_comuns_e_numero_para_outros() {
+        assert_eq!(signal_name(6), "SIGABRT");
+        assert_eq!(signal_name(11), "SIGSEGV");
+        assert_eq!(signal_name(4), "SIGILL");
+        assert_eq!(signal_name(8), "SIGFPE");
+        assert_eq!(signal_name(7), "SIGBUS");
+        assert_eq!(signal_name(9), "SIGKILL");
+        assert_eq!(signal_name(15), "SIGTERM");
+        assert_eq!(signal_name(13), "SIGPIPE");
+        assert_eq!(signal_name(10), "10");
+        assert_eq!(signal_name(2), "2");
+    }
+
+    #[test]
+    fn select_executable_cobre_zero_um_varios_e_inexistente() {
+        let none: Vec<String> = vec![];
+        let one = vec!["app".to_string()];
+        let two = vec!["a".to_string(), "b".to_string()];
+
+        assert_eq!(select_executable(&none, None), Ok(None));
+        assert_eq!(
+            select_executable(&none, Some("x")),
+            Err(BinError::NotFound { requested: "x".into(), available: vec![] })
+        );
+        assert_eq!(select_executable(&one, None), Ok(Some("app".into())));
+        assert_eq!(select_executable(&one, Some("app")), Ok(Some("app".into())));
+        assert_eq!(
+            select_executable(&one, Some("x")),
+            Err(BinError::NotFound { requested: "x".into(), available: one.clone() })
+        );
+        assert_eq!(select_executable(&two, None), Err(BinError::Ambiguous(two.clone())));
+        assert_eq!(select_executable(&two, Some("b")), Ok(Some("b".into())));
+        assert_eq!(
+            select_executable(&two, Some("c")),
+            Err(BinError::NotFound { requested: "c".into(), available: two })
+        );
     }
 
     #[test]

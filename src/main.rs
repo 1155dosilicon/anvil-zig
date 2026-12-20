@@ -27,6 +27,8 @@ fn usage() {
     eprintln!("                       Compila (build-exe solto, ou zig build em projeto) e mostra JSON");
     eprintln!("  test <arquivo.zig|pasta|build.zig> [--single] [--timeout-ms N]");
     eprintln!("                       Roda os testes (zig test solto, ou zig build test em projeto)");
+    eprintln!("  run <arquivo.zig|pasta> [--single] [--bin NOME] [-- argumentos]");
+    eprintln!("                       Compila e executa no terminal herdando stdin/stdout/stderr");
     eprintln!("  search <nome>        Procura declarações pub pelo nome exato na biblioteca padrão");
     eprintln!("  members <tipo> [--grep <termo>]");
     eprintln!("                       Lista campos, funções e tipos de um tipo/namespace da std via ZLS");
@@ -83,6 +85,51 @@ fn parse_build_args(args: &[String]) -> Result<(String, runner::Options), String
             timeout: timeout_ms.map(std::time::Duration::from_millis),
         },
     ))
+}
+
+/// Interpreta os argumentos de `run`: `<alvo>`, `--single`, `--bin NOME` e
+/// argumentos do programa após `--`.
+fn parse_run_args(args: &[String]) -> Result<(String, runner::CliRunOptions), String> {
+    let (head, prog_args) = match args.iter().position(|a| a == "--") {
+        Some(pos) => (&args[..pos], args[pos + 1..].to_vec()),
+        None => (args, Vec::new()),
+    };
+    let mut path: Option<String> = None;
+    let mut single = false;
+    let mut bin: Option<String> = None;
+    let mut i = 0;
+    while i < head.len() {
+        match head[i].as_str() {
+            "--single" => {
+                single = true;
+                i += 1;
+            }
+            "--bin" => {
+                let val = head
+                    .get(i + 1)
+                    .ok_or_else(|| "Falta o nome de --bin.".to_string())?;
+                bin = Some(val.clone());
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("Opção desconhecida: {other}"));
+            }
+            other => {
+                if path.is_some() {
+                    return Err(
+                        "Esperava apenas um caminho (use -- antes dos argumentos do programa)."
+                            .to_string(),
+                    );
+                }
+                path = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let path = path.ok_or_else(|| {
+        "Falta o caminho (arquivo .zig, pasta do projeto ou build.zig).".to_string()
+    })?;
+    Ok((path, runner::CliRunOptions { single, bin, args: prog_args }))
 }
 
 /// Interpreta os argumentos de `members`: `<tipo>` e a opção opcional `--grep <termo>`.
@@ -144,6 +191,14 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("run") => match parse_run_args(&args[1..]) {
+            Ok((path, opts)) => runner::run_cli(&path, opts),
+            Err(msg) => {
+                eprintln!("{msg}");
+                usage();
+                ExitCode::from(2)
+            }
+        },
         Some("search") => {
             if args.len() != 2 {
                 eprintln!("Uso: anvil-zig search <nome>");
@@ -216,5 +271,35 @@ fn main() -> ExitCode {
             usage();
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_run_args_separa_opcoes_e_argumentos_apos_traco_duplo() {
+        let (path, opts) = parse_run_args(&s(&["proj", "--bin", "app", "--", "--help", "--single"])).unwrap();
+        assert_eq!(path, "proj");
+        assert!(!opts.single);
+        assert_eq!(opts.bin.as_deref(), Some("app"));
+        assert_eq!(opts.args, s(&["--help", "--single"]));
+
+        let (path, opts) = parse_run_args(&s(&["--single", "a.zig"])).unwrap();
+        assert_eq!(path, "a.zig");
+        assert!(opts.single);
+        assert!(opts.bin.is_none());
+        assert!(opts.args.is_empty());
+
+        assert!(parse_run_args(&s(&[])).is_err());
+        assert!(parse_run_args(&s(&["a.zig", "--bin"])).is_err());
+        assert!(parse_run_args(&s(&["a.zig", "--bin", "--", "x"])).is_err());
+        assert!(parse_run_args(&s(&["a.zig", "--bogus"])).is_err());
+        assert!(parse_run_args(&s(&["a.zig", "b.zig"])).is_err());
     }
 }

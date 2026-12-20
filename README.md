@@ -85,6 +85,7 @@ anvil-zig <comando>
 | `doctor` | Verifica a toolchain e mostra versão e caminho do Zig e do ZLS. |
 | `build <alvo> [--single] [--timeout-ms N]` | Compila. `<alvo>` é um `.zig`, um `build.zig` ou a pasta de um projeto: havendo `build.zig` na pasta ou acima, usa `zig build`; senão `zig build-exe`. |
 | `test <alvo> [--single] [--timeout-ms N]` | Testa. Com projeto usa `zig build test`; senão `zig test`. |
+| `run <alvo> [--single] [--bin NOME] [-- argumentos]` | Compila e executa no terminal herdando stdin/stdout/stderr, sem limite de tempo nem de saída. |
 | `search <nome>` | Procura declarações `pub` pelo nome exato na biblioteca padrão (`lib/std`). Nome extinto devolve a ficha de migração correspondente; sem ficha, sugere nomes parecidos. Nomes qualificados (com ponto) saem com 2 sugerindo `members`. |
 | `members <tipo> [--grep <termo>]` | Lista campos, funções e tipos/constantes de um tipo ou namespace da `std` (ex.: `std.process.Init`, `std.Io.Dir`, `std.ArrayList(u8)`) via autocompletar do ZLS em documento em memória. |
 | `scan <arquivo.zig \| pasta>` | Varre código Zig sem compilar e lista de uma vez APIs removidas (via ZLS) e sintaxes antigas (padrões simbólicos), com as fichas de migração correspondentes. |
@@ -123,8 +124,18 @@ artefato é deixado ao lado dos fontes.
   vaza gera dois diagnósticos.
   `--timeout-ms N` limita a compilação/teste (faixa 1–600000; padrão adaptativo:
   120000 com o cache pronto, 600000 na primeira vez); ao estourar, a árvore de
-  processos é morta e um diagnóstico com "tempo limite" é emitido (exit 1). O
-  progresso do Zig vai para stderr.
+  processos é morta e um diagnóstico com "tempo limite" é emitido (exit 1). Se
+  stdout + stderr da compilação/teste passarem de 16 MiB em disco, a árvore
+  também é encerrada com diagnóstico de limite de saída. O progresso do Zig vai
+  para stderr.
+- `run`: compila (reaproveitando o mesmo fluxo de projeto/escolha de executável
+  do `zig_run`) e executa o programa no terminal herdando stdin, stdout e
+  stderr, sem limite de tempo nem de saída. Argumentos do programa vão após
+  `--`; `--single` força arquivo solto e `--bin NOME` escolhe o executável em
+  projetos com vários binários em `<prefixo>/bin`. Sai com o código de saída do
+  programa (ou `128 + sinal` se morrer por sinal). Se não compilar, imprime em
+  stdout o mesmo JSON do `build` e sai com 1. Ctrl+C encerra os dois processos
+  e remove a pasta temporária.
 - `search`: stdout é `{"matches": [{"file", "line", "signature", "doc"}],
   "truncated", "cards", "suggestions"}` — até 50 ocorrências; `doc` é o
   comentário `///` acima da declaração ou `null`. Quando o nome é uma API
@@ -188,9 +199,10 @@ Códigos de saída:
 | Código | Significado |
 |---|---|
 | 0 | Sucesso. |
-| 1 | Falha de compilação/teste/formatação, achados em `scan`, tipo inexistente em `members`, erro de I/O ou falha do `update` (rede, índice, sha256). |
+| 1 | Falha de compilação/teste/formatação, achados em `scan`, tipo inexistente em `members`, erro de escolha de `--bin` em `run`, erro de I/O ou falha do `update` (rede, índice, sha256). |
 | 2 | Uso incorreto (argumentos faltando/sobrando, arquivo inexistente, comando desconhecido). |
 | 37 | Toolchain não encontrada. |
+| N / 128+S | Em `run`, código de saída do programa executado (`128 + sinal` se morto por sinal). |
 
 ## Servidor MCP
 
@@ -203,8 +215,10 @@ protocolo. Suporta `initialize` (versão `2024-11-05`), `ping`, `tools/list`
 e `tools/call`. O `initialize` devolve um campo `instructions` com um guia
 curto (≤ 2500 caracteres) das mudanças de API e do fluxo de migração para
 código antigo (`zig_scan` primeiro → aplicar as fichas → `zig_build`). O
-stdin fechado (EOF) encerra o servidor. Erros de ferramenta viram
-`isError: true` no resultado; o servidor continua rodando.
+stdin fechado (EOF) encerra o servidor. Erros de ferramenta viram `isError: true` no resultado; o servidor continua
+rodando. Em todas as ferramentas, qualquer parâmetro fora do `inputSchema` é
+rejeitado com erro JSON-RPC `-32602` indicando qual parâmetro foi enviado e
+quais a ferramenta aceita.
 
 Exemplo de configuração em um cliente MCP:
 
@@ -228,7 +242,7 @@ Exemplo de configuração em um cliente MCP:
 | `zig_build` | `file`, `single`, `timeout_ms` (opcionais) | Diagnósticos como JSON; no modo projeto `{"project", "diagnostics"}` (mais `cards` quando a falha casa uma API que mudou). `single: true` força arquivo solto; `timeout_ms` (1–600000) tem padrão adaptativo: 120000 com cache pronto, 600000 na primeira vez. |
 | `zig_test` | `file`, `single`, `timeout_ms` (opcionais) | Como `zig_build`, incluindo falhas de teste como diagnósticos. |
 | `zig_fmt` | `file` | `{"changed", "diagnostics"}`; formata no lugar. |
-| `zig_run` | `file`, `timeout_ms`, `single` (opcionais) | `{"exit_code", "timed_out", "stdout", "stderr", "diagnostics"}`; no modo projeto acrescenta `"project"`. |
+| `zig_run` | `file`, `args`, `stdin`, `bin`, `single`, `timeout_ms` (opcionais) | `{"exit_code", "timed_out", "stdout", "stderr", "diagnostics"}`; acrescenta `"project"` e `"ran"` em projeto, `"signal"` quando morto por sinal, `"output_limit": true` se passar de 16 MiB em disco, e `"cards"` em falha de compilação que casa ficha. |
 | `zig_search` | `name` | `{"matches", "truncated", "cards", "suggestions"}` com declarações `pub` da `lib/std`; nome extinto traz a ficha, sem ficha traz sugestões. Nome qualificado (com ponto) devolve `isError` com a chamada pronta de `zig_members`. |
 | `zig_members` | `type`, `filter` (opcional) | Campos, funções e tipos/constantes de um tipo/namespace da `std` em texto puro compacto via ZLS; com `filter` deixando até 5 membros, mostra a documentação inteira. Tipo inexistente devolve `isError` com prefixo válido, até 5 nomes parecidos e ficha de migração. |
 | `zig_scan` | `file` | Varre um `.zig` ou pasta sem compilar e devolve JSON compacto `{"files", "findings", "cards", "truncated"}` (teto de 200 achados; até 3 sugestões sem ficha). Achados não marcam `isError`. |
@@ -239,18 +253,36 @@ Exemplo de configuração em um cliente MCP:
 
 Detalhes do `zig_run`:
 
-- Compila e executa o alvo, capturando stdout/stderr. Aceita `.zig`,
-  `build.zig` ou a pasta do projeto; no modo projeto usa `zig build run` e
-  acrescenta `"project"` ao JSON. `single: true` força arquivo solto.
+- Compila e executa o alvo, capturando stdout/stderr, com `args` (lista de
+  textos) e `stdin` (texto enviado via arquivo na pasta temporária, sem risco
+  de deadlock em pipe; sem ele, entrada vazia). Aceita `.zig`, `build.zig` ou
+  a pasta do projeto; `single: true` força arquivo solto.
+- No modo projeto, após `zig build --prefix`, inspeciona os executáveis em
+  `<prefixo>/bin`:
+  - um só: roda direto na pasta do projeto com `"ran": "bin/<nome>"`;
+  - vários: exige `"bin"` (sem ele, ou com nome inexistente, devolve `isError`
+    listando os executáveis disponíveis);
+  - nenhum: cai para `zig build run` com `args` após `--` e `stdin`, e
+    `"ran": "zig build run"`.
 - `timeout_ms` vale para a **execução do programa**, não para a compilação
   (que usa o padrão adaptativo: 120000 ms com cache pronto, 600000 ms na
   primeira vez). Padrão: **7300 ms**; intervalo aceito: 1 a 300000 ms.
-- Ao estourar o prazo, a **árvore inteira** de processos é morta (o binário
-  de teste é neto do `zig build`) e `timed_out` é `true`.
-- Se a compilação falhar, `exit_code` é `null` e `diagnostics` traz os
-  erros de compilação. No modo projeto, o código de saída real do programa
-  é extraído de `error: process exited with code N`.
-- `isError` marca erro de compilação, `exit_code != 0` ou tempo limite.
+- Ao estourar o prazo, a **árvore inteira** de processos é morta e `timed_out`
+  é `true`. Se `stdout + stderr` passarem de **16 MiB** em disco, a árvore
+  também é morta e o JSON inclui `"output_limit": true` (o campo só aparece
+  quando `true`; o teto de 16 MiB vale também para `zig build`/`zig test`).
+- Na resposta do `zig_run`, cada fluxo (`stdout` e `stderr`) traz no máximo
+  **32 KiB**: os primeiros 24 KiB e os últimos 8 KiB cortados em fronteira de
+  caractere UTF-8, com `[... N bytes omitidos ...]` no meio, lendo só as
+  pontas do arquivo em disco.
+- Quando o programa morre por sinal (ex.: pânico = `SIGABRT`), `exit_code` é
+  `null` e o JSON inclui `"signal"` (`SIGABRT`, `SIGSEGV`, `SIGILL`, `SIGFPE`,
+  `SIGBUS`, `SIGKILL`, `SIGTERM`, `SIGPIPE`, ou o número para outros sinais).
+- Se a compilação falhar, `exit_code` é `null`, `diagnostics` traz os erros,
+  `cards` aparece quando casar uma ficha de migração e `stderr` fica vazio
+  quando os diagnósticos já foram entendidos.
+- `isError` marca erro de compilação, erro de seleção de `bin`,
+  `exit_code != 0`, morte por sinal, tempo limite ou limite de saída.
 
 Detalhes do `zig_langref`:
 
