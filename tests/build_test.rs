@@ -897,3 +897,48 @@ fn erro_acusado_dentro_da_std_aponta_para_o_usuario() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Sem libc o erro diz como pedi-la; com `--libc` o arquivo solto compila,
+/// testa e roda. Em projeto a opção é recusada e a dica é a do build.zig.
+#[test]
+fn opcao_libc_vale_so_para_arquivo_solto() {
+    if !toolchain_available() {
+        return;
+    }
+    let fonte = r#"const std = @import("std");
+extern "c" fn puts(s: [*:0]const u8) c_int;
+pub fn main() !void {
+    const p = try std.heap.c_allocator.alloc(u8, 3);
+    defer std.heap.c_allocator.free(p);
+    _ = puts("oi da libc");
+}
+test "c" {
+    std.heap.c_allocator.free(try std.heap.c_allocator.alloc(u8, 3));
+}
+"#;
+    let dir = make_project("libc", fonte);
+    let main = dir.join("src/main.zig");
+    let main = main.to_str().unwrap();
+    let rodar = |args: &[&str], code: i32| {
+        let out = run_bin(args, &toolchain_home());
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        out
+    };
+    let dica = |v: &serde_json::Value| v[0]["detail"].as_str().unwrap_or_default().to_string();
+
+    let sem = stdout_json(&rodar(&["build", main, "--single"], 1));
+    assert!(dica(&sem).contains("--libc"), "{sem}");
+    let projeto = stdout_json(&rodar(&["build", dir.to_str().unwrap()], 1));
+    assert!(dica(&projeto["diagnostics"]).contains(".link_libc = true"), "{projeto}");
+
+    rodar(&["build", main, "--single", "--libc"], 0);
+    rodar(&["test", main, "--single", "--libc"], 0);
+    let out = rodar(&["run", main, "--single", "--libc"], 0);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "oi da libc\n");
+
+    for alvo in [main, dir.to_str().unwrap()] {
+        let out = rodar(&["build", alvo, "--libc"], 2);
+        assert!(String::from_utf8_lossy(&out.stderr).contains(".link_libc = true"));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

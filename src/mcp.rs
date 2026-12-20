@@ -57,6 +57,10 @@ fn tool_definitions() -> Value {
                 "type": "boolean",
                 "description": "true força compilar o arquivo solto (build-exe/test) mesmo dentro de um projeto."
             },
+            "libc": {
+                "type": "boolean",
+                "description": "true liga o arquivo solto com a libc (-lc), para std.heap.c_allocator ou extern \"c\". Em projeto é erro: use .link_libc = true no build.zig."
+            },
             "timeout_ms": {
                 "type": "integer",
                 "minimum": 1,
@@ -120,6 +124,10 @@ fn tool_definitions() -> Value {
                     "single": {
                         "type": "boolean",
                         "description": "true força compilar e rodar o arquivo solto mesmo dentro de um projeto."
+                    },
+                    "libc": {
+                        "type": "boolean",
+                        "description": "true liga o arquivo solto com a libc (-lc), para std.heap.c_allocator ou extern \"c\". Em projeto é erro: use .link_libc = true no build.zig."
                     },
                     "timeout_ms": {
                         "type": "integer",
@@ -347,8 +355,8 @@ pub const INSTRUCTIONS: &str = concat!(
     "Ferramentas:\n",
     "- zig_scan('file'): varre .zig/pasta SEM compilar e lista APIs removidas e sintaxes antigas com 'cards'.\n",
     "- zig_members('type','filter'?): campos/funções de tipo/namespace da std (ex.: std.process.Init, std.Io.Dir, std.ArrayList(u8)).\n",
-    "- zig_build/zig_test('file','single'?,'timeout_ms'? máx 600000): .zig/build.zig/pasta; em projeto {'project','diagnostics'} (+'cards'); 'warning' = deu certo sem compilar ou testar nada; 'single':true força solto.\n",
-    "- zig_run('file','args'?,'stdin'?,'bin'?,'single'?,'timeout_ms'? 7300): roda .zig/projeto; saída até 32 KiB/fluxo; 'cards' se falhar.\n",
+    "- zig_build/zig_test('file','single'?,'timeout_ms'? máx 600000): .zig/build.zig/pasta; em projeto {'project','diagnostics'} (+'cards'); 'warning' = deu certo sem compilar ou testar nada; 'single':true força solto; 'libc':true liga a libc (só solto).\n",
+    "- zig_run('file','args'?,'stdin'?,'bin'?,'single'?,'libc'?,'timeout_ms'? 7300): roda .zig/projeto; saída até 32 KiB/fluxo; 'cards' se falhar.\n",
     "- zig_search('name') busca pub na lib/std. zig_cards('term'?) índice das fichas (ou até 8 inteiras com 'term'/id exato). zig_notes('term') notas 0.17.0-0.15.1. zig_langref('term') referência. zig_hover('file','line','column' base 1, col em bytes como nos diagnósticos do Zig) hover ZLS. zig_fmt formata no lugar. zig_doctor confere toolchain.\n\n",
     "Cache: $XDG_CACHE_HOME/anvil-zig (ou ANVIL_ZIG_CACHE_DIR); nada no projeto. Compilação: 120s/600s (1ª vez). Usa maior zig/zls (ANVIL_ZIG_VERSION fixa).",
 );
@@ -469,13 +477,13 @@ fn timeout_ms_arg(args: &Value, default: u64, max: u64) -> Result<u64, String> {
     Ok(timeout_ms_opt(args, max)?.unwrap_or(default))
 }
 
-/// Valida `single` (opcional): booleano que força o modo arquivo solto.
-fn single_arg(args: &Value) -> Result<bool, String> {
-    match args.get("single") {
+/// Valida um booleano opcional (`single`, `libc`); ausente vale `false`.
+fn bool_arg(args: &Value, name: &str) -> Result<bool, String> {
+    match args.get(name) {
         None => Ok(false),
         Some(v) => v
             .as_bool()
-            .ok_or_else(|| "Parâmetro 'single' deve ser booleano.".to_string()),
+            .ok_or_else(|| format!("Parâmetro '{name}' deve ser booleano.")),
     }
 }
 
@@ -542,12 +550,11 @@ fn attach_compile_outcome(payload: &mut Value, outcome: &runner::RunOutcome) {
 /// No modo projeto o JSON é sempre um objeto com `project` (pasta absoluta)
 /// e `diagnostics`; quando a falha casa uma ficha, traz também `cards`.
 /// No modo arquivo solto mantém o array (ou objeto com `cards`).
-fn run_tool(mode: Mode, file: &str, single: bool, timeout: Option<Duration>) -> Value {
+fn run_tool(mode: Mode, file: &str, opts: runner::Options) -> Value {
     let tc = Toolchain::from_env();
     if let Some(msg) = tc.missing_report() {
         return tool_result(msg, true);
     }
-    let opts = runner::Options { single, timeout };
     match runner::execute(mode, &tc, file, opts) {
         Ok(outcome) => {
             let mut obj = json!({});
@@ -778,14 +785,17 @@ fn call_tool(params: &Value) -> Result<Value, String> {
         "zig_build" | "zig_test" => {
             let mode = if name == "zig_build" { Mode::Build } else { Mode::Test };
             let file = file_arg(&args)?;
-            let single = single_arg(&args)?;
+            let single = bool_arg(&args, "single")?;
+            let libc = bool_arg(&args, "libc")?;
             let ms = timeout_ms_opt(&args, runner::MAX_BUILD_TIMEOUT_MS)?;
-            Ok(run_tool(mode, file, single, ms.map(Duration::from_millis)))
+            let opts = runner::Options { single, libc, timeout: ms.map(Duration::from_millis) };
+            Ok(run_tool(mode, file, opts))
         }
         "zig_fmt" => Ok(fmt_tool(file_arg(&args)?)),
         "zig_run" => {
             let file = file_arg(&args)?;
-            let single = single_arg(&args)?;
+            let single = bool_arg(&args, "single")?;
+            let libc = bool_arg(&args, "libc")?;
             let ms = timeout_ms_arg(&args, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)?;
             let bin = bin_arg(&args)?;
             let prog_args = args_arg(&args)?;
@@ -793,6 +803,7 @@ fn call_tool(params: &Value) -> Result<Value, String> {
             let opts = RunExeOptions {
                 timeout: Duration::from_millis(ms),
                 single,
+                libc,
                 bin,
                 args: &prog_args,
                 stdin,
@@ -1191,12 +1202,12 @@ mod tests {
     }
 
     #[test]
-    fn single_arg_defaults_false_and_validates_bool() {
-        assert!(!single_arg(&json!({})).unwrap());
-        assert!(single_arg(&json!({"single": true})).unwrap());
-        assert!(!single_arg(&json!({"single": false})).unwrap());
-        assert!(single_arg(&json!({"single": "sim"})).is_err());
-        assert!(single_arg(&json!({"single": 1})).is_err());
+    fn bool_arg_defaults_false_and_validates_bool() {
+        assert!(!bool_arg(&json!({}), "single").unwrap());
+        assert!(bool_arg(&json!({"single": true}), "single").unwrap());
+        assert!(!bool_arg(&json!({"single": false}), "single").unwrap());
+        assert!(bool_arg(&json!({"single": "sim"}), "single").is_err());
+        assert!(bool_arg(&json!({"single": 1}), "single").is_err());
     }
 
     #[test]

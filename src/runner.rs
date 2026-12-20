@@ -152,6 +152,8 @@ impl Mode {
 pub struct Options {
     /// `true` compila o arquivo solto mesmo dentro de um projeto.
     pub single: bool,
+    /// Liga o arquivo solto com a libc; em projeto é erro.
+    pub libc: bool,
     /// Limite da compilação informado pelo chamador. `None` = não informado:
     /// usa o padrão adaptativo (120000 ms com cache pronto, 600000 ms na
     /// primeira vez). `Some` vale sempre como foi passado.
@@ -160,7 +162,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { single: false, timeout: None }
+        Self { single: false, libc: false, timeout: None }
     }
 }
 
@@ -171,6 +173,8 @@ pub enum RunError {
     FileNotFound(String),
     /// O argumento é uma pasta, mas não tem `build.zig`.
     NotAProject(String),
+    /// Pediram libc para um projeto, onde quem decide é o build.zig.
+    LibcInProject,
     /// O argumento é uma pasta onde só um arquivo serve (`fmt`).
     IsDirectory(String),
     /// Falha de I/O (diretório temporário, spawn do Zig, etc.).
@@ -184,6 +188,11 @@ impl std::fmt::Display for RunError {
             RunError::NotAProject(arg) => write!(
                 f,
                 "A pasta {arg} não tem build.zig. Aponte para um arquivo .zig ou para a pasta do projeto."
+            ),
+            RunError::LibcInProject => write!(
+                f,
+                "A opção libc só vale para arquivo solto. Em projeto, use .link_libc = true no \
+                 b.createModule do build.zig; para compilar só este arquivo, junte a opção single."
             ),
             RunError::IsDirectory(arg) => {
                 write!(f, "{arg} é uma pasta; informe um arquivo .zig.")
@@ -334,6 +343,7 @@ impl BinError {
 pub struct RunExeOptions<'a> {
     pub timeout: Duration,
     pub single: bool,
+    pub libc: bool,
     pub bin: Option<&'a str>,
     pub args: &'a [String],
     pub stdin: Option<&'a str>,
@@ -342,6 +352,7 @@ pub struct RunExeOptions<'a> {
 /// Opções do comando `run` no CLI.
 pub struct CliRunOptions {
     pub single: bool,
+    pub libc: bool,
     pub bin: Option<String>,
     pub args: Vec<String>,
 }
@@ -364,18 +375,20 @@ static RUN_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Alvo resolvido: arquivo solto ou pasta de projeto.
 enum Target {
-    File(PathBuf),
+    /// `libc`: ligar com a libc (`-lc`).
+    File { path: PathBuf, libc: bool },
     Project(PathBuf),
 }
 
 /// Resolve o argumento em arquivo solto ou projeto. A pasta precisa conter
 /// `build.zig`; um arquivo dentro de projeto sobe até achá-lo, a menos que
-/// `single` force o modo solto.
-fn resolve_target(arg: &str, single: bool) -> Result<Target, RunError> {
+/// `single` force o modo solto. `libc` só vale para arquivo solto.
+fn resolve_target(arg: &str, single: bool, libc: bool) -> Result<Target, RunError> {
     let path =
         std::fs::canonicalize(arg).map_err(|_| RunError::FileNotFound(arg.to_string()))?;
     if path.is_dir() {
         return match project::find_project(&path) {
+            Some(_) if libc => Err(RunError::LibcInProject),
             Some(p) => Ok(Target::Project(p)),
             None => Err(RunError::NotAProject(arg.to_string())),
         };
@@ -385,10 +398,10 @@ fn resolve_target(arg: &str, single: bool) -> Result<Target, RunError> {
     }
     if !single {
         if let Some(p) = project::find_project(&path) {
-            return Ok(Target::Project(p));
+            return if libc { Err(RunError::LibcInProject) } else { Ok(Target::Project(p)) };
         }
     }
-    Ok(Target::File(path))
+    Ok(Target::File { path, libc })
 }
 
 /// Diretório temporário único para binário e saídas, para não deixar
@@ -955,6 +968,9 @@ fn outcome_from_output(
         );
         absolutize(&mut diags, base);
     }
+    for d in diags.iter_mut().filter(|d| d.detail.is_none() && needs_libc(&d.message)) {
+        d.detail = Some(if project.is_some() { LIBC_HINT_PROJECT } else { LIBC_HINT_FILE }.into());
+    }
     let diagnostics_parsed = !diags.is_empty();
     if diags.is_empty() {
         diags.push(Diagnostic {
@@ -995,11 +1011,21 @@ fn add_cache(cmd: &mut Command, local: &Path, global: &Path) {
 /// Executa o Zig sobre o alvo (arquivo solto ou projeto) e devolve os
 /// diagnósticos estruturados. Não imprime nada nem define código de saída.
 pub fn execute(mode: Mode, tc: &Toolchain, arg: &str, opts: Options) -> Result<RunOutcome, RunError> {
-    let target = resolve_target(arg, opts.single)?;
+    let target = resolve_target(arg, opts.single, opts.libc)?;
     let work = temp_workdir()?;
     let result = execute_inner(mode, tc, &target, &work, opts.timeout);
     let _ = std::fs::remove_dir_all(&work);
     result
+}
+
+const LIBC_HINT_FILE: &str = "falta a libc: use --libc (no MCP, libc: true)";
+const LIBC_HINT_PROJECT: &str =
+    "falta a libc: acrescente .link_libc = true ao b.createModule do build.zig";
+
+/// Erros do Zig que só dizem que a libc não foi pedida.
+fn needs_libc(message: &str) -> bool {
+    message.starts_with("dependency on libc must be explicitly specified")
+        || message == "C allocator is only available when linking against libc"
 }
 
 /// Por padrão o Zig esconde o fim do rastro de um erro, justamente onde está a
@@ -1023,7 +1049,7 @@ fn execute_inner(
         ready,
     ));
     let (mut cmd, base, fallback, project) = match target {
-        Target::File(file) => {
+        Target::File { path: file, libc } => {
             let base = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
             let mut cmd = Command::new(&tc.zig);
             cmd.arg(mode.zig_subcommand())
@@ -1032,6 +1058,9 @@ fn execute_inner(
                 // -femit-bin tem valor opcional: precisa da forma anexada com '='.
                 .arg(format!("-femit-bin={}", work.join("out").display()))
                 .current_dir(&base);
+            if *libc {
+                cmd.arg("-lc");
+            }
             add_cache(&mut cmd, &local, &global);
             (cmd, base, file.clone(), None)
         }
@@ -1075,7 +1104,7 @@ fn execute_inner(
 /// (`project`).
 fn target_kind(target: &Target) -> &'static str {
     match target {
-        Target::File(_) => "file",
+        Target::File { .. } => "file",
         Target::Project(_) => "project",
     }
 }
@@ -1212,7 +1241,7 @@ fn prepare_run(
     work: &Path,
     bin: Option<&str>,
 ) -> Result<PrepareOutcome, RunError> {
-    if matches!(target, Target::File(_)) && bin.is_some() {
+    if matches!(target, Target::File { .. }) && bin.is_some() {
         return Ok(PrepareOutcome::BinError(BinError::OnlyForProject));
     }
     let outcome = execute_inner(Mode::Build, tc, target, work, None)?;
@@ -1221,7 +1250,7 @@ fn prepare_run(
     }
     let out = work.join("out");
     match target {
-        Target::File(file) => {
+        Target::File { path: file, .. } => {
             let cwd = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
             Ok(PrepareOutcome::Ready(PreparedRun::Binary {
                 bin: out,
@@ -1287,7 +1316,7 @@ pub fn run_exe(
     arg: &str,
     opts: RunExeOptions<'_>,
 ) -> Result<RunExeOutcome, RunError> {
-    let target = resolve_target(arg, opts.single)?;
+    let target = resolve_target(arg, opts.single, opts.libc)?;
     let work = temp_workdir()?;
     let result = run_exe_inner(tc, &target, &work, &opts);
     let _ = std::fs::remove_dir_all(&work);
@@ -1334,7 +1363,7 @@ fn run_exe_inner(
 fn report_run_error(err: RunError) -> ExitCode {
     eprintln!("{err}");
     match err {
-        RunError::FileNotFound(_) | RunError::NotAProject(_) | RunError::IsDirectory(_) => ExitCode::from(2),
+        RunError::FileNotFound(_) | RunError::NotAProject(_) | RunError::LibcInProject | RunError::IsDirectory(_) => ExitCode::from(2),
         RunError::Io(_) => ExitCode::FAILURE,
     }
 }
@@ -1430,7 +1459,7 @@ pub fn run_cli(arg: &str, opts: CliRunOptions) -> ExitCode {
         Ok(tc) => tc,
         Err(code) => return code,
     };
-    let target = match resolve_target(arg, opts.single) {
+    let target = match resolve_target(arg, opts.single, opts.libc) {
         Ok(t) => t,
         Err(err) => return report_run_error(err),
     };

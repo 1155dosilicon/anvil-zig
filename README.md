@@ -84,9 +84,9 @@ anvil-zig <comando>
 |---|---|
 | `help`, `--help`, `--version` | Mostra a ajuda ou a versão no stdout e sai com 0. |
 | `doctor` | Verifica a toolchain e mostra versão e caminho do Zig e do ZLS. |
-| `build <alvo> [--single] [--timeout-ms N]` | Compila. `<alvo>` é um `.zig`, um `build.zig` ou a pasta de um projeto: havendo `build.zig` na pasta ou acima, usa `zig build`; senão `zig build-exe`. |
-| `test <alvo> [--single] [--timeout-ms N]` | Testa. Com projeto usa `zig build test`; senão `zig test`. |
-| `run <alvo> [--single] [--bin NOME] [-- argumentos]` | Compila e executa no terminal herdando stdin/stdout/stderr, sem limite de tempo nem de saída. |
+| `build <alvo> [--single] [--libc] [--timeout-ms N]` | Compila. `<alvo>` é um `.zig`, um `build.zig` ou a pasta de um projeto: havendo `build.zig` na pasta ou acima, usa `zig build`; senão `zig build-exe`. `--libc` liga um arquivo solto com a libc (para `std.heap.c_allocator` ou `extern "c"`); em projeto é erro (sai com 2), pois lá vale `.link_libc = true` no `build.zig`. |
+| `test <alvo> [--single] [--libc] [--timeout-ms N]` | Testa. Com projeto usa `zig build test`; senão `zig test`. |
+| `run <alvo> [--single] [--libc] [--bin NOME] [-- argumentos]` | Compila e executa no terminal herdando stdin/stdout/stderr, sem limite de tempo nem de saída. |
 | `search <nome>` | Procura declarações `pub` pelo nome exato na biblioteca padrão (`lib/std`). Nome extinto devolve a ficha de migração correspondente; sem ficha, sugere nomes parecidos. Nomes qualificados (com ponto) saem com 2 sugerindo `members`. |
 | `members <tipo> [--grep <termo>]` | Lista campos, funções e tipos/constantes de um tipo ou namespace da `std` (ex.: `std.process.Init`, `std.Io.Dir`, `std.ArrayList(u8)`) via autocompletar do ZLS em documento em memória. |
 | `scan <arquivo.zig \| pasta>` | Varre código Zig sem compilar e lista de uma vez APIs removidas (via ZLS) e sintaxes antigas (padrões simbólicos), com as fichas de migração correspondentes. |
@@ -283,10 +283,10 @@ Exemplo de configuração em um cliente MCP:
 | Ferramenta | Parâmetros | Resultado |
 |---|---|---|
 | `zig_doctor` | — | Relatório da toolchain (versões e caminhos). |
-| `zig_build` | `file`, `single`, `timeout_ms` (opcionais) | Diagnósticos como JSON; no modo projeto `{"project", "diagnostics"}` (mais `cards` quando a falha casa uma API que mudou). `single: true` força arquivo solto; `timeout_ms` (1–600000) tem padrão adaptativo: 120000 com cache pronto, 600000 na primeira vez. |
-| `zig_test` | `file`, `single`, `timeout_ms` (opcionais) | Como `zig_build`, incluindo falhas de teste como diagnósticos. |
+| `zig_build` | `file`, `single`, `libc`, `timeout_ms` (opcionais) | Diagnósticos como JSON; no modo projeto `{"project", "diagnostics"}` (mais `cards` quando a falha casa uma API que mudou). `single: true` força arquivo solto; `libc: true` liga o arquivo solto com a libc; `timeout_ms` (1–600000) tem padrão adaptativo: 120000 com cache pronto, 600000 na primeira vez. |
+| `zig_test` | `file`, `single`, `libc`, `timeout_ms` (opcionais) | Como `zig_build`, incluindo falhas de teste como diagnósticos. |
 | `zig_fmt` | `file` | `{"changed", "diagnostics"}`; formata no lugar. |
-| `zig_run` | `file`, `args`, `stdin`, `bin`, `single`, `timeout_ms` (opcionais) | `{"exit_code", "timed_out", "stdout", "stderr", "diagnostics"}`; acrescenta `"project"` e `"ran"` em projeto, `"signal"` quando morto por sinal, `"output_limit": true` se passar de 16 MiB em disco, e `"cards"` em falha de compilação que casa ficha. |
+| `zig_run` | `file`, `args`, `stdin`, `bin`, `single`, `libc`, `timeout_ms` (opcionais) | `{"exit_code", "timed_out", "stdout", "stderr", "diagnostics"}`; acrescenta `"project"` e `"ran"` em projeto, `"signal"` quando morto por sinal, `"output_limit": true` se passar de 16 MiB em disco, e `"cards"` em falha de compilação que casa ficha. |
 | `zig_search` | `name` | `{"matches", "truncated", "cards", "suggestions"}` com declarações `pub` da `lib/std`; nome extinto traz a ficha, sem ficha traz sugestões. Nome qualificado (com ponto) devolve `isError` com a chamada pronta de `zig_members`. |
 | `zig_members` | `type`, `filter` (opcional) | Campos, funções e tipos/constantes de um tipo/namespace da `std` em texto puro compacto via ZLS (linhas até 200 chars; acima de 12000 encurta por etapas: tira comentários, deixa assinatura só em campos e funções de uso comum e, por último, só os nomes por seção); com `filter` deixando até 5 membros, mostra assinatura e documentação inteiras. Tipo inexistente devolve `isError` com prefixo válido, até 5 nomes parecidos e ficha de migração. |
 | `zig_scan` | `file` | Varre um `.zig` ou pasta sem compilar e devolve JSON compacto `{"files", "findings", "cards", "truncated"}` (teto de 200 achados; até 3 sugestões sem ficha). Acusa também métodos antigos em valores (`file.readAll(...)`): pelo tipo de quem chama ou, sem ele, só nomes inconfundíveis que o projeto não define. Achados não marcam `isError`. |

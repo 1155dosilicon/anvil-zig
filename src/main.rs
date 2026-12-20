@@ -56,11 +56,11 @@ Uso: anvil-zig <comando>
 Comandos:
   help, --version    Mostra esta ajuda ou a versão do anvil-zig
   doctor             Verifica a toolchain e mostra versão e caminho do Zig e do ZLS
-  build <arquivo.zig|pasta|build.zig> [--single] [--timeout-ms N]
+  build <arquivo.zig|pasta|build.zig> [--single] [--libc] [--timeout-ms N]
                        Compila (build-exe solto, ou zig build em projeto) e mostra JSON
-  test <arquivo.zig|pasta|build.zig> [--single] [--timeout-ms N]
+  test <arquivo.zig|pasta|build.zig> [--single] [--libc] [--timeout-ms N]
                        Roda os testes (zig test solto, ou zig build test em projeto)
-  run <arquivo.zig|pasta> [--single] [--bin NOME] [-- argumentos]
+  run <arquivo.zig|pasta> [--single] [--libc] [--bin NOME] [-- argumentos]
                        Compila e executa no terminal herdando stdin/stdout/stderr
   search <nome>        Procura declarações pub pelo nome exato na biblioteca padrão
   members <tipo> [--grep <termo>]
@@ -83,16 +83,21 @@ fn usage() {
 }
 
 /// Interpreta os argumentos de build/test: um caminho (arquivo, pasta ou
-/// build.zig) e as flags opcionais --single e --timeout-ms N (1..=600000).
+/// build.zig) e as flags opcionais --single, --libc e --timeout-ms N (1..=600000).
 fn parse_build_args(args: &[String]) -> Result<(String, runner::Options), String> {
     let mut path: Option<String> = None;
     let mut single = false;
+    let mut libc = false;
     let mut timeout_ms: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--single" => {
                 single = true;
+                i += 1;
+            }
+            "--libc" => {
+                libc = true;
                 i += 1;
             }
             "--timeout-ms" => {
@@ -119,12 +124,13 @@ fn parse_build_args(args: &[String]) -> Result<(String, runner::Options), String
         path,
         runner::Options {
             single,
+            libc,
             timeout: timeout_ms.map(std::time::Duration::from_millis),
         },
     ))
 }
 
-/// Interpreta os argumentos de `run`: `<alvo>`, `--single`, `--bin NOME` e
+/// Interpreta os argumentos de `run`: `<alvo>`, `--single`, `--libc`, `--bin NOME` e
 /// argumentos do programa após `--`.
 fn parse_run_args(args: &[String]) -> Result<(String, runner::CliRunOptions), String> {
     let (head, prog_args) = match args.iter().position(|a| a == "--") {
@@ -133,12 +139,17 @@ fn parse_run_args(args: &[String]) -> Result<(String, runner::CliRunOptions), St
     };
     let mut path: Option<String> = None;
     let mut single = false;
+    let mut libc = false;
     let mut bin: Option<String> = None;
     let mut i = 0;
     while i < head.len() {
         match head[i].as_str() {
             "--single" => {
                 single = true;
+                i += 1;
+            }
+            "--libc" => {
+                libc = true;
                 i += 1;
             }
             "--bin" => {
@@ -166,7 +177,7 @@ fn parse_run_args(args: &[String]) -> Result<(String, runner::CliRunOptions), St
     let path = path.ok_or_else(|| {
         "Falta o caminho (arquivo .zig, pasta do projeto ou build.zig).".to_string()
     })?;
-    Ok((path, runner::CliRunOptions { single, bin, args: prog_args }))
+    Ok((path, runner::CliRunOptions { single, libc, bin, args: prog_args }))
 }
 
 /// Interpreta os argumentos de `members`: `<tipo>` e a opção opcional `--grep <termo>`.
@@ -363,7 +374,9 @@ mod tests {
 
         let (path, opts) = parse_run_args(&s(&["--single", "a.zig"])).unwrap();
         assert_eq!(path, "a.zig");
-        assert!(opts.single);
+        assert!(opts.single && !opts.libc);
+        assert!(parse_run_args(&s(&["a.zig", "--libc"])).unwrap().1.libc);
+        assert!(parse_build_args(&s(&["--libc", "a.zig"])).unwrap().1.libc);
         assert!(opts.bin.is_none());
         assert!(opts.args.is_empty());
 
