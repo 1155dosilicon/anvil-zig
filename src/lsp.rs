@@ -288,7 +288,7 @@ impl LspSession {
         )
     }
 
-    fn did_close(&mut self, uri: &str) -> Result<(), LspError> {
+    pub(crate) fn did_close(&mut self, uri: &str) -> Result<(), LspError> {
         self.notify("textDocument/didClose", json!({"textDocument": {"uri": uri}}))
     }
 
@@ -300,9 +300,28 @@ impl LspSession {
         line: u32,
         character: u32,
     ) -> Result<Vec<CompletionItem>, LspError> {
+        let uri = self.open_memory(text)?;
+        let items = self.complete_at(&uri, line, character)?;
+        let _ = self.did_close(&uri);
+        Ok(items)
+    }
+
+    /// Abre `text` como documento só em memória, na raiz da sessão, e devolve
+    /// o URI dele.
+    pub(crate) fn open_memory(&mut self, text: &str) -> Result<String, LspError> {
         self.doc_seq += 1;
         let uri = format!("{}/anvil-zig-mem-{}.zig", self.root_uri.trim_end_matches('/'), self.doc_seq);
         self.did_open(&uri, text)?;
+        Ok(uri)
+    }
+
+    /// Completions na posição LSP (base 0, UTF-16) de um documento aberto.
+    pub(crate) fn complete_at(
+        &mut self,
+        uri: &str,
+        line: u32,
+        character: u32,
+    ) -> Result<Vec<CompletionItem>, LspError> {
         let resp = self.request(
             "textDocument/completion",
             json!({
@@ -310,7 +329,6 @@ impl LspSession {
                 "position": { "line": line, "character": character },
             }),
         )?;
-        let _ = self.did_close(&uri);
         Ok(parse_completion_items(&resp["result"]))
     }
 

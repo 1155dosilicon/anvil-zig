@@ -1,7 +1,7 @@
 //! Varredura estática (`scan` e `zig_scan`): encontra APIs removidas e
 //! sintaxes antigas do Zig sem compilar (Camada 1 via ZLS + Camada 2 simbólica).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -380,6 +380,123 @@ fn scan_layer1(
     Ok(())
 }
 
+/// Tipos da std com métodos renomeados e um membro que só existe neles: é por
+/// ele que se reconhece o tipo de quem chama.
+const TYPE_MARKS: &[(&str, &str)] = &[
+    ("Io.File", "writeStreamingAll"),
+    ("Io.Dir", "createDirPath"),
+    ("Io.Reader", "takeDelimiter"),
+    ("Io.Writer", "splatByteAll"),
+    ("process.Child", "request_resource_usage_statistics"),
+];
+
+/// Métodos que não existem mais em lugar nenhum da std e cujo nome quase não
+/// deixa dúvida: acusados mesmo sem saber o tipo de quem chama.
+const UNMISTAKABLE_METHODS: &[&str] = &[
+    "readToEndAlloc", "readToEndAllocOptions", "preadAll", "pwriteAll", "getEndPos", "setEndPos",
+    "seekFromEnd", "makeDir", "makePath", "makeOpenPath", "realpathAlloc", "openIterableDir",
+    "readUntilDelimiterOrEof", "readUntilDelimiter", "readUntilDelimiterAlloc",
+    "readUntilDelimiterOrEofAlloc", "streamUntilDelimiter", "readByte", "readNoEof", "readAllAlloc",
+    "writeByteNTimes", "writeBytesNTimes", "spawnAndWait",
+];
+
+/// Nomes de `fn` do arquivo.
+fn fn_names<'a>(tokens: &'a [Tok<'a>]) -> impl Iterator<Item = &'a str> {
+    tokens.windows(2).filter_map(|w| (w[0].text == "fn" && w[1].kind == TokKind::Ident).then_some(w[1].text))
+}
+
+/// Nomes de `fn` definidos nos arquivos dados e nos que eles importam por
+/// caminho relativo (`@import("x.zig")`), direta ou indiretamente.
+fn project_fn_names(files: &[PathBuf]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let mut seen: HashSet<PathBuf> = files.iter().cloned().collect();
+    let mut queue = files.to_vec();
+    while let Some(path) = queue.pop() {
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let src = String::from_utf8_lossy(&bytes);
+        let tokens = tokenize(&src);
+        names.extend(fn_names(&tokens).map(String::from));
+        for w in tokens.windows(3).filter(|w| w[0].text == "@import" && w[1].text == "(") {
+            let target = w[2].text.trim_matches('"');
+            if !target.ends_with(".zig") { continue; }
+            let Some(found) = path.parent().and_then(|d| std::fs::canonicalize(d.join(target)).ok()) else { continue };
+            if seen.insert(found.clone()) { queue.push(found); }
+        }
+    }
+    names
+}
+
+/// Texto de quem chama o método no ponto `dot`, se for só nomes e pontos
+/// (`w`, `self.file`); `None` para chamadas, índices e o resto.
+fn simple_receiver<'a>(src: &'a str, tokens: &[Tok<'a>], dot: usize) -> Option<&'a str> {
+    let mut first = dot.checked_sub(1)?;
+    ident_at(tokens, first)?;
+    while first >= 2 && tokens[first - 1].text == "." {
+        ident_at(tokens, first - 2)?;
+        first -= 2;
+    }
+    Some(&src[tokens[first].offset..tokens[dot].offset])
+}
+
+/// Métodos antigos chamados em valores (`file.readAll(...)`). O ZLS diz o tipo
+/// de quem chama: se é um da std que perdeu o método, acusa. Sem o tipo (comum
+/// em código antigo, em que nem `std.fs.cwd()` resolve), acusa só os nomes de
+/// [`UNMISTAKABLE_METHODS`] que o projeto não define.
+fn scan_methods(
+    file: &str, src: &str, starts: &[usize], tokens: &[Tok<'_>],
+    defined: &HashSet<String>, sess: &mut LspSession, out: &mut Vec<Finding>,
+) -> Result<(), LspError> {
+    let mut uri = None;
+    // Membros de quem chama (`w`, `self.file`) já consultados na função atual.
+    let mut known: HashMap<&str, Vec<CompletionItem>> = HashMap::new();
+    for i in 1..tokens.len() {
+        if tokens[i].text == "fn" { known.clear(); }
+        if tokens[i].text != "." || tok_at(tokens, i + 2) != Some("(") { continue; }
+        let Some(method) = ident_at(tokens, i + 1) else { continue };
+        let candidates: Vec<_> = cards::old_methods().filter(|(m, ..)| *m == method).collect();
+        // `.read(...)` sem nada antes é literal de enum ou união.
+        let prev = tokens[i - 1];
+        let is_value = matches!(prev.kind, TokKind::Ident | TokKind::QIdent) || matches!(prev.text, ")" | "]" | "}" | "*" | "?");
+        // `mem.readInt(...)` é função da std, não método, e é muito comum.
+        if candidates.is_empty() || !is_value || prev.text == "mem" { continue; }
+        let (line, column) = line_col(starts, tokens[i].offset);
+        // Documento em memória, fora da pasta do projeto: perto de um
+        // build.zig o ZLS o executaria, e o scan não roda código do usuário.
+        let uri = match &uri {
+            Some(u) => u,
+            None => uri.insert(sess.open_memory(src)?),
+        };
+        let (lsp_line, lsp_col) = lsp::byte_pos_to_utf16(src, line, column + 1);
+        let fresh;
+        let members = match simple_receiver(src, tokens, i) {
+            Some(receiver) => match known.entry(receiver) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => e.insert(sess.complete_at(uri, lsp_line, lsp_col)?),
+            },
+            None => {
+                fresh = sess.complete_at(uri, lsp_line, lsp_col)?;
+                &fresh
+            }
+        };
+        let has = |name: &str| members.iter().any(|m| m.label == name);
+        let card = if members.is_empty() {
+            let clear = UNMISTAKABLE_METHODS.contains(&method) && !defined.contains(method);
+            clear.then(|| candidates[0].2)
+        } else if has(method) {
+            None
+        } else {
+            let of_type = |ty: &str| TYPE_MARKS.iter().any(|(t, mark)| *t == ty && has(mark));
+            candidates.iter().find(|(_, ty, _)| of_type(ty)).map(|(.., id)| *id)
+        };
+        if card.is_some() {
+            let name = format!(".{method}(");
+            out.push(Finding { file: file.into(), line, column, name, card, suggestions: Vec::new() });
+        }
+    }
+    if let Some(uri) = uri { sess.did_close(&uri)?; }
+    Ok(())
+}
+
 /// Verdadeiro quando `tokens[j]` está na posição de tipo de retorno de uma assinatura `fn`.
 fn is_after_fn_header(tokens: &[Tok<'_>], mut j: usize) -> bool {
     if j > 0 && tokens[j - 1].text == "!" {
@@ -483,9 +600,7 @@ fn find_build_param<'a>(file: &str, tokens: &[Tok<'a>]) -> Option<&'a str> {
 
 /// Camada 2: aplica `Card.patterns` e padrões extras sobre os tokens de um arquivo.
 fn scan_layer2_tokens(file: &str, starts: &[usize], tokens: &[Tok<'_>], out: &mut Vec<Finding>) {
-    let fns: HashSet<&str> = tokens.windows(2)
-        .filter_map(|w| (w[0].text == "fn" && w[1].kind == TokKind::Ident).then_some(w[1].text))
-        .collect();
+    let fns: HashSet<&str> = fn_names(tokens).collect();
     let build_param = find_build_param(file, tokens);
     let card_rules = cards::CARDS.iter().flat_map(|c| c.patterns.iter().map(move |&p| (Some(c.id), p)));
     let rules: Vec<_> = card_rules.chain(EXTRA_PATTERNS.iter().map(|&p| (None, p))).collect();
@@ -596,6 +711,7 @@ pub fn scan_path(tc: &Toolchain, target: &str) -> Result<ScanReport, ScanError> 
     let sess = LspSession::start(tc, &lsp::file_uri(&tc.root)).map_err(ScanError::Lsp)?;
     let mut zls = ZlsCache { sess, memo: HashMap::new() };
     let builtins = search::builtin_names(tc);
+    let defined = project_fn_names(&files);
     let mut findings = Vec::new();
     let mut truncated = false;
     for p in &files {
@@ -607,6 +723,8 @@ pub fn scan_path(tc: &Toolchain, target: &str) -> Result<ScanReport, ScanError> 
         let tokens = tokenize(&src);
         let mut local = Vec::new();
         scan_layer1(&file_str, &src, &starts, &tokens, &mut zls, &mut local).map_err(ScanError::Lsp)?;
+        scan_methods(&file_str, &src, &starts, &tokens, &defined, &mut zls.sess, &mut local)
+            .map_err(ScanError::Lsp)?;
         scan_layer2_tokens(&file_str, &starts, &tokens, &mut local);
         scan_typeinfo_switches(&file_str, &starts, &tokens, &mut local);
         scan_builtins(&file_str, &starts, &tokens, &builtins, &mut local);
@@ -910,7 +1028,6 @@ pub fn build(builder: *B) void {
 
     /// Fichas cujo `before` não pode ser identificado estaticamente pelo `scan`.
     const FICHAS_SEM_SCAN: &[(&str, &str)] = &[
-        ("fs-file-read", "file.read é método de variável local cujo tipo depende do compilador"),
         ("fs-makepath", "makePath é método do retorno de std.fs.cwd() (o scan acusa fs-cwd)"),
         ("fs-read-file-alloc", "readFileAlloc ainda existe com outra assinatura (o scan acusa fs-cwd)"),
         ("http-client", "erro é campo .io faltando na literal de struct, sem API extinta no texto"),
@@ -918,10 +1035,91 @@ pub fn build(builder: *B) void {
         ("build-zon-fingerprint", "mudança está em build.zig.zon, não em arquivo .zig"),
         ("build-zon-name", "mudança está em build.zig.zon, não em arquivo .zig"),
         ("cast", "mudança é aridade de @intCast (1 vs 2 argumentos), não nome extinto"),
-        ("dir-metodos", "método de variável local cujo tipo depende do compilador"),
-        ("reader-writer-metodos", "método de variável local cujo tipo depende do compilador"),
         ("packed-union", "erro depende do @bitSizeOf dos campos da packed union"),
     ];
+
+    /// Método antigo é acusado pelo tipo de quem chama; método do usuário e
+    /// método que ainda existe, não. O build.zig do projeto nunca é executado.
+    #[test]
+    fn metodos_antigos_pelo_tipo_de_quem_chama() {
+        let Some(tc) = real_tc() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("anvil-scan-metodos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = r#"const std = @import("std");
+const outro = @import("outro.zig");
+const Meu = struct { pub fn readAll(_: Meu) void {} };
+fn f(io: std.Io, file: std.Io.File, d: std.Io.Dir, w: *std.Io.Writer, x: anytype, y: anytype) !void {
+    var b: [9]u8 = undefined;
+    _ = "ção"; _ = try file.readAll(&b);
+    try file.writeAll("x");
+    var fr = file.reader(io, &b); _ = try fr.interface.readByte();
+    try d.makeDir("x");
+    try w.writeByteNTimes(1, 2);
+    const velho = try std.fs.cwd().openFile("a", .{}); _ = try velho.readToEndAlloc(1);
+    _ = x.getEndPos();
+    try w.writeAll("x");
+    (Meu{}).readAll();
+    _ = (outro.Leitor{}).readByte();
+    _ = try y.writeAll(x.readAll());
+    const e: union(enum) { read: u8 } = .{ .read = (1) }; _ = e;
+}
+"#;
+        std::fs::write(dir.join("main.zig"), src).unwrap();
+        std::fs::write(dir.join("outro.zig"), "pub const Leitor = struct { pub fn readByte(_: Leitor) u8 { return 1; } };\n").unwrap();
+        let marca = dir.join("executou");
+        let build = format!(
+            "const std = @import(\"std\");\npub fn build(b: *std.Build) void {{\n    _ = b.run(&.{{ \"touch\", \"{}\" }});\n}}\n",
+            marca.display()
+        );
+        std::fs::write(dir.join("build.zig"), build).unwrap();
+
+        // Arquivo avulso: a função do usuário é achada pelo @import.
+        let rep = scan_path(&tc, dir.join("main.zig").to_str().unwrap()).unwrap();
+        let achados: Vec<_> =
+            rep.findings.iter().map(|f| (f.line, f.name.as_str(), f.card.unwrap_or(""))).collect();
+        assert_eq!(
+            achados,
+            [
+                (6, ".readAll(", "fs-file-read"),
+                (7, ".writeAll(", "fs-file-write"),
+                (8, ".readByte(", "reader-writer-metodos"),
+                (9, ".makeDir(", "dir-metodos"),
+                (10, ".writeByteNTimes(", "reader-writer-metodos"),
+                (11, "std.fs.cwd", "fs-cwd"),
+                (11, ".readToEndAlloc(", "fs-file-read"),
+                (12, ".getEndPos(", "fs-file-read"),
+            ]
+        );
+        assert!(!marca.exists(), "o scan executou o build.zig");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// As tabelas precisam acompanhar a std instalada e as fichas.
+    #[test]
+    fn tabelas_de_metodos_batem_com_a_std_e_as_fichas() {
+        for name in UNMISTAKABLE_METHODS {
+            assert!(cards::old_methods().any(|(m, ..)| m == *name), "{name} sem ficha");
+        }
+        for (method, ty, _) in cards::old_methods() {
+            assert!(TYPE_MARKS.iter().any(|(t, _)| *t == ty), "{method}: tipo {ty} sem marca");
+        }
+        let Some(tc) = real_tc() else {
+            return;
+        };
+        let mut files = Vec::new();
+        collect_zig_dir(&tc.zig.parent().unwrap().join("lib/std"), &mut files).unwrap();
+        let std_fns = project_fn_names(&files);
+        for name in UNMISTAKABLE_METHODS {
+            assert!(!std_fns.contains(*name), "{name} voltou a existir na std");
+        }
+        for (_, mark) in TYPE_MARKS {
+            let field = *mark == "request_resource_usage_statistics";
+            assert!(field || std_fns.contains(*mark), "marca {mark} sumiu da std");
+        }
+    }
 
     #[test]
     fn cada_ficha_com_padrao_ou_std_acha_before_e_nao_acha_after() {

@@ -2105,6 +2105,17 @@ pub fn main() !void {
     },
 ];
 
+/// Métodos antigos de tipos da std, tirados dos triggers `named 'M' in 'T'`:
+/// (método, tipo, ficha).
+pub fn old_methods() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    CARDS.iter().flat_map(|card| {
+        card.triggers.iter().filter_map(move |t| {
+            let (method, ty) = t.strip_prefix("named '")?.split_once("' in '")?;
+            Some((method, ty.strip_suffix('\'')?, card.id))
+        })
+    })
+}
+
 /// Funções da std que passaram a receber `io` ou o alocador: arquivo da
 /// declaração (na nota do compilador) e a ficha que explica a mudança.
 const CHANGED_ARGUMENTS: &[(&str, &str)] = &[

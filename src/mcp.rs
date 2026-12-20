@@ -168,7 +168,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "zig_scan",
-            "description": "Varre um arquivo .zig ou pasta inteira sem compilar e lista de uma vez APIs removidas e sintaxes antigas do Zig 0.17.1 (Camada 1 via ZLS + Camada 2 simbólica). Devolve JSON compacto {\"files\", \"findings\": [{\"file\", \"line\", \"column\", \"name\", \"card\", \"suggestions\"?}], \"cards\", \"truncated\"} (teto de 200 achados; até 3 sugestões quando não há ficha). Achados não marcam isError.",
+            "description": "Varre um arquivo .zig ou pasta inteira sem compilar e lista de uma vez APIs removidas e sintaxes antigas do Zig 0.17.1 (Camada 1 via ZLS + Camada 2 simbólica), inclusive métodos antigos em valores, como file.readAll(...). Devolve JSON compacto {\"files\", \"findings\": [{\"file\", \"line\", \"column\", \"name\", \"card\", \"suggestions\"?}], \"cards\", \"truncated\"} (teto de 200 achados; até 3 sugestões quando não há ficha). Achados não marcam isError.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
