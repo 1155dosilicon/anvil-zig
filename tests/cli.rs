@@ -1120,6 +1120,80 @@ fn cli_run_ctrl_c_encerra_os_dois_e_remove_pasta_temporaria() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Roda um programa que trata o SIGINT, manda `sinais` Ctrl+C ao `anvil-zig`
+/// e devolve o código de saída e quanto tempo levou para encerrar.
+fn run_com_ctrl_c(tag: &str, ao_receber: &str, sinais: usize) -> (Option<i32>, std::time::Duration) {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let fonte = format!(
+        r#"const std = @import("std");
+var parar: std.atomic.Value(bool) = .init(false);
+fn aoSinal(_: std.posix.SIG) callconv(.c) void {{
+    parar.store(true, .seq_cst);
+}}
+pub fn main(init: std.process.Init) !void {{
+    std.posix.sigaction(.INT, &.{{ .handler = .{{ .handler = aoSinal }}, .mask = std.posix.sigemptyset(), .flags = 0 }}, null);
+    std.debug.print("pronto\n", .{{}});
+    while (!parar.load(.seq_cst)) std.atomic.spinLoopHint();
+    {ao_receber}
+}}
+"#
+    );
+    let dir = zig_project(tag, &[("p.zig", &fonte)]);
+    let mut child = Command::new(BIN)
+        .args(["run", dir.join("p.zig").to_str().unwrap()])
+        .env("ANVIL_ZIG_HOME", real_toolchain())
+        .env("ANVIL_ZIG_CACHE_DIR", std::env::temp_dir().join("anvil-zig-test-xdg/anvil-zig"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut linha = String::new();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    stderr.read_line(&mut linha).unwrap();
+    if linha.trim() != "pronto" {
+        let out = child.wait_with_output().unwrap();
+        panic!("não iniciou: {linha}{}", String::from_utf8_lossy(&out.stdout));
+    }
+    let inicio = Instant::now();
+    for i in 0..sinais {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let _ = Command::new("kill").args(["-INT", &child.id().to_string()]).status();
+    }
+    let code = child.wait().unwrap().code();
+    let _ = fs::remove_dir_all(&dir);
+    (code, inicio.elapsed())
+}
+
+#[test]
+fn cli_run_ctrl_c_espera_o_programa_encerrar_sozinho() {
+    if !real_toolchain_available() {
+        return;
+    }
+    let (code, tempo) = run_com_ctrl_c(
+        "sigint-limpo",
+        "try std.Io.sleep(init.io, .fromMilliseconds(1500), .awake);\n    std.process.exit(7);",
+        1,
+    );
+    assert_eq!(code, Some(7), "o programa deveria sair por conta própria");
+    assert!(tempo.as_millis() >= 1400, "{tempo:?}");
+}
+
+#[test]
+fn cli_run_segundo_ctrl_c_mata_na_hora() {
+    if !real_toolchain_available() {
+        return;
+    }
+    let (code, tempo) =
+        run_com_ctrl_c("sigint-duplo", "_ = init;\n    while (true) std.atomic.spinLoopHint();", 2);
+    assert_eq!(code, Some(130));
+    assert!(tempo.as_secs() < 5, "{tempo:?}");
+}
+
 // ---------- Item 5 (CLI): cards --grep, langref/notes/members tetos, JSON formatado ----------
 
 #[test]

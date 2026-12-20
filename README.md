@@ -139,8 +139,10 @@ artefato é deixado ao lado dos fontes.
   `--`; `--single` força arquivo solto e `--bin NOME` escolhe o executável em
   projetos com vários binários em `<prefixo>/bin`. Sai com o código de saída do
   programa (ou `128 + sinal` se morrer por sinal). Se não compilar, imprime em
-  stdout o mesmo JSON do `build` e sai com 1. Ctrl+C encerra os dois processos
-  e remove a pasta temporária.
+  stdout o mesmo JSON do `build` e sai com 1. Com Ctrl+C o programa
+  tem até 10 s para encerrar sozinho (o código de saída dele é mantido); um
+  segundo Ctrl+C, ou o fim do prazo, mata o programa na hora. A pasta
+  temporária é removida nos dois casos.
 - `search`: stdout é `{"matches": [{"file", "line", "signature", "doc"}],
   "truncated", "cards", "suggestions"}` — até 50 ocorrências; `doc` é o
   comentário `///` acima da declaração ou `null`. Quando o nome é uma API

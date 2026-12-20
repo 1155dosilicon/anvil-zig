@@ -44,6 +44,9 @@ const STREAM_HEAD_BYTES: usize = 24 * 1024;
 const STREAM_TAIL_BYTES: usize = 8 * 1024;
 
 const SIGINT: i32 = 2;
+/// Prazo para o programa do `run` encerrar por conta própria após o Ctrl+C
+/// (salvar dados, fechar conexões) antes de ser morto.
+const SIGINT_GRACE: Duration = Duration::from_secs(10);
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
@@ -1351,14 +1354,18 @@ fn wait_interactive(child: &mut Child) -> Option<ExitStatus> {
     }
 }
 
+/// Repassa o SIGINT e espera o programa encerrar por até `SIGINT_GRACE`. Um
+/// segundo Ctrl+C nesse intervalo, ou o fim do prazo, mata o programa.
 fn terminate_on_sigint(child: &mut Child) -> Option<ExitStatus> {
+    INTERRUPTED.store(false, Ordering::SeqCst);
     if let Ok(Some(status)) = child.try_wait() {
         return Some(status);
     }
     unsafe {
         kill(child.id() as i32, SIGINT);
     }
-    for _ in 0..20 {
+    let deadline = Instant::now() + SIGINT_GRACE;
+    while Instant::now() < deadline && !INTERRUPTED.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(10));
         if let Ok(Some(status)) = child.try_wait() {
             return Some(status);
