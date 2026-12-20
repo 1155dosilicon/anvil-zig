@@ -148,7 +148,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "zig_members",
-            "description": "Lista campos, funções e tipos/constantes de um tipo ou namespace da biblioteca padrão (ex.: std.process.Init, std.Io.Dir, std.ArrayList(u8)) usando o ZLS. Saída em texto puro compacta (uma linha por membro); com 'filter' que deixa 5 membros ou menos, mostra a documentação inteira deles. Para tipo inexistente, informa até onde o caminho existe, nomes parecidos e ficha de migração.",
+            "description": "Lista campos, funções e tipos/constantes de um tipo ou namespace da biblioteca padrão (ex.: std.process.Init, std.Io.Dir, std.ArrayList(u8)) usando o ZLS. Saída em texto puro compacta (linhas de até 200 caracteres; acima de 12000 encurta por etapas: tira comentários, deixa assinatura só em campos e funções de uso comum e, por último, só os nomes por seção); com 'filter' que deixa 5 membros ou menos, mostra assinatura e documentação inteiras. Para tipo inexistente, informa até onde o caminho existe, nomes parecidos e ficha de migração.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -182,13 +182,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "zig_langref",
-            "description": "Procura um termo na referência da linguagem Zig (doc/langref.html), sem diferenciar maiúsculas. Devolve os trechos das seções correspondentes em texto puro (título, âncora e corpo); seções cujo título contém o termo vêm primeiro. Até 8 seções de até 4000 caracteres cada.",
+            "description": "Procura um termo na referência da linguagem Zig (doc/langref.html), dividida em seções e subseções (h2, h3 e h4). Casa por palavra inteira sem diferenciar maiúsculas (com recuo para pedaço de palavra se nada casar); ordena título igual (até 6000 chars), termo no título e citações no corpo (trecho de até 700 chars em fim de linha). Teto de 9000 caracteres e linha final com até 15 outras seções.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "term": {
                         "type": "string",
-                        "description": "Termo a procurar (ex.: comptime, defer, error union). Busca textual, sem diferenciar maiúsculas."
+                        "description": "Termo a procurar (ex.: @splat, comptime, defer, error union)."
                     }
                 },
                 "required": ["term"],
@@ -197,22 +197,27 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "zig_cards",
-            "description": "Lista as fichas de migração 'antes -> agora' das APIs que mudaram no Zig 0.17.1 (fs, I/O com buffer, processos, tempo, threads, contêineres, JSON, build.zig/zon, @Type e mais). Devolve JSON com id, before, after, explanation e source de cada ficha. Não precisa da toolchain.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "zig_notes",
-            "description": "Procura um termo nas notas de versão oficiais do Zig (0.15.1, 0.16.0 e 0.17.0), sem diferenciar maiúsculas. Devolve os trechos das seções correspondentes em texto puro, cada um com a versão de origem; seções cujo título contém o termo vêm primeiro. Até 8 seções de até 4000 caracteres cada. Não precisa da toolchain.",
+            "description": "Fichas de migração 'antes -> agora' do Zig 0.17.1. Sem 'term', devolve o índice compacto em texto (uma linha 'id: explicação' por ficha). Com 'term', devolve até 8 fichas inteiras em JSON compacto (id exato traz só aquela; senão busca em id, explicação e before, sem diferenciar maiúsculas). Não precisa da toolchain.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "term": {
                         "type": "string",
-                        "description": "Termo a procurar (ex.: Writergate, fingerprint, ArrayList). Busca textual, sem diferenciar maiúsculas."
+                        "description": "Opcional: id exato da ficha ou termo de busca em id, explicação e before (sem diferenciar maiúsculas)."
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "zig_notes",
+            "description": "Procura um termo nas notas de versão oficiais do Zig (0.17.0, 0.16.0 e 0.15.1). Casa por palavra inteira sem diferenciar maiúsculas (com recuo para pedaço de palavra se nada casar); ordena título igual, termo no título e citações no corpo, sempre da versão mais nova para a mais velha dentro de cada grupo. Teto de 9000 caracteres e linha final com até 15 outras seções. Não precisa da toolchain.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "term": {
+                        "type": "string",
+                        "description": "Termo a procurar (ex.: Io, Writergate, fingerprint, ArrayList)."
                     }
                 },
                 "required": ["term"],
@@ -221,7 +226,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "zig_hover",
-            "description": "Hover do ZLS (LSP por stdio) sobre um arquivo .zig: assinatura e documentação do símbolo na posição. Linha e coluna base 0 (coluna em unidades UTF-16, como no LSP). Devolve o texto do hover.",
+            "description": "Hover do ZLS (LSP por stdio) sobre um arquivo .zig: assinatura e documentação do símbolo na posição. Linha e coluna contam de 1, com coluna em bytes, como nos diagnósticos do Zig (convertida para UTF-16 internamente). Sem símbolo na posição, devolve a linha de código correspondente.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -231,13 +236,13 @@ fn tool_definitions() -> Value {
                     },
                     "line": {
                         "type": "integer",
-                        "minimum": 0,
-                        "description": "Linha base 0."
+                        "minimum": 1,
+                        "description": "Linha base 1 (como nos diagnósticos do Zig)."
                     },
                     "column": {
                         "type": "integer",
-                        "minimum": 0,
-                        "description": "Coluna base 0, em unidades UTF-16."
+                        "minimum": 1,
+                        "description": "Coluna base 1, em bytes, como nos diagnósticos do Zig."
                     }
                 },
                 "required": ["file", "line", "column"],
@@ -330,7 +335,7 @@ pub const INSTRUCTIONS: &str = concat!(
     "Mudanças críticas:\n",
     "- I/O reescrito (Writergate): std.io.getStdOut/bufferedWriter/bufferedReader/fixedBufferStream sumiram. Escreva via std.Io.File.stdout().writeStreamingAll(io,...) ou writer(io,&buf).interface; leia via file.reader(io,&buf).interface (io vem de main(init: std.process.Init)).\n",
     "- std.fs.cwd() -> std.Io.Dir.cwd(); openFile/createFile/deleteFile/rename/stat exigem io; readFileAlloc/readToEndAlloc exigem io+limite. makePath -> createDirPath.\n",
-    "- GeneralPurposeAllocator -> DebugAllocator (var gpa: ... = .init).\n",
+    "- GeneralPurposeAllocator (e DebugAllocator, descontinuado) -> std.heap.SafeAllocator (.init(std.heap.page_allocator,.{}), deinit devolve nº de vazamentos); main com std.process.Init já traz init.gpa.\n",
     "- argsAlloc -> init.minimal.args.toSlice(init.arena.allocator()); getenv -> init.environ_map.get. Thread.sleep -> std.Io.sleep(io,.fromSeconds(n),.awake); Mutex/Condition/Pool -> std.Io.*. Child.run -> std.process.run(gpa,io,...).\n",
     "- ArrayList é unmanaged: .empty + append(gpa,x). time.Timer/timestamp -> std.Io.Timestamp.now(io,.awake). meta.Int -> @Int; @Type -> @Struct/@Enum/@Union/@Fn.\n",
     "- json.stringifyAlloc -> std.json.Stringify.valueAlloc; net.Address/tcpConnectToHost -> std.Io.net.IpAddress/connect.\n",
@@ -339,9 +344,9 @@ pub const INSTRUCTIONS: &str = concat!(
     "- zig_scan('file'): varre .zig/pasta SEM compilar e lista APIs removidas e sintaxes antigas com 'cards'.\n",
     "- zig_members('type','filter'?): campos/funções de tipo/namespace da std (ex.: std.process.Init, std.Io.Dir, std.ArrayList(u8)).\n",
     "- zig_build/zig_test('file','single'?,'timeout_ms'? máx 600000): .zig/build.zig/pasta; em projeto {'project','diagnostics'} (+'cards'); 'single':true força solto.\n",
-    "- zig_run('file','args'?,'stdin'?,'bin'?,'single'?,'timeout_ms'? 7300): roda .zig/projeto (bin/ direto ou 'bin'; 'ran','signal','output_limit'; 16 MiB disco, 32 KiB/fluxo; 'cards' se falhar).\n",
-    "- zig_search('name') busca pub na lib/std. zig_cards lista fichas. zig_notes('term') notas 0.15.1-0.17.0. zig_langref('term') referência. zig_hover('file','line','column' base 0) hover ZLS. zig_fmt formata no lugar. zig_doctor confere toolchain.\n\n",
-    "Cache: $XDG_CACHE_HOME/anvil-zig (ou ANVIL_ZIG_CACHE_DIR); nada no projeto. Compilação: 120s/600s (1ª vez). Usa maior zig/zls (ANVIL_ZIG_VERSION fixa). Parâmetro fora do schema -> -32602. Fluxo: zig_scan primeiro -> aplicar fichas -> zig_build; consulte zig_members/zig_search/zig_notes.",
+    "- zig_run('file','args'?,'stdin'?,'bin'?,'single'?,'timeout_ms'? 7300): roda .zig/projeto; saída até 32 KiB/fluxo; 'cards' se falhar.\n",
+    "- zig_search('name') busca pub na lib/std. zig_cards('term'?) índice das fichas (ou até 8 inteiras com 'term'/id exato). zig_notes('term') notas 0.17.0-0.15.1. zig_langref('term') referência. zig_hover('file','line','column' base 1, col em bytes como nos diagnósticos do Zig) hover ZLS. zig_fmt formata no lugar. zig_doctor confere toolchain.\n\n",
+    "Cache: $XDG_CACHE_HOME/anvil-zig (ou ANVIL_ZIG_CACHE_DIR); nada no projeto. Compilação: 120s/600s (1ª vez). Usa maior zig/zls (ANVIL_ZIG_VERSION fixa). Fluxo: zig_scan primeiro -> aplicar fichas -> zig_build.",
 );
 
 /// Extrai o parâmetro obrigatório `file` dos argumentos da ferramenta.
@@ -410,13 +415,38 @@ fn term_arg(args: &Value) -> Result<&str, String> {
     Ok(term)
 }
 
+/// Extrai e valida o parâmetro opcional `term` de `zig_cards`.
+fn opt_term_arg(args: &Value) -> Result<Option<&str>, String> {
+    match args.get("term") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| "Parâmetro 'term' deve ser string.".to_string())?;
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed))
+            }
+        }
+    }
+}
+
 /// Extrai e valida um parâmetro de posição (`line`/`column`) de `zig_hover`:
-/// inteiro >= 0 que caiba em u32.
+/// inteiro >= 1 que caiba em u32 (recusa 0 com mensagem clara).
 fn position_arg(args: &Value, name: &str) -> Result<u32, String> {
     let n = args
         .get(name)
         .and_then(Value::as_u64)
-        .ok_or_else(|| format!("Parâmetro '{name}' ausente ou inválido (esperado inteiro >= 0)."))?;
+        .ok_or_else(|| {
+            format!("Parâmetro '{name}' ausente ou inválido (esperado inteiro >= 1).")
+        })?;
+    if n == 0 {
+        return Err(format!(
+            "Parâmetro '{name}' deve ser >= 1 (linha e coluna contam de 1, como nos diagnósticos)."
+        ));
+    }
     u32::try_from(n).map_err(|_| format!("Parâmetro '{name}' grande demais."))
 }
 
@@ -527,7 +557,7 @@ fn run_tool(mode: Mode, file: &str, single: bool, timeout: Option<Duration>) -> 
             } else {
                 obj
             };
-            match serde_json::to_string_pretty(&payload) {
+            match serde_json::to_string(&payload) {
                 Ok(json) => tool_result(json, !outcome.success),
                 Err(e) => tool_result(format!("Falha ao serializar diagnósticos: {e}"), true),
             }
@@ -551,7 +581,7 @@ fn fmt_tool(file: &str) -> Value {
                 "changed": outcome.changed,
                 "diagnostics": outcome.diagnostics,
             });
-            match serde_json::to_string_pretty(&payload) {
+            match serde_json::to_string(&payload) {
                 Ok(text) => tool_result(text, !outcome.success),
                 Err(e) => tool_result(format!("Falha ao serializar resultado: {e}"), true),
             }
@@ -588,7 +618,7 @@ fn run_exe_tool(file: &str, opts: RunExeOptions<'_>) -> Value {
                 payload["output_limit"] = json!(true);
             }
             attach_compile_outcome(&mut payload, &outcome);
-            match serde_json::to_string_pretty(&payload) {
+            match serde_json::to_string(&payload) {
                 Ok(text) => tool_result(text, true),
                 Err(e) => tool_result(format!("Falha ao serializar diagnósticos: {e}"), true),
             }
@@ -618,7 +648,7 @@ fn run_exe_tool(file: &str, opts: RunExeOptions<'_>) -> Value {
             if let Some(ran) = &ran {
                 payload["ran"] = json!(ran);
             }
-            match serde_json::to_string_pretty(&payload) {
+            match serde_json::to_string(&payload) {
                 Ok(text) => tool_result(text, is_error),
                 Err(e) => tool_result(format!("Falha ao serializar resultado: {e}"), true),
             }
@@ -646,7 +676,7 @@ fn search_tool(name: &str) -> Value {
                 "cards": outcome.cards,
                 "suggestions": outcome.suggestions,
             });
-            match serde_json::to_string_pretty(&payload) {
+            match serde_json::to_string(&payload) {
                 Ok(text) => tool_result(text, false),
                 Err(e) => tool_result(format!("Falha ao serializar resultado: {e}"), true),
             }
@@ -667,7 +697,7 @@ fn langref_tool(term: &str) -> Value {
         return tool_result(msg, true);
     }
     match langref::search(&tc, term) {
-        Ok(outcome) => tool_result(langref::format_excerpts(term, &outcome), false),
+        Ok(outcome) => tool_result(langref::format_outcome(term, &outcome), false),
         Err(LangrefError::DocNotFound(path)) => tool_result(
             format!("Referência da linguagem não encontrada em {path}."),
             true,
@@ -676,12 +706,16 @@ fn langref_tool(term: &str) -> Value {
     }
 }
 
-/// Ferramenta `zig_cards`: fichas de migração como texto JSON.
+/// Ferramenta `zig_cards`: sem `term` devolve o índice compacto em texto;
+/// com `term` devolve até 8 fichas inteiras em JSON compacto.
 /// Dados estáticos: não precisa da toolchain.
-fn cards_tool() -> Value {
-    match serde_json::to_string_pretty(cards::CARDS) {
-        Ok(text) => tool_result(text, false),
-        Err(e) => tool_result(format!("Falha ao serializar fichas: {e}"), true),
+fn cards_tool(term: Option<&str>) -> Value {
+    match term {
+        None => tool_result(cards::format_index(), false),
+        Some(t) => match cards::format_filtered(t, false) {
+            Ok(text) => tool_result(text, false),
+            Err(e) => tool_result(e, true),
+        },
     }
 }
 
@@ -690,7 +724,7 @@ fn cards_tool() -> Value {
 /// embutidas, então não precisa da toolchain.
 fn notes_tool(term: &str) -> Value {
     let outcome = notes::find_term(term);
-    tool_result(notes::format_excerpts(term, &outcome), false)
+    tool_result(langref::format_outcome(term, &outcome), false)
 }
 
 /// Ferramenta `zig_members`: membros de um tipo/namespace da std via ZLS.
@@ -791,7 +825,7 @@ fn call_tool(params: &Value) -> Result<Value, String> {
         }
         "zig_scan" => Ok(scan_tool(file_arg(&args)?)),
         "zig_langref" => Ok(langref_tool(term_arg(&args)?)),
-        "zig_cards" => Ok(cards_tool()),
+        "zig_cards" => Ok(cards_tool(opt_term_arg(&args)?)),
         "zig_notes" => Ok(notes_tool(term_arg(&args)?)),
         "zig_hover" => {
             let file = file_arg(&args)?;
@@ -942,6 +976,12 @@ mod tests {
         let langref = &tools[8]["inputSchema"];
         assert_eq!(langref["required"], json!(["term"]));
         assert_eq!(langref["properties"]["term"]["type"], "string");
+        let cards = &tools[9]["inputSchema"];
+        assert!(cards.get("required").is_none());
+        assert_eq!(cards["properties"]["term"]["type"], "string");
+        let hover = &tools[11]["inputSchema"];
+        assert_eq!(hover["properties"]["line"]["minimum"], json!(1));
+        assert_eq!(hover["properties"]["column"]["minimum"], json!(1));
     }
 
     #[test]
@@ -954,9 +994,12 @@ mod tests {
     }
 
     #[test]
-    fn position_arg_exige_inteiro_nao_negativo() {
-        assert_eq!(position_arg(&json!({"line": 0}), "line").unwrap(), 0);
+    fn position_arg_exige_inteiro_positivo_base_1() {
+        assert_eq!(position_arg(&json!({"line": 1}), "line").unwrap(), 1);
         assert_eq!(position_arg(&json!({"column": 7}), "column").unwrap(), 7);
+        let err_zero = position_arg(&json!({"line": 0}), "line").unwrap_err();
+        assert!(err_zero.contains(">= 1"), "{err_zero}");
+        assert!(position_arg(&json!({"column": 0}), "column").is_err());
         assert!(position_arg(&json!({}), "line").is_err());
         assert!(position_arg(&json!({"line": -1}), "line").is_err());
         assert!(position_arg(&json!({"line": 1.5}), "line").is_err());
@@ -1055,7 +1098,7 @@ mod tests {
         assert!(INSTRUCTIONS.contains("zig_scan primeiro"));
         // Os tropeços centrais da migração estão no guia, com os campos corretos do 0.17.1.
         assert!(INSTRUCTIONS.contains("Writergate"));
-        assert!(INSTRUCTIONS.contains("DebugAllocator"));
+        assert!(INSTRUCTIONS.contains("SafeAllocator"));
         assert!(INSTRUCTIONS.contains("fingerprint"));
         assert!(INSTRUCTIONS.contains("@Type"));
         assert!(INSTRUCTIONS.contains("init.minimal.args"));

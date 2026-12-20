@@ -36,7 +36,8 @@ fn usage() {
     eprintln!("                       Varre código Zig em busca de APIs removidas e sintaxes antigas (JSON)");
     eprintln!("  fmt <arquivo.zig>    Formata o arquivo no lugar com zig fmt");
     eprintln!("  langref <termo>      Procura um termo na referência da linguagem e mostra os trechos");
-    eprintln!("  cards                Lista as fichas de migração 'antes -> agora' do Zig 0.17.1");
+    eprintln!("  cards [--grep <termo>]");
+    eprintln!("                       Lista as fichas de migração 'antes -> agora' do Zig 0.17.1");
     eprintln!("  notes <termo>        Procura um termo nas notas de versão oficiais (0.15.1 a 0.17.0)");
     eprintln!("  update [--apply]     Compara com a estável mais nova do Zig; --apply baixa, confere");
     eprintln!("                       o sha256, instala ao lado da atual e lista as fichas vencidas");
@@ -162,6 +163,20 @@ fn parse_members_args(args: &[String]) -> Result<(String, Option<String>), Strin
     Ok((ty, grep))
 }
 
+/// Interpreta os argumentos de `cards`: nenhum argumento ou `--grep <termo>`.
+fn parse_cards_args(args: &[String]) -> Result<Option<String>, String> {
+    if args.is_empty() {
+        return Ok(None);
+    }
+    if args.len() == 2 && args[0] == "--grep" {
+        if args[1].trim().is_empty() {
+            return Err("O termo de --grep não pode ser vazio.".to_string());
+        }
+        return Ok(Some(args[1].clone()));
+    }
+    Err("Uso: anvil-zig cards [--grep <termo>]".to_string())
+}
+
 /// Valida um tempo limite em ms: inteiro em 1..=600000.
 fn parse_timeout(val: &str) -> Result<u64, String> {
     let ms: u64 = val
@@ -234,13 +249,13 @@ fn main() -> ExitCode {
             }
             langref::run(&args[1])
         }
-        Some("cards") => {
-            if args.len() != 1 {
-                eprintln!("Uso: anvil-zig cards");
-                return ExitCode::from(2);
+        Some("cards") => match parse_cards_args(&args[1..]) {
+            Ok(grep) => cards::run(grep.as_deref()),
+            Err(msg) => {
+                eprintln!("{msg}");
+                ExitCode::from(2)
             }
-            cards::run()
-        }
+        },
         Some("notes") => {
             if args.len() != 2 {
                 eprintln!("Uso: anvil-zig notes <termo>");

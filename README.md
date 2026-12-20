@@ -90,9 +90,9 @@ anvil-zig <comando>
 | `members <tipo> [--grep <termo>]` | Lista campos, funções e tipos/constantes de um tipo ou namespace da `std` (ex.: `std.process.Init`, `std.Io.Dir`, `std.ArrayList(u8)`) via autocompletar do ZLS em documento em memória. |
 | `scan <arquivo.zig \| pasta>` | Varre código Zig sem compilar e lista de uma vez APIs removidas (via ZLS) e sintaxes antigas (padrões simbólicos), com as fichas de migração correspondentes. |
 | `fmt <arquivo.zig>` | Formata o arquivo no lugar com `zig fmt`. |
-| `langref <termo>` | Procura um termo na referência da linguagem (`doc/langref.html`) e mostra os trechos em texto puro. |
-| `cards` | Lista as fichas de migração "antes -> agora" do Zig 0.17.1 como JSON (não precisa da toolchain). |
-| `notes <termo>` | Procura um termo nas notas de versão oficiais (0.15.1, 0.16.0 e 0.17.0), embutidas em texto puro (não precisa da toolchain). |
+| `langref <termo>` | Procura um termo na referência da linguagem (`doc/langref.html`, incluindo subseções `h3`/`h4`) e mostra os trechos em texto puro (teto de 9000 caracteres). |
+| `cards [--grep <termo>]` | Lista as fichas de migração "antes -> agora" do Zig 0.17.1 como JSON (`--grep` filtra e limita a 8; não precisa da toolchain). |
+| `notes <termo>` | Procura um termo nas notas de versão oficiais (0.17.0, 0.16.0 e 0.15.1), embutidas em texto puro (teto de 9000 caracteres; não precisa da toolchain). |
 | `update [--apply]` | Compara a versão instalada com a estável mais nova do índice oficial do Zig; `--apply` baixa, confere o sha256, instala ao lado da atual e lista as fichas vencidas. |
 | `mcp` | Servidor MCP por stdio (JSON-RPC 2.0). |
 
@@ -144,13 +144,21 @@ artefato é deixado ao lado dos fontes.
   edição ou substring). Lista vazia também é sucesso (exit 0). Nome
   qualificado (com ponto, ex.: `std.Io.Dir.openFile`) sai com código 2
   indicando o comando `members` pronto.
-- `members`: stdout é texto puro compacto, uma linha por membro, agrupado
+- `members`: stdout é texto puro compacto, uma linha por membro (no máximo
+  200 caracteres por linha, cortando assinaturas longas com `...`), agrupado
   em `campos:`, `funções:` e `tipos e constantes:` (seções vazias não
-  aparecem), com a primeira frase da documentação em até 120 caracteres.
-  Exige que `<tipo>` comece com `std` (aceita argumentos de tipo como
-  `std.ArrayList(u8)` e `std.StringHashMap(usize)`). `--grep <termo>`
-  filtra o nome sem diferenciar maiúsculas; quando deixa 5 membros ou
-  menos, mostra a documentação inteira deles indentada embaixo; sem
+  aparecem), com a primeira frase da documentação quando cabe na linha. Se
+  o total passar de 12000 caracteres, encurta por
+  etapas e para na primeira que couber: (1) tira os comentários, mantendo
+  `// descontinuado` e a frase original; (2) deixa só `// descontinuado`;
+  (3) mantém a assinatura só dos campos e das funções de uso comum, e lista
+  pelos nomes os tipos e constantes, as funções descontinuadas e as
+  implementações internas de vtable; (4) lista só os nomes. Em (3) e (4) a
+  última linha orienta a usar
+  `filter` / `--grep`. Exige que `<tipo>` comece com `std` (aceita
+  argumentos de tipo como `std.ArrayList(u8)` e `std.StringHashMap(usize)`).
+  `--grep <termo>` filtra o nome sem diferenciar maiúsculas; quando deixa 5
+  membros ou menos, mostra a assinatura e a documentação inteiras deles; sem
   casamento, avisa quantos membros o tipo tem (exit 0). Tipo inexistente
   sai com código 1 dizendo até onde o caminho existe, com até 5 nomes
   parecidos do último trecho válido e a ficha de migração, se houver. Para
@@ -158,7 +166,7 @@ artefato é deixado ao lado dos fontes.
   assinatura.
 - `scan`: stdout é JSON compacto
   `{"files", "findings": [{"file", "line", "column", "name", "card", "suggestions"?}], "cards", "truncated"}`
-  (linha e coluna contam de 1; teto de 200 achados; cada ficha citada
+  (linha e coluna contam de 1, coluna em bytes; teto de 200 achados; cada ficha citada
   aparece uma vez só em `cards`; `suggestions` só aparece quando não há
   ficha, com até 3 nomes parecidos do trecho válido). Em pastas, percorre
   todos os `.zig` sem seguir links simbólicos e sem entrar em pastas
@@ -166,26 +174,35 @@ artefato é deixado ao lado dos fontes.
   achados (ou erro), 2 se o caminho não existe e 37 sem o ZLS.
 - `fmt`: stdout é `{"changed", "diagnostics"}`. Erro de sintaxe sai com
   código 1, mantém o arquivo intacto e traz diagnósticos localizados.
-- `langref`: stdout é texto puro com os trechos das seções que contêm o
-  termo (busca sem diferenciar maiúsculas; seções cujo título contém o
-  termo vêm primeiro). Até 8 seções, de até 4000 caracteres cada, com
-  marcador `[resultado truncado]` quando há corte. Nenhum trecho também
-  é sucesso.
-- `cards`: stdout é um array JSON de fichas
-  (`[{"id", "before", "after", "explanation", "source"}]`): `before` é o
+- `langref`: stdout é texto puro (mesma saída do MCP) com as seções e
+  subseções (`h2`, `h3`, `h4`) que casam o termo por palavra inteira sem
+  diferenciar maiúsculas (ou pedaço de palavra, se nada casar por palavra
+  inteira). Ordem: título igual ao termo (até 6000 caracteres), termo no
+  título (até 2000 caracteres) e citações no corpo (trecho de até 700
+  caracteres ao redor da primeira citação, cortado em fim de linha). Teto
+  total de 9000 caracteres e linha final com os títulos de até 15 outras
+  seções que citam o termo. Nenhum trecho também é sucesso.
+- `cards`: sem opção, stdout é o array JSON formatado de todas as fichas
+  (`[{"id", "before", "after", "explanation", "source"}]`); com
+  `--grep <termo>`, traz até 8 fichas inteiras que casam no `id`,
+  `explanation` ou `before` (id exato traz só aquela), indicando quantas
+  ficaram de fora; nada encontrado imprime aviso e sai com 0. `before` é o
   trecho antigo que não compila mais, `after` o equivalente que compila no
   Zig 0.17.1 e `source` a origem (notas oficiais ou arquivo da `lib/std`).
-  São **62 fichas verificadas**, cobrindo Writergate (`std.Io`),
-  `std.fs` → `std.Io.Dir`, argumentos de processo, alocadores, threads,
+  São **63 fichas verificadas**, cobrindo Writergate (`std.Io`),
+  `std.fs` → `std.Io.Dir`, argumentos de processo, alocadores e
+  `std.mem.page_size` (`heap-page-size`), threads,
   `Child`, `ArrayList`, `PriorityQueue`, listas intrusivas, `BitSet`/`EnumSet`,
   `mem`/`fmt`, tempo, `@Type`/`@typeInfo`/`@cImport`, `async`/`await`,
   `errdefer`, `void{}`, `packed union`, JSON/ZON e `build.zig`/`build.zon`. Os
   dois lados de cada ficha são verificados contra o Zig instalado pelos testes
   (o `before` precisa falhar e o `after` compilar); as reprovadas ficam
   registradas em `FICHAS-PENDENTES.md`.
-- `notes`: stdout é texto puro com os trechos das seções das notas oficiais
-  que contêm o termo, no formato `== Zig <versão>: <título> ==` (busca sem
-  diferenciar maiúsculas; título primeiro). Nenhum trecho também é sucesso.
+- `notes`: stdout é texto puro (mesma saída do MCP) no formato
+  `== Zig <versão>: <título> ==`, usando o mesmo motor de busca, ordenação
+  e teto de 9000 caracteres do `langref`, com as versões da mais nova para
+  a mais velha dentro de cada grupo (0.17.0 → 0.16.0 → 0.15.1). Nenhum
+  trecho também é sucesso.
 - `update`: stdout é JSON `{"current", "latest", "update_available",
   "target"}`; com `--apply` bem-sucedido acrescenta `{"applied": true,
   "installed", "sha256", "expired_cards", "check_errors"}`. O sha256 do
@@ -216,7 +233,9 @@ e `tools/call`. O `initialize` devolve um campo `instructions` com um guia
 curto (≤ 2500 caracteres) das mudanças de API e do fluxo de migração para
 código antigo (`zig_scan` primeiro → aplicar as fichas → `zig_build`). O
 stdin fechado (EOF) encerra o servidor. Erros de ferramenta viram `isError: true` no resultado; o servidor continua
-rodando. Em todas as ferramentas, qualquer parâmetro fora do `inputSchema` é
+rodando. Todas as respostas JSON das ferramentas MCP são compactas (uma
+linha, sem espaços extras); na CLI o JSON continua formatado (exceto `scan`).
+Em todas as ferramentas, qualquer parâmetro fora do `inputSchema` é
 rejeitado com erro JSON-RPC `-32602` indicando qual parâmetro foi enviado e
 quais a ferramenta aceita.
 
@@ -244,12 +263,12 @@ Exemplo de configuração em um cliente MCP:
 | `zig_fmt` | `file` | `{"changed", "diagnostics"}`; formata no lugar. |
 | `zig_run` | `file`, `args`, `stdin`, `bin`, `single`, `timeout_ms` (opcionais) | `{"exit_code", "timed_out", "stdout", "stderr", "diagnostics"}`; acrescenta `"project"` e `"ran"` em projeto, `"signal"` quando morto por sinal, `"output_limit": true` se passar de 16 MiB em disco, e `"cards"` em falha de compilação que casa ficha. |
 | `zig_search` | `name` | `{"matches", "truncated", "cards", "suggestions"}` com declarações `pub` da `lib/std`; nome extinto traz a ficha, sem ficha traz sugestões. Nome qualificado (com ponto) devolve `isError` com a chamada pronta de `zig_members`. |
-| `zig_members` | `type`, `filter` (opcional) | Campos, funções e tipos/constantes de um tipo/namespace da `std` em texto puro compacto via ZLS; com `filter` deixando até 5 membros, mostra a documentação inteira. Tipo inexistente devolve `isError` com prefixo válido, até 5 nomes parecidos e ficha de migração. |
+| `zig_members` | `type`, `filter` (opcional) | Campos, funções e tipos/constantes de um tipo/namespace da `std` em texto puro compacto via ZLS (linhas até 200 chars; acima de 12000 encurta por etapas: tira comentários, deixa assinatura só em campos e funções de uso comum e, por último, só os nomes por seção); com `filter` deixando até 5 membros, mostra assinatura e documentação inteiras. Tipo inexistente devolve `isError` com prefixo válido, até 5 nomes parecidos e ficha de migração. |
 | `zig_scan` | `file` | Varre um `.zig` ou pasta sem compilar e devolve JSON compacto `{"files", "findings", "cards", "truncated"}` (teto de 200 achados; até 3 sugestões sem ficha). Achados não marcam `isError`. |
-| `zig_langref` | `term` | Trechos da referência da linguagem em texto puro (título, âncora e corpo). |
-| `zig_cards` | — | Array JSON com as 62 fichas de migração "antes -> agora" (`id`, `before`, `after`, `explanation`, `source`). |
-| `zig_notes` | `term` | Trechos das notas de versão oficiais (0.15.1 a 0.17.0) em texto puro, com a versão em cada cabeçalho. |
-| `zig_hover` | `file`, `line`, `column` | Texto do hover do ZLS (assinatura e documentação) na posição. |
+| `zig_langref` | `term` | Trechos das seções e subseções (`h2`/`h3`/`h4`) da referência em texto puro (teto de 9000 caracteres + até 15 outras seções no fim). |
+| `zig_cards` | `term` (opcional) | Sem `term`, índice compacto em texto (`id: explicação`, uma linha por ficha). Com `term`, até 8 fichas inteiras em JSON compacto (id exato traz só aquela). |
+| `zig_notes` | `term` | Trechos das notas de versão oficiais (0.17.0 a 0.15.1, mais nova primeiro por grupo) em texto puro (teto de 9000 caracteres + até 15 outras seções no fim). |
+| `zig_hover` | `file`, `line`, `column` | Texto do hover do ZLS na posição (`line` e `column` base 1, coluna em bytes, como nos diagnósticos); sem símbolo devolve a linha de código. |
 
 Detalhes do `zig_run`:
 
@@ -284,14 +303,22 @@ Detalhes do `zig_run`:
 - `isError` marca erro de compilação, erro de seleção de `bin`,
   `exit_code != 0`, morte por sinal, tempo limite ou limite de saída.
 
-Detalhes do `zig_langref`:
+Detalhes do `zig_langref` e do `zig_notes`:
 
-- Busca textual, sem diferenciar maiúsculas, nas seções do
-  `doc/langref.html` da toolchain (o índice e a navegação são ignorados).
-- Seções cujo título contém o termo vêm primeiro; depois as que o contêm
-  no corpo, em ordem de documento.
-- Até 8 seções, de até 4000 caracteres cada (janela ao redor da primeira
-  ocorrência); nenhum trecho não é erro.
+- Compartilham o mesmo motor de busca e formatação (e a CLI produz a mesma
+  saída). O `doc/langref.html` é dividido em seções e subseções (`h2`, `h3`
+  e `h4`, ignorando versão e índice); as notas `0.17.0`, `0.16.0` e `0.15.1`
+  entram da versão mais nova para a mais velha.
+- Casamento por palavra inteira (vizinhos não são letra, número nem `_`),
+  sem diferenciar maiúsculas (termos com `@` ou `.` funcionam igual); se
+  nada casar por palavra inteira, recua para pedaço de palavra.
+- Ordem: título igual ao termo (até 6000 caracteres), termo no título (até
+  2000 caracteres) e citações no corpo (trecho de até 700 caracteres em
+  volta da primeira citação, cortado em fim de linha). Nas notas, dentro de
+  cada grupo, a versão mais nova vem primeiro.
+- Teto total da resposta: **9000 caracteres**. Quando sobram seções além
+  do teto, uma linha final lista até **15** outros títulos para consulta
+  direta pelo nome. Nenhum trecho não é erro.
 
 Detalhes das fichas de migração (`zig_cards`, `cards` e o anexo em
 `zig_build`/`zig_test`):
@@ -301,9 +328,16 @@ Detalhes das fichas de migração (`zig_cards`, `cards` e o anexo em
   oficiais ou arquivo da `lib/std`). Os dois lados são compilados de
   verdade nos testes com o Zig instalado: o `before` precisa falhar e o
   `after` compilar; ficha reprovada vai para `FICHAS-PENDENTES.md`.
-- São 62 fichas verificadas; os testes compilam os dois lados de todas em
+- São **63 fichas verificadas**; os testes compilam os dois lados de todas em
   paralelo (no máximo 4 compilações simultâneas, com `-fno-emit-bin` nas
   fichas de arquivo único e fila compartilhada entre as threads).
+- No MCP, `zig_cards` sem `term` devolve o índice compacto em texto (uma
+  linha `id: explicação` por ficha, explicação cortada em 110 caracteres,
+  mais a instrução de como pedir a ficha inteira). Com `term`, devolve até
+  8 fichas inteiras em JSON compacto (id exato traz só aquela; senão busca
+  em `id`, `explanation` e `before`, indicando quantas ficaram de fora).
+  Na CLI, `anvil-zig cards` mantém o JSON completo formatado e aceita
+  `--grep <termo>`.
 - Quando `zig_build` ou `zig_test` falha com um erro que casa uma ficha
   (ex.: `struct 'fs' has no member named 'cwd'`), o JSON passa a ser
   `{"diagnostics": [...], "cards": [...]}` (no modo projeto, com `project`
@@ -319,13 +353,19 @@ Detalhes do `zig_hover` e do `zig_members`:
   `zig_exe_path` e pedindo documentação em `plaintext`. Orçamento total da
   sessão: 60 segundos.
 - `zig_hover`: abre o arquivo do disco (`didOpen`) e devolve o texto do
-  hover na posição (`line` e `column` base 0, coluna em UTF-16); posição
-  sem símbolo devolve "Sem hover para esta posição.".
+  hover na posição (`line` e `column` base 1, como nos diagnósticos — `0` é
+  recusado com `-32602`; a coluna é em bytes, como o Zig conta, e é convertida para UTF-16
+  internamente). Posição sem símbolo devolve a linha de código que está lá
+  para facilitar o ajuste da coluna.
 - `zig_members` / `anvil-zig members`: usa documentos apenas em memória
   (`didOpen`, nada gravado no disco) na mesma sessão ZLS para consultar
   estáticos/namespace, campos/métodos de instância e, em caso de tipo
   inexistente, o último trecho existente do caminho. Funções presentes nas
   duas consultas aparecem uma vez só, mantendo a assinatura com `self`.
+  Cada linha fica em no máximo 200 caracteres (assinatura cortada com
+  `...`), exceto com filtro que deixe 5 membros ou menos (assinatura e
+  documentação inteiras). Acima de 12000 caracteres encurta nas mesmas
+  etapas descritas em `members`.
 
 ## Licença
 

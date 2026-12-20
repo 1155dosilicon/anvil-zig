@@ -229,7 +229,7 @@ fn sem_toolchain_calls_reportam_erro_mas_servidor_continua() {
         call_msg(4, "zig_search", json!({"name": "ArrayList"})),
         call_msg(5, "zig_members", json!({"type": "std.process.Init"})),
         call_msg(6, "zig_langref", json!({"term": "comptime"})),
-        call_msg(7, "zig_hover", json!({"file": "x.zig", "line": 0, "column": 0})),
+        call_msg(7, "zig_hover", json!({"file": "x.zig", "line": 1, "column": 1})),
         json!({"jsonrpc": "2.0", "id": 8, "method": "ping"}),
     ];
     let responses = mcp_session(&messages, &home);
@@ -556,10 +556,10 @@ fn zig_test_com_api_antiga_traz_ficha() {
         "    defer _ = gpa.deinit();\n",
         "}\n",
     );
-    let dir = zig_project("test-card", &[("old_gpa.zig", old_gpa)]);
+    let dir = TempDir(zig_project("test-card", &[("old_gpa.zig", old_gpa)]));
     let messages = vec![
         initialize_msg(),
-        call_msg(2, "zig_test", json!({"file": dir.join("old_gpa.zig").to_str().unwrap()})),
+        call_msg(2, "zig_test", json!({"file": dir.0.join("old_gpa.zig").to_str().unwrap()})),
     ];
     let responses = mcp_session(&messages, &toolchain_home());
     assert_eq!(responses.len(), 2);
@@ -571,8 +571,7 @@ fn zig_test_com_api_antiga_traz_ficha() {
     let cards = payload["cards"].as_array().unwrap();
     assert_eq!(cards.len(), 1, "payload: {payload}");
     assert_eq!(cards[0]["id"], "heap-gpa");
-    assert!(cards[0]["after"].as_str().unwrap().contains("DebugAllocator"));
-    let _ = fs::remove_dir_all(&dir);
+    assert!(cards[0]["after"].as_str().unwrap().contains("SafeAllocator"));
 }
 
 #[test]
@@ -602,42 +601,55 @@ fn zig_cards_devolve_fichas_mesmo_sem_toolchain() {
     let messages = vec![
         initialize_msg(),
         call_msg(2, "zig_cards", json!({})),
+        call_msg(3, "zig_cards", json!({"term": "fs-cwd"})),
+        call_msg(4, "zig_cards", json!({"term": "std"})),
+        call_msg(5, "zig_cards", json!({"term": "nao-existe-anvil-card"})),
     ];
     let responses = mcp_session(&messages, &home);
-    assert_eq!(responses.len(), 2);
-    let resp = &responses[1];
-    assert_eq!(resp["result"]["isError"], false, "resposta: {resp}");
-    let cards = tool_diags(resp);
-    let arr = cards.as_array().unwrap();
-    assert!(arr.len() >= 30, "esperadas >= 30 fichas, vieram {}", arr.len());
-    let ids: Vec<&str> = arr.iter().map(|c| c["id"].as_str().unwrap()).collect();
-    // As cinco originais continuam primeiras, na ordem.
-    assert_eq!(&ids[..5], &["fs-cwd", "process-args", "heap-gpa", "thread-sleep", "child-run"]);
-    let mut sorted = ids.clone();
-    sorted.sort();
-    sorted.dedup();
-    assert_eq!(ids.len(), sorted.len(), "ids repetidos: {ids:?}");
-    for card in arr {
-        let before = card["before"].as_str().unwrap();
-        let after = card["after"].as_str().unwrap();
-        assert!(!before.is_empty() && !after.is_empty());
-        let id = card["id"].as_str().unwrap();
-        if id.starts_with("build-") {
-            assert!(before.contains("build") && after.contains("build"), "ficha {id}");
-            // Nas fichas build-zon-* a mudança está no build.zon (arquivos
-            // extras): o build.zig pode ser idêntico nos dois lados.
-        } else {
-            assert_ne!(before, after, "ficha {id}");
-            assert!(before.contains("main") && after.contains("main"), "ficha {id}");
-        }
-        assert!(!card["explanation"].as_str().unwrap().is_empty());
-        // R6: origem nas notas oficiais ou na lib/std.
-        let source = card["source"].as_str().unwrap();
-        assert!(
-            source.starts_with("notas oficiais ") || source.contains("lib/std/"),
-            "source inválido: {source}"
-        );
-    }
+    assert_eq!(responses.len(), 5);
+
+    // Sem parâmetro: índice compacto em texto (perto de 7 mil chars, bem abaixo de 10 mil).
+    let idx_resp = &responses[1];
+    assert_eq!(idx_resp["result"]["isError"], false, "resposta: {idx_resp}");
+    let index = tool_text(idx_resp);
+    assert!(serde_json::from_str::<Value>(index).is_err(), "índice deve ser texto, não JSON");
+    assert!(index.chars().count() < 10_000, "índice longo: {}", index.chars().count());
+    let card_lines: Vec<&str> = index.lines().take_while(|l| !l.is_empty()).collect();
+    assert!(card_lines.len() >= 63, "esperadas >= 63 fichas, vieram {}", card_lines.len());
+    let first_five: Vec<&str> = card_lines[..5]
+        .iter()
+        .map(|l| l.split(':').next().unwrap())
+        .collect();
+    assert_eq!(first_five, vec!["fs-cwd", "process-args", "heap-gpa", "thread-sleep", "child-run"]);
+    assert!(index.contains("zig_cards") && index.contains("term"), "falta instrução no fim:\n{index}");
+
+    // Id exato: traz só aquela ficha inteira em JSON compacto.
+    let exact_resp = &responses[2];
+    assert_eq!(exact_resp["result"]["isError"], false, "resposta: {exact_resp}");
+    let exact_text = tool_text(exact_resp);
+    assert_eq!(exact_text.lines().count(), 1, "JSON do MCP deve ser compacto: {exact_text}");
+    let exact_arr = tool_diags(exact_resp);
+    let arr = exact_arr.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["id"], "fs-cwd");
+    assert!(arr[0]["before"].as_str().unwrap().contains("std.fs.cwd"));
+    assert!(arr[0]["after"].as_str().unwrap().contains("std.Io.Dir.cwd"));
+    assert!(!arr[0]["explanation"].as_str().unwrap().is_empty());
+    assert!(!arr[0]["source"].as_str().unwrap().is_empty());
+
+    // Termo amplo: no máximo 8 fichas + linha dizendo quantas ficaram de fora.
+    let many_resp = &responses[3];
+    assert_eq!(many_resp["result"]["isError"], false, "resposta: {many_resp}");
+    let many_text = tool_text(many_resp);
+    let (json_line, note_line) = many_text.split_once('\n').expect("esperava linha de omitidas");
+    let many_arr: Value = serde_json::from_str(json_line).unwrap();
+    assert_eq!(many_arr.as_array().unwrap().len(), 8);
+    assert!(note_line.contains("ficaram de fora"), "{note_line}");
+
+    // Nada encontrado: aviso em texto, não é erro.
+    let none_resp = &responses[4];
+    assert_eq!(none_resp["result"]["isError"], false, "resposta: {none_resp}");
+    assert!(tool_text(none_resp).contains("Nenhuma ficha encontrada"));
 }
 
 #[test]
@@ -652,12 +664,12 @@ fn zig_hover_devolve_assinatura_e_doc_do_zls() {
         "    return a + b;\n",
         "}\n",
     );
-    let dir = zig_project("hover", &[("soma.zig", src)]);
+    let dir = TempDir(zig_project("hover", &[("soma.zig", src)]));
     let messages = vec![
         initialize_msg(),
         call_msg(2, "zig_hover", json!({
-            "file": dir.join("soma.zig").to_str().unwrap(),
-            "line": 2, "column": 7,
+            "file": dir.0.join("soma.zig").to_str().unwrap(),
+            "line": 3, "column": 8,
         })),
     ];
     let responses = mcp_session(&messages, &toolchain_home());
@@ -667,7 +679,6 @@ fn zig_hover_devolve_assinatura_e_doc_do_zls() {
     let text = tool_text(resp);
     assert!(text.contains("fn soma(a: u32, b: u32) u32"), "texto: {text}");
     assert!(text.contains("Soma dois numeros."), "texto: {text}");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -675,14 +686,20 @@ fn zig_hover_parametros_invalidos_viram_32602() {
     let messages = vec![
         initialize_msg(),
         call_msg(2, "zig_hover", json!({"file": "x.zig"})),
-        call_msg(3, "zig_hover", json!({"file": "x.zig", "line": -1, "column": 0})),
-        call_msg(4, "zig_hover", json!({"file": "x.zig", "line": 0, "column": "a"})),
+        call_msg(3, "zig_hover", json!({"file": "x.zig", "line": -1, "column": 1})),
+        call_msg(4, "zig_hover", json!({"file": "x.zig", "line": 1, "column": "a"})),
+        call_msg(5, "zig_hover", json!({"file": "x.zig", "line": 0, "column": 1})),
+        call_msg(6, "zig_hover", json!({"file": "x.zig", "line": 1, "column": 0})),
     ];
     let responses = mcp_session(&messages, &toolchain_home());
-    assert_eq!(responses.len(), 4);
+    assert_eq!(responses.len(), 6);
     for resp in &responses[1..] {
         assert_eq!(resp["error"]["code"], -32602, "resposta: {resp}");
     }
+    let m_line0 = responses[4]["error"]["message"].as_str().unwrap();
+    assert!(m_line0.contains("line") && m_line0.contains(">= 1"), "{m_line0}");
+    let m_col0 = responses[5]["error"]["message"].as_str().unwrap();
+    assert!(m_col0.contains("column") && m_col0.contains(">= 1"), "{m_col0}");
 }
 
 #[test]
@@ -1507,4 +1524,278 @@ fn mcp_parametro_desconhecido_em_duas_ferramentas_vira_32602() {
     assert_eq!(responses[2]["error"]["code"], -32602);
     let m2 = responses[2]["error"]["message"].as_str().unwrap();
     assert!(m2.contains("args") && m2.contains("file") && m2.contains("timeout_ms"), "{m2}");
+}
+
+// ---------------------------------------------------------------------------
+// Item 5: tetos de resposta, langref/notes unificados, members compacto,
+// JSON compacto no MCP, hover base 1 (diagnóstico + acento + sem símbolo) e
+// ficha heap-page-size no scan/build.
+// ---------------------------------------------------------------------------
+
+/// Apaga a pasta temporária automaticamente ao sair do escopo, mesmo em falha.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn item5_langref_e_notes_tetos_subsecao_splat_e_notes_io() {
+    if !toolchain_available() {
+        return;
+    }
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_langref", json!({"term": "@splat"})),
+        call_msg(3, "zig_langref", json!({"term": "comptime"})),
+        call_msg(4, "zig_langref", json!({"term": "switch"})),
+        call_msg(5, "zig_notes", json!({"term": "Io"})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 5);
+
+    // @splat acha a subseção @splat com o texto só dela, bem abaixo de 9000 chars.
+    let splat = tool_text(&responses[1]);
+    assert_eq!(responses[1]["result"]["isError"], false);
+    assert!(splat.starts_with("== @splat (#splat) =="), "início:\n{}", &splat[..200.min(splat.len())]);
+    assert!(splat.contains("@splat(element: anytype)"), "{splat}");
+    assert!(splat.chars().count() <= 9_000, "len={}", splat.chars().count());
+
+    // comptime e switch cabem no teto de 9000 e trazem a linha final de outras seções.
+    for (resp, expected_hdr) in [
+        (&responses[2], "== comptime (#comptime) =="),
+        (&responses[3], "== switch (#switch) =="),
+    ] {
+        assert_eq!(resp["result"]["isError"], false);
+        let text = tool_text(resp);
+        assert!(text.starts_with(expected_hdr), "início: {}", text.lines().next().unwrap_or(""));
+        assert!(text.chars().count() <= 9_000, "len={}", text.chars().count());
+        let last = text.lines().last().unwrap_or("");
+        assert!(last.starts_with("Outras seções"), "última linha: {last}");
+    }
+
+    // notes Io começa pela 0.17.0 ou 0.16.0, não traz "Version" e respeita 9000 chars.
+    let notes_io = tool_text(&responses[4]);
+    assert_eq!(responses[4]["result"]["isError"], false);
+    assert!(
+        notes_io.starts_with("== Zig 0.17.0:") || notes_io.starts_with("== Zig 0.16.0:"),
+        "início: {}",
+        notes_io.lines().next().unwrap_or("")
+    );
+    assert!(!notes_io.contains("Version"), "não deveria trazer Version:\n{notes_io}");
+    assert!(notes_io.chars().count() <= 9_000, "len={}", notes_io.chars().count());
+    let last = notes_io.lines().last().unwrap_or("");
+    assert!(last.starts_with("Outras seções"), "última linha: {last}");
+}
+
+#[test]
+fn item5_members_tetos_dir_linux_c_e_filtro_assinatura_inteira() {
+    if !zls_available() {
+        return;
+    }
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_members", json!({"type": "std.Io.Dir"})),
+        call_msg(3, "zig_members", json!({"type": "std.Io.Dir", "filter": "CopyFileError"})),
+        call_msg(4, "zig_members", json!({"type": "std.os.linux"})),
+        call_msg(5, "zig_members", json!({"type": "std.c"})),
+        call_msg(6, "zig_members", json!({"type": "std.mem"})),
+        call_msg(7, "zig_members", json!({"type": "std.Io"})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 7);
+
+    // std.Io.Dir: <= 12000 chars, cada linha <= 200 chars.
+    let dir_txt = tool_text(&responses[1]);
+    assert_eq!(responses[1]["result"]["isError"], false);
+    assert!(dir_txt.chars().count() <= 12_000, "std.Io.Dir len={}", dir_txt.chars().count());
+    for line in dir_txt.lines() {
+        assert!(line.chars().count() <= 200, "linha > 200 ({}): {line}", line.chars().count());
+    }
+    assert!(dir_txt.contains("..."), "esperava assinatura longa cortada em std.Io.Dir");
+
+    // Com filtro <= 5 (CopyFileError): assinatura vem inteira (> 200 chars, sem corte).
+    let filtered = tool_text(&responses[2]);
+    assert_eq!(responses[2]["result"]["isError"], false);
+    let err_line = filtered
+        .lines()
+        .find(|l| l.contains("CopyFileError:"))
+        .unwrap_or_else(|| panic!("falta CopyFileError em:\n{filtered}"));
+    assert!(err_line.chars().count() > 200, "assinatura filtrada deveria vir inteira: {err_line}");
+    assert!(err_line.ends_with('}'), "assinatura filtrada cortada: {err_line}");
+
+    // std.mem e std.Io: grandes, mas mantêm a assinatura das funções de uso comum.
+    for (resp, nome, assinatura) in [
+        (&responses[5], "std.mem", "  fn splitScalar(comptime T: type, buffer: []const T, delimiter: T)"),
+        (&responses[6], "std.Io", "  fn sleep(io: Io, duration: Duration, clock: Clock)"),
+    ] {
+        assert_eq!(resp["result"]["isError"], false, "{nome}: {resp}");
+        let text = tool_text(resp);
+        assert!(text.chars().count() <= 12_000, "{nome} len={}", text.chars().count());
+        assert!(text.contains(assinatura), "{nome} sem assinaturas:\n{text}");
+        assert!(text.lines().all(|l| l.chars().count() <= 200), "{nome} com linha > 200:\n{text}");
+    }
+
+    // std.os.linux e std.c: caem para só nomes por seção, <= 12000, linhas <= 200, avisando filter.
+    for (resp, nome) in [(&responses[3], "std.os.linux"), (&responses[4], "std.c")] {
+        assert_eq!(resp["result"]["isError"], false, "{nome}: {resp}");
+        let text = tool_text(resp);
+        assert!(text.chars().count() <= 12_000, "{nome} len={}", text.chars().count());
+        assert!(text.contains("filter"), "{nome} sem dica de filter:\n{text}");
+        for line in text.lines() {
+            assert!(
+                line.chars().count() <= 200,
+                "{nome} linha > 200 ({}): {line}",
+                line.chars().count()
+            );
+        }
+    }
+}
+
+#[test]
+fn item5_json_compacto_nas_respostas_mcp() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = TempDir(zig_project(
+        "item5-compact",
+        &[("ok.zig", OK_ZIG), ("bad.zig", BAD_ZIG)],
+    ));
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_build", json!({"file": dir.0.join("bad.zig").to_str().unwrap()})),
+        call_msg(3, "zig_fmt", json!({"file": dir.0.join("ok.zig").to_str().unwrap()})),
+        call_msg(4, "zig_run", json!({"file": dir.0.join("ok.zig").to_str().unwrap()})),
+        call_msg(5, "zig_search", json!({"name": "ArrayList"})),
+        call_msg(6, "zig_cards", json!({"term": "heap-page-size"})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 6);
+    for (i, resp) in responses[1..].iter().enumerate() {
+        let text = tool_text(resp);
+        assert_eq!(
+            text.lines().count(),
+            1,
+            "resposta {} não está em JSON compacto:\n{}",
+            i + 2,
+            &text[..300.min(text.len())]
+        );
+        let _: Value = serde_json::from_str(text).expect("deveria ser JSON válido");
+    }
+}
+
+#[test]
+fn item5_hover_com_posicao_do_diagnostico_linha_com_acento_e_sem_simbolo() {
+    if !zls_available() {
+        return;
+    }
+    let src = concat!(
+        "/// Calcula o dobro do valor.\n",
+        "fn dobro(x: u32) u32 {\n",
+        "    return x * 2;\n",
+        "}\n",
+        "pub fn main() void {\n",
+        "    const acento = \"ação café\"; const ok = dobro(21);\n",
+        "    _ = acento;\n",
+        "    _ = ok;\n",
+        "    const errado: bool = dobro(10);\n",
+        "    _ = errado;\n",
+        "}\n",
+    );
+    let dir = TempDir(zig_project("item5-hover", &[("demo.zig", src)]));
+    let file = dir.0.join("demo.zig");
+    let file_str = file.to_str().unwrap();
+
+    // 1) Pega a posição exata de um diagnóstico real do zig_build.
+    let build_resps = mcp_session(
+        &[initialize_msg(), call_msg(2, "zig_build", json!({"file": file_str}))],
+        &toolchain_home(),
+    );
+    let diags = tool_diags(&build_resps[1]);
+    let diag = diags
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["line"].as_u64() == Some(9))
+        .unwrap_or_else(|| panic!("diagnóstico na linha 9 ausente: {diags}"));
+    let diag_line = diag["line"].as_u64().unwrap();
+    let diag_col = diag["column"].as_u64().unwrap();
+
+    // 2) Coluna em bytes (base 1, como o Zig conta) de `dobro` na linha 6, depois de "ação café".
+    let line6 = src.lines().nth(5).unwrap();
+    let byte_pos = line6.find("dobro").unwrap();
+    let byte_col = byte_pos as u64 + 1;
+    // Garante que bytes e caracteres realmente diferem nessa linha (há acentos antes).
+    assert!(byte_pos > line6[..byte_pos].chars().count());
+
+    let messages = vec![
+        initialize_msg(),
+        // Hover usando a posição copiada direto do diagnóstico.
+        call_msg(2, "zig_hover", json!({"file": file_str, "line": diag_line, "column": diag_col})),
+        // Hover numa linha com acentos antes do símbolo.
+        call_msg(3, "zig_hover", json!({"file": file_str, "line": 6, "column": byte_col})),
+        // Hover em posição sem símbolo (espaços no início da linha 6).
+        call_msg(4, "zig_hover", json!({"file": file_str, "line": 6, "column": 1})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 4);
+
+    let from_diag = tool_text(&responses[1]);
+    assert_eq!(responses[1]["result"]["isError"], false);
+    assert!(from_diag.contains("fn dobro(x: u32) u32"), "hover do diagnóstico ({diag_line}:{diag_col}):\n{from_diag}");
+    assert!(from_diag.contains("Calcula o dobro"), "{from_diag}");
+
+    let with_accent = tool_text(&responses[2]);
+    assert_eq!(responses[2]["result"]["isError"], false);
+    assert!(with_accent.contains("fn dobro(x: u32) u32"), "hover com acento (6:{byte_col}):\n{with_accent}");
+    assert!(with_accent.contains("Calcula o dobro"), "{with_accent}");
+
+    let no_sym = tool_text(&responses[3]);
+    assert_eq!(responses[3]["result"]["isError"], false);
+    assert!(no_sym.contains("const acento = \"ação café\";"), "deveria mostrar a linha de código:\n{no_sym}");
+}
+
+#[test]
+fn item5_scan_e_build_acham_std_mem_page_size_com_ficha_heap_page_size() {
+    if !zls_available() {
+        return;
+    }
+    let src = concat!(
+        "const std = @import(\"std\");\n",
+        "pub fn main() void {\n",
+        "    const p = std.mem.page_size;\n",
+        "    _ = p;\n",
+        "}\n",
+    );
+    let dir = TempDir(zig_project("item5-pagesize", &[("ps.zig", src)]));
+    let file_str = dir.0.join("ps.zig").to_str().unwrap().to_string();
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_scan", json!({"file": file_str})),
+        call_msg(3, "zig_build", json!({"file": file_str})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 3);
+
+    // zig_scan encontra std.mem.page_size com ficha heap-page-size.
+    assert_eq!(responses[1]["result"]["isError"], false);
+    let scan_payload = tool_diags(&responses[1]);
+    let findings = scan_payload["findings"].as_array().unwrap();
+    let f = findings
+        .iter()
+        .find(|f| f["name"] == "std.mem.page_size")
+        .unwrap_or_else(|| panic!("std.mem.page_size ausente: {scan_payload}"));
+    assert_eq!(f["card"], "heap-page-size");
+    let cards = scan_payload["cards"].as_array().unwrap();
+    let card = cards.iter().find(|c| c["id"] == "heap-page-size").unwrap();
+    assert!(card["after"].as_str().unwrap().contains("std.heap.pageSize()"));
+    assert!(card["after"].as_str().unwrap().contains("std.heap.page_size_min"));
+
+    // zig_build também anexa a ficha heap-page-size.
+    assert_eq!(responses[2]["result"]["isError"], true);
+    let build_payload = tool_diags(&responses[2]);
+    let build_cards = build_payload["cards"].as_array().unwrap();
+    assert!(build_cards.iter().any(|c| c["id"] == "heap-page-size"), "{build_payload}");
 }

@@ -4,8 +4,8 @@
 //! Suporta `hover` (sobre um arquivo no disco) e `members` (sobre documentos
 //! em memória via `didOpen`, sem gravar nada no disco), dividindo a mesma
 //! sessão LSP (`LspSession`: initialize → initialized → pedidos → shutdown →
-//! exit). Posições seguem a convenção LSP: linha e coluna base 0, coluna em
-//! unidades UTF-16.
+//! exit). `hover` recebe linha e coluna base 1 (coluna em bytes, como nos
+//! diagnósticos do Zig) e converte para base 0 / UTF-16 ao falar com o ZLS.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -23,8 +23,14 @@ use crate::toolchain::Toolchain;
 const SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 /// Teto de caracteres para o resumo de documentação (primeira frase).
 const DOC_SUMMARY_MAX_CHARS: usize = 120;
-/// Quantidade máxima de membros filtrados para mostrar documentação completa.
+/// Quantidade máxima de membros filtrados para mostrar assinatura e doc completas.
 const FULL_DOC_THRESHOLD: usize = 5;
+/// Teto de caracteres por linha na listagem de membros (sem filtro <= 5).
+pub const MAX_MEMBER_LINE_CHARS: usize = 200;
+/// Teto total de caracteres na listagem de membros antes de reduzir o detalhe.
+pub const MAX_MEMBERS_TOTAL_CHARS: usize = 12_000;
+/// Espaço mínimo restante na linha para incluir comentário `// ...`.
+const MIN_COMMENT_CHARS: usize = 15;
 /// Teto de sugestões parecidas quando um tipo não existe.
 const MAX_MEMBER_SUGGESTIONS: usize = 5;
 
@@ -338,7 +344,8 @@ impl LspSession {
 }
 
 /// Extrai o texto de `result.contents` (string, MarkupContent ou lista).
-fn hover_text(result: &Value) -> String {
+/// Devolve `None` quando o ZLS não encontrou símbolo na posição.
+fn hover_text(result: &Value) -> Option<String> {
     fn one(contents: &Value) -> String {
         match contents {
             Value::String(s) => s.clone(),
@@ -361,9 +368,46 @@ fn hover_text(result: &Value) -> String {
         other => one(other),
     };
     if text.trim().is_empty() {
-        "Sem hover para esta posição.".into()
+        None
     } else {
-        text
+        Some(text)
+    }
+}
+
+/// Converte posição base 1 (coluna em bytes, como nos diagnósticos do Zig)
+/// para posição LSP base 0 com coluna em unidades UTF-16. Se o deslocamento
+/// cair no meio de um caractere UTF-8, recua para o início desse caractere.
+pub fn byte_pos_to_utf16(text: &str, line: u32, column: u32) -> (u32, u32) {
+    let lsp_line = line.saturating_sub(1);
+    let byte_col = column.saturating_sub(1) as usize;
+    let utf16_col: usize = match text.lines().nth(lsp_line as usize) {
+        Some(src_line) => {
+            let mut idx = byte_col.min(src_line.len());
+            while idx > 0 && !src_line.is_char_boundary(idx) {
+                idx -= 1;
+            }
+            src_line[..idx].encode_utf16().count()
+        }
+        None => byte_col,
+    };
+    (lsp_line, utf16_col as u32)
+}
+
+/// Mensagem amigável quando não há símbolo no hover, mostrando a linha de
+/// código que está naquela posição para ajudar a ajustar a coluna.
+fn format_no_hover(source: &str, line: u32, column: u32) -> String {
+    let idx = line.saturating_sub(1) as usize;
+    match source.lines().nth(idx) {
+        Some(src_line) => {
+            format!("Sem símbolo na linha {line}, coluna {column}:\n{line}: {src_line}")
+        }
+        None => {
+            let total = source.lines().count();
+            let unidade = if total == 1 { "linha" } else { "linhas" };
+            format!(
+                "Sem símbolo na linha {line}, coluna {column} (o arquivo tem {total} {unidade})."
+            )
+        }
     }
 }
 
@@ -404,28 +448,31 @@ pub fn parse_completion_items(result: &Value) -> Vec<CompletionItem> {
         .collect()
 }
 
-/// Hover do ZLS sobre `file_arg` na linha e coluna dadas (base 0, coluna
-/// em unidades UTF-16, como no LSP). Devolve o texto do hover.
+/// Hover do ZLS sobre `file_arg` na linha e coluna dadas (base 1, coluna
+/// em bytes, como nos diagnósticos do Zig — convertida para UTF-16 ao chamar
+/// o ZLS). Sem símbolo na posição, devolve a linha de código correspondente.
 pub fn hover(tc: &Toolchain, file_arg: &str, line: u32, column: u32) -> Result<String, LspError> {
     let file = std::fs::canonicalize(file_arg)
         .map_err(|_| LspError::Io(format!("Arquivo não encontrado: {file_arg}")))?;
-    let text = std::fs::read_to_string(&file)
+    let source = std::fs::read_to_string(&file)
         .map_err(|e| LspError::Io(format!("Falha ao ler {}: {e}", file.display())))?;
+    let (lsp_line, lsp_col) = byte_pos_to_utf16(&source, line, column);
     let uri = file_uri(&file);
     let root_uri = file_uri(file.parent().unwrap_or(Path::new("/")));
 
     let mut sess = LspSession::start(tc, &root_uri)?;
-    sess.did_open(&uri, &text)?;
+    sess.did_open(&uri, &source)?;
     let resp = sess.request(
         "textDocument/hover",
         json!({
             "textDocument": { "uri": uri },
-            "position": { "line": line, "character": column },
+            "position": { "line": lsp_line, "character": lsp_col },
         }),
     )?;
-    let text = hover_text(&resp["result"]);
+    let out = hover_text(&resp["result"])
+        .unwrap_or_else(|| format_no_hover(&source, line, column));
     sess.close();
-    Ok(text)
+    Ok(out)
 }
 
 /// Divide um caminho de tipo nos pontos fora de parênteses (ex.:
@@ -701,6 +748,176 @@ fn format_member_signature(item: &CompletionItem, section: Section) -> String {
     }
 }
 
+/// Verdadeiro quando a documentação começa com "Deprecated" (sem diferenciar caixa).
+pub(crate) fn is_deprecated_doc(doc: &str) -> bool {
+    let trimmed = doc.trim_start();
+    trimmed
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("deprecated"))
+}
+
+/// Corta `s` em no máximo `max_chars` caracteres, terminando em `...`.
+fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let cut = s
+        .char_indices()
+        .nth(keep)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len());
+    format!("{}...", s[..cut].trim_end())
+}
+
+/// Quanto de cada membro entra na listagem, do mais completo ao mais curto.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Detail {
+    /// Assinatura e documentação inteiras (filtro com poucos membros).
+    Full,
+    /// Assinatura e a primeira frase da documentação.
+    Summary,
+    /// Só a assinatura; descontinuados levam o aviso e a frase original.
+    DeprecatedNote,
+    /// Só a assinatura; descontinuados levam o aviso curto.
+    DeprecatedTag,
+    /// Assinatura só em campos e nas funções de uso comum: tipos, constantes,
+    /// funções descontinuadas e implementações de vtable ficam com os nomes.
+    MainSignatures,
+    /// Só os nomes em todas as seções.
+    NamesOnly,
+}
+
+/// Aviso nos membros cuja documentação começa com "Deprecated".
+const DEPRECATED_TAG: &str = "  // descontinuado";
+
+/// Implementação interna de vtable (ex.: `failingDirStat` em `std.Io`): recebe
+/// o ponteiro opaco no primeiro parâmetro e não é chamada diretamente.
+fn is_vtable_impl(item: &CompletionItem) -> bool {
+    item.detail.as_deref().is_some_and(|d| d.contains("(userdata: ?*anyopaque"))
+}
+
+/// Monta a listagem por seção. Fora de `Detail::Full`, nenhuma linha passa de
+/// `MAX_MEMBER_LINE_CHARS`.
+fn render_member_sections(
+    type_name: &str,
+    groups: &[(&str, Section, &[&CompletionItem])],
+    detail: Detail,
+) -> String {
+    let mut out = String::from(type_name);
+    for &(title, sec, list) in groups {
+        if list.is_empty() {
+            continue;
+        }
+        let mut shown = list.to_vec();
+        let mut names: Vec<(&str, Vec<&CompletionItem>)> = Vec::new();
+        if detail == Detail::NamesOnly || (detail == Detail::MainSignatures && sec == Section::TypeOrConst) {
+            names.push((title, std::mem::take(&mut shown)));
+        } else if detail == Detail::MainSignatures && sec == Section::Function {
+            let (vtable, rest): (Vec<_>, Vec<_>) = shown.into_iter().partition(|i| is_vtable_impl(i));
+            let (old, main): (Vec<_>, Vec<_>) = rest
+                .into_iter()
+                .partition(|i| i.documentation.as_deref().is_some_and(is_deprecated_doc));
+            shown = main;
+            names.push(("funções descontinuadas:", old));
+            names.push(("implementações internas de vtable:", vtable));
+        }
+        if !shown.is_empty() {
+            out.push('\n');
+            out.push_str(title);
+        }
+        for item in shown {
+            let raw_sig = format_member_signature(item, sec);
+            out.push_str("\n  ");
+            if detail == Detail::Full {
+                out.push_str(&raw_sig);
+                push_full_doc(&mut out, item);
+            } else {
+                push_member_line(&mut out, item, &raw_sig, detail);
+            }
+        }
+        for (title, list) in names.iter().filter(|(_, list)| !list.is_empty()) {
+            out.push('\n');
+            out.push_str(title);
+            push_names(&mut out, list);
+        }
+    }
+    let total: usize = groups.iter().map(|(_, _, list)| list.len()).sum();
+    let shown = match detail {
+        Detail::MainSignatures => "assinatura só nos campos e nas funções de uso comum",
+        Detail::NamesOnly => "mostrando só os nomes",
+        _ => return out,
+    };
+    out.push_str(&format!(
+        "\n\nMuitos membros ({total} no total): {shown}. Use filter (ou --grep) para ver assinaturas e documentação."
+    ));
+    out
+}
+
+/// Documentação inteira, indentada embaixo da assinatura.
+fn push_full_doc(out: &mut String, item: &CompletionItem) {
+    for line in item.documentation.iter().flat_map(|doc| doc.lines()) {
+        if line.trim().is_empty() {
+            out.push('\n');
+        } else {
+            out.push_str("\n    ");
+            out.push_str(line.strip_prefix(' ').unwrap_or(line).trim_end());
+        }
+    }
+}
+
+/// Uma linha por membro: assinatura (cortada se preciso) e o comentário que
+/// `detail` permitir e couber.
+fn push_member_line(out: &mut String, item: &CompletionItem, raw_sig: &str, detail: Detail) {
+    let flat_sig = raw_sig.split_whitespace().collect::<Vec<_>>().join(" ");
+    let max_sig = MAX_MEMBER_LINE_CHARS.saturating_sub(2);
+    let doc = item.documentation.as_deref();
+    if detail == Detail::Summary {
+        let sig = truncate_with_ellipsis(&flat_sig, max_sig);
+        out.push_str(&sig);
+        let rem = max_sig.saturating_sub(sig.chars().count() + 5);
+        if let Some(doc) = doc.filter(|_| rem >= MIN_COMMENT_CHARS) {
+            let summary = first_sentence(doc, DOC_SUMMARY_MAX_CHARS.min(rem));
+            if !summary.is_empty() {
+                out.push_str("  // ");
+                out.push_str(&summary);
+            }
+        }
+        return;
+    }
+    let Some(doc) = doc.filter(|d| is_deprecated_doc(d)) else {
+        out.push_str(&truncate_with_ellipsis(&flat_sig, max_sig));
+        return;
+    };
+    let sig = truncate_with_ellipsis(&flat_sig, max_sig - DEPRECATED_TAG.chars().count());
+    out.push_str(&sig);
+    out.push_str(DEPRECATED_TAG);
+    if detail == Detail::DeprecatedNote {
+        let note = format!(": {}", first_sentence(doc, DOC_SUMMARY_MAX_CHARS));
+        let used = sig.chars().count() + DEPRECATED_TAG.chars().count();
+        if used + note.chars().count() <= max_sig {
+            out.push_str(&note);
+        }
+    }
+}
+
+/// Nomes separados por vírgula, em linhas de até `MAX_MEMBER_LINE_CHARS`.
+fn push_names(out: &mut String, list: &[&CompletionItem]) {
+    let mut line = String::from(" ");
+    for (idx, item) in list.iter().enumerate() {
+        let comma = if idx + 1 == list.len() { "" } else { "," };
+        let piece = format!(" {}{comma}", item.label);
+        if line.len() > 1 && line.chars().count() + piece.chars().count() > MAX_MEMBER_LINE_CHARS {
+            out.push('\n');
+            out.push_str(&line);
+            line = String::from(" ");
+        }
+        line.push_str(&piece);
+    }
+    out.push('\n');
+    out.push_str(&line);
+}
+
 /// Monta o texto puro de `members`/`zig_members` a partir dos itens já
 /// mesclados (função pura, testável sem ZLS).
 pub fn format_members(type_name: &str, items: &[CompletionItem], filter: Option<&str>) -> String {
@@ -726,54 +943,34 @@ pub fn format_members(type_name: &str, items: &[CompletionItem], filter: Option<
         }
     }
 
-    let show_full_doc = active_filter.is_some() && matched.len() <= FULL_DOC_THRESHOLD;
+    let show_full = active_filter.is_some() && matched.len() <= FULL_DOC_THRESHOLD;
     let mut fields = Vec::new();
     let mut funcs = Vec::new();
     let mut types = Vec::new();
-    for item in matched {
+    for item in &matched {
         match classify(item) {
-            Section::Field => fields.push(item),
-            Section::Function => funcs.push(item),
-            Section::TypeOrConst => types.push(item),
+            Section::Field => fields.push(*item),
+            Section::Function => funcs.push(*item),
+            Section::TypeOrConst => types.push(*item),
         }
     }
+    let groups: [(&str, Section, &[&CompletionItem]); 3] = [
+        ("campos:", Section::Field, &fields),
+        ("funções:", Section::Function, &funcs),
+        ("tipos e constantes:", Section::TypeOrConst, &types),
+    ];
 
-    let mut out = String::from(type_name);
-    for (title, sec, list) in [
-        ("campos:", Section::Field, fields),
-        ("funções:", Section::Function, funcs),
-        ("tipos e constantes:", Section::TypeOrConst, types),
-    ] {
-        if list.is_empty() {
-            continue;
-        }
-        out.push('\n');
-        out.push_str(title);
-        for item in list {
-            let sig = format_member_signature(item, sec);
-            out.push_str("\n  ");
-            out.push_str(&sig);
-            if let Some(doc) = &item.documentation {
-                if show_full_doc {
-                    for line in doc.lines() {
-                        if line.trim().is_empty() {
-                            out.push('\n');
-                        } else {
-                            out.push_str("\n    ");
-                            out.push_str(line.strip_prefix(' ').unwrap_or(line).trim_end());
-                        }
-                    }
-                } else {
-                    let summary = first_sentence(doc, DOC_SUMMARY_MAX_CHARS);
-                    if !summary.is_empty() {
-                        out.push_str("  // ");
-                        out.push_str(&summary);
-                    }
-                }
-            }
+    if show_full {
+        return render_member_sections(type_name, &groups, Detail::Full);
+    }
+    // Do mais completo ao mais curto, para no primeiro que couber no teto.
+    for detail in [Detail::Summary, Detail::DeprecatedNote, Detail::DeprecatedTag, Detail::MainSignatures] {
+        let text = render_member_sections(type_name, &groups, detail);
+        if text.chars().count() <= MAX_MEMBERS_TOTAL_CHARS {
+            return text;
         }
     }
-    out
+    render_member_sections(type_name, &groups, Detail::NamesOnly)
 }
 
 /// Remove `(...)` do fim de um segmento (ex.: `ArrayList(u8)` → `ArrayList`).
@@ -954,21 +1151,47 @@ mod tests {
     #[test]
     fn hover_text_extrai_markupcontent_string_e_lista() {
         let markup = json!({"contents": {"kind": "plaintext", "value": "fn soma() u32"}});
-        assert_eq!(hover_text(&markup), "fn soma() u32");
+        assert_eq!(hover_text(&markup).as_deref(), Some("fn soma() u32"));
         let string = json!({"contents": "const x: u32"});
-        assert_eq!(hover_text(&string), "const x: u32");
+        assert_eq!(hover_text(&string).as_deref(), Some("const x: u32"));
         let lista = json!({"contents": ["fn f()", {"kind": "markdown", "value": "doc"}]});
-        assert_eq!(hover_text(&lista), "fn f()\n\ndoc");
+        assert_eq!(hover_text(&lista).as_deref(), Some("fn f()\n\ndoc"));
     }
 
     #[test]
-    fn hover_vazio_vira_mensagem_amigavel() {
-        assert_eq!(hover_text(&json!({"contents": null})), "Sem hover para esta posição.");
-        assert_eq!(hover_text(&json!({})), "Sem hover para esta posição.");
-        assert_eq!(
-            hover_text(&json!({"contents": {"kind": "plaintext", "value": "  "}})),
-            "Sem hover para esta posição."
-        );
+    fn hover_vazio_devolve_none_e_mensagem_mostra_linha_de_codigo() {
+        assert_eq!(hover_text(&json!({"contents": null})), None);
+        assert_eq!(hover_text(&json!({})), None);
+        assert_eq!(hover_text(&json!({"contents": {"kind": "plaintext", "value": "  "}})), None);
+
+        let src = "const a = 1;\nconst b = soma(1, 2);\n";
+        let msg = format_no_hover(src, 2, 1);
+        assert!(msg.contains("linha 2, coluna 1"), "{msg}");
+        assert!(msg.contains("const b = soma(1, 2);"), "{msg}");
+
+        let fora = format_no_hover(src, 9, 1);
+        assert!(fora.contains("2 linhas"), "{fora}");
+    }
+
+    #[test]
+    fn byte_pos_to_utf16_converte_base_1_com_acentos_emoji_e_meio_de_caractere() {
+        let line = "    _ = \"é ☃ 😀\"; naoexiste(r);";
+        // 'n' de naoexiste está no byte 23 -> coluna 24 (base 1), que em UTF-16 é 18.
+        let byte_n = line.find("naoexiste").unwrap();
+        assert_eq!(byte_n + 1, 24);
+        assert_eq!(byte_pos_to_utf16(line, 1, 24), (0, 18));
+
+        // No meio do emoji '😀' (bytes 16..20): recua para o início dele (byte 16 -> UTF-16 13).
+        let byte_emoji = line.find('😀').unwrap();
+        assert_eq!(byte_emoji, 16);
+        let expected_before_emoji = line[..byte_emoji].encode_utf16().count() as u32;
+        assert_eq!(byte_pos_to_utf16(line, 1, (byte_emoji + 2) as u32), (0, expected_before_emoji));
+        assert_eq!(byte_pos_to_utf16(line, 1, (byte_emoji + 3) as u32), (0, expected_before_emoji));
+        assert_eq!(byte_pos_to_utf16(line, 1, (byte_emoji + 4) as u32), (0, expected_before_emoji));
+
+        // Coluna além do fim da linha não entra em pânico.
+        let full_utf16 = line.encode_utf16().count() as u32;
+        assert_eq!(byte_pos_to_utf16(line, 1, 999), (0, full_utf16));
     }
 
     #[test]
@@ -1175,6 +1398,154 @@ mod tests {
         let text = format_members("std.Demo", &items, Some("get"));
         assert!(text.contains("  // First sentence."), "{text}");
         assert!(!text.contains("Second paragraph."), "{text}");
+    }
+
+    #[test]
+    fn format_members_limita_linha_em_200_mas_traz_assinatura_inteira_com_filtro_ate_5() {
+        let big_err = format!("error{{{}}}", (0..40).map(|i| format!("ErroLongoNumero{i:02}")).collect::<Vec<_>>().join(","));
+        assert!(big_err.len() > 300);
+        let items = vec![CompletionItem {
+            label: "HugeError".into(),
+            kind: Some(22),
+            detail: Some(big_err.clone()),
+            documentation: Some("Long error set.".into()),
+        }];
+        let unfiltered = format_members("std.Demo", &items, None);
+        for line in unfiltered.lines() {
+            assert!(
+                line.chars().count() <= MAX_MEMBER_LINE_CHARS,
+                "linha > 200 ({}): {line}",
+                line.chars().count()
+            );
+        }
+        assert!(unfiltered.contains("..."), "{unfiltered}");
+
+        let filtered = format_members("std.Demo", &items, Some("HugeError"));
+        assert!(filtered.contains(&big_err), "assinatura filtrada foi cortada:\n{filtered}");
+    }
+
+    #[test]
+    fn format_members_tira_comentarios_e_cai_para_nomes_acima_de_12000() {
+        // 1) Com comentários passa de 12000, sem comentários cabe em 12000;
+        //    quem está descontinuado mantém "// descontinuado" (com frase original se couber em 200).
+        let mut medium: Vec<CompletionItem> = (0..95)
+            .map(|i| CompletionItem {
+                label: format!("funcaoMedia{i:03}"),
+                kind: Some(KIND_FUNCTION),
+                detail: Some("fn (a: usize, b: usize) usize".into()),
+                documentation: Some("Explicação longa o bastante para estourar o teto quando repetida muitas vezes seguidas.".into()),
+            })
+            .collect();
+        medium.push(CompletionItem {
+            label: "antigaCurta".into(),
+            kind: Some(KIND_FUNCTION),
+            detail: Some("fn (x: u8) void".into()),
+            documentation: Some("Deprecated; use `novaCurta`.".into()),
+        });
+        medium.push(CompletionItem {
+            label: "antigaLonga".into(),
+            kind: Some(KIND_FUNCTION),
+            detail: Some(format!("fn (a: {}, b: u8) void", "T".repeat(160))),
+            documentation: Some("Deprecated; use `novaLonga` com uma frase bem comprida.".into()),
+        });
+        let out_med = format_members("std.Medium", &medium, None);
+        assert!(out_med.chars().count() <= MAX_MEMBERS_TOTAL_CHARS, "len={}", out_med.chars().count());
+        assert!(!out_med.contains("Explicação longa"), "deveria ter tirado comentários comuns");
+        assert!(out_med.contains("fn funcaoMedia000("), "deveria manter assinaturas");
+        assert!(
+            out_med.contains("fn antigaCurta(x: u8) void  // descontinuado: Deprecated; use `novaCurta`."),
+            "falta frase original no descontinuado curto:\n{out_med}"
+        );
+        let longa_line = out_med
+            .lines()
+            .find(|l| l.contains("antigaLonga"))
+            .unwrap();
+        assert!(longa_line.ends_with("  // descontinuado"), "linha longa: {longa_line}");
+        for line in out_med.lines() {
+            assert!(
+                line.chars().count() <= MAX_MEMBER_LINE_CHARS,
+                "linha > 200 ({}): {line}",
+                line.chars().count()
+            );
+        }
+
+        // 2) Nem só as assinaturas das funções cabem em 12000 -> só nomes por seção + dica de filter.
+        let huge: Vec<CompletionItem> = (0..700)
+            .map(|i| {
+                let is_fn = i % 2 == 0;
+                CompletionItem {
+                    label: format!("sym{i:03}"),
+                    kind: Some(if is_fn { KIND_FUNCTION } else { 22 }),
+                    detail: Some(if is_fn {
+                        "fn (a: usize, b: usize, c: usize, d: usize) !usize".into()
+                    } else {
+                        "struct { campo_a: usize, campo_b: usize, campo_c: usize }".into()
+                    }),
+                    documentation: None,
+                }
+            })
+            .collect();
+        let out_huge = format_members("std.Huge", &huge, None);
+        assert!(out_huge.contains("funções:\n  sym000, sym002,"), "{}", &out_huge[..200]);
+        assert!(out_huge.contains("tipos e constantes:\n  sym001, sym003,"), "{out_huge}");
+        assert!(out_huge.contains("filter"), "falta dica de filter: {out_huge}");
+        for line in out_huge.lines() {
+            assert!(
+                line.chars().count() <= MAX_MEMBER_LINE_CHARS,
+                "linha > 200 ({}): {line}",
+                line.chars().count()
+            );
+        }
+    }
+
+    #[test]
+    fn format_members_encurta_por_etapas_antes_de_cair_para_nomes() {
+        let item = |label: String, kind, detail: String, doc: Option<&str>| CompletionItem {
+            label,
+            kind: Some(kind),
+            detail: Some(detail),
+            documentation: doc.map(Into::into),
+        };
+        let teto = |texto: &str| {
+            assert!(texto.chars().count() <= MAX_MEMBERS_TOTAL_CHARS, "len={}", texto.chars().count());
+            assert!(texto.lines().all(|l| l.chars().count() <= MAX_MEMBER_LINE_CHARS), "{texto}");
+        };
+        let antigas = |n: usize| {
+            (0..n).map(move |i| {
+                item(format!("antiga{i:03}"), KIND_FUNCTION, "fn (a: usize, b: usize) usize".into(),
+                    Some("Deprecated in favor of `outraFuncaoComNomeBemComprido`."))
+            })
+        };
+
+        // Só as frases dos descontinuados estouram: fica o aviso curto.
+        let frases: Vec<_> = antigas(130).collect();
+        let texto = format_members("std.Frases", &frases, None);
+        teto(&texto);
+        assert!(texto.contains("  fn antiga000(a: usize, b: usize) usize  // descontinuado\n"), "{texto}");
+        assert!(!texto.contains("outraFuncao") && !texto.contains("Muitos membros"), "{texto}");
+
+        // Nem assim cabe: as funções de uso comum mantêm a assinatura e o resto vira nome.
+        let mut mistura: Vec<_> = antigas(60).collect();
+        mistura.push(item("sleep".into(), KIND_FUNCTION, "fn (io: Io) void".into(), Some("Dorme.")));
+        mistura.push(item("campo".into(), KIND_FIELD, "u8".into(), None));
+        for i in 0..60 {
+            mistura.push(item(format!("failing{i:02}"), KIND_FUNCTION,
+                "fn (userdata: ?*anyopaque, dir: Dir, sub_path: []const u8) void".into(), None));
+            mistura.push(item(format!("Erro{i:02}"), 22, format!("error{{{}}}", "Aa,".repeat(50)), None));
+        }
+        let texto = format_members("std.Mistura", &mistura, None);
+        teto(&texto);
+        for parte in [
+            "campos:\n  campo: u8\n",
+            "funções:\n  fn sleep(io: Io) void\n",
+            "funções descontinuadas:\n  antiga000, antiga001,",
+            "implementações internas de vtable:\n  failing00, failing01,",
+            "tipos e constantes:\n  Erro00, Erro01,",
+            "(182 no total)",
+            "filter",
+        ] {
+            assert!(texto.contains(parte), "falta {parte:?} em:\n{texto}");
+        }
     }
 
     #[test]

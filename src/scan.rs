@@ -64,13 +64,17 @@ enum TokKind { Ident, Builtin, QIdent, Number, Str, Punct }
 #[derive(Debug, Clone, Copy)]
 struct Tok<'a> { kind: TokKind, text: &'a str, offset: usize }
 
-/// Passo num caminho estático: `.campo` ou argumentos `(T, ...)` de função que devolve `type`.
-enum Step<'a> { Field(&'a str), Call { args: &'a str, open_idx: usize } }
+/// Passo num caminho estático: `.campo` (guardando o offset do `.`) ou
+/// argumentos `(T, ...)` de função que devolve `type`.
+enum Step<'a> {
+    Field { name: &'a str, dot_offset: usize },
+    Call { args: &'a str, open_idx: usize },
+}
 
 /// Resultado de caminhar por um caminho `std...` consultando o ZLS.
 enum Walk<'a> {
     Done { path: String, completed: bool },
-    Missing { failing: String, full: String, seg: &'a str, names: Vec<String> },
+    Missing { failing: String, full: String, seg: &'a str, names: Vec<String>, dot_offset: usize },
 }
 
 /// Sessão ZLS com cache de consultas estáticas (A) por expressão `std...`.
@@ -103,14 +107,14 @@ impl ZlsCache {
                     if !self.is_type_fn(&path)? { return Ok(Walk::Done { path, completed: false }); }
                     path.push_str(args);
                 }
-                Step::Field(seg) => {
+                Step::Field { name: seg, dot_offset } => {
                     let items = self.members(&path)?;
                     if items.is_empty() { return Ok(Walk::Done { path, completed: false }); }
                     let Some(found) = items.iter().find(|it| it.label == seg) else {
                         let failing = format!("{path}.{seg}");
                         let full = append_fields(&failing, &steps[idx + 1..]);
                         let names = items.iter().map(|it| it.label.clone()).collect();
-                        return Ok(Walk::Missing { failing, full, seg, names });
+                        return Ok(Walk::Missing { failing, full, seg, names, dot_offset });
                     };
                     let next_call = matches!(steps.get(idx + 1), Some(Step::Call { .. }));
                     let stop = lsp::is_fn_item(found) && !(lsp::is_type_fn_item(found) && next_call);
@@ -126,7 +130,7 @@ impl ZlsCache {
 /// Anexa a `base` os `.campo` consecutivos no início de `steps`.
 fn append_fields(base: &str, steps: &[Step<'_>]) -> String {
     let mut out = base.to_string();
-    for f in steps.iter().map_while(|s| match s { Step::Field(f) => Some(*f), _ => None }) {
+    for f in steps.iter().map_while(|s| match s { Step::Field { name, .. } => Some(*name), _ => None }) {
         out.push_str(&format!(".{f}"));
     }
     out
@@ -184,9 +188,11 @@ fn line_starts(src: &str) -> Vec<usize> {
     std::iter::once(0).chain(lines).collect()
 }
 
-fn line_col(src: &str, starts: &[usize], offset: usize) -> (u32, u32) {
+/// Converte byte offset em `(linha, coluna)` base 1, com coluna em bytes
+/// desde o começo da linha (como nos diagnósticos do Zig).
+fn line_col(starts: &[usize], offset: usize) -> (u32, u32) {
     let idx = starts.partition_point(|&s| s <= offset).saturating_sub(1);
-    ((idx + 1) as u32, (src[starts[idx]..offset].chars().count() + 1) as u32)
+    ((idx + 1) as u32, (offset - starts[idx] + 1) as u32)
 }
 
 fn tok_at<'a>(tokens: &[Tok<'a>], i: usize) -> Option<&'a str> {
@@ -232,7 +238,7 @@ fn parse_chain<'a>(src: &'a str, tokens: &[Tok<'a>], start: usize) -> (usize, Ve
     while j < tokens.len() {
         if tok_at(tokens, j) == Some(".") {
             let Some(field) = ident_at(tokens, j + 1) else { break };
-            steps.push(Step::Field(field));
+            steps.push(Step::Field { name: field, dot_offset: tokens[j].offset });
             j += 2;
         } else if let Some(close) = match_delim(tokens, j, "(", ")", true) {
             let args = &src[tokens[j].offset..tokens[close].offset + 1];
@@ -357,11 +363,11 @@ fn scan_layer1(
             i = chain_start;
             continue;
         }
-        if let Walk::Missing { failing, full, seg, names } = zls.walk(base, &steps)? {
+        if let Walk::Missing { failing, full, seg, names, dot_offset } = zls.walk(base, &steps)? {
             let card = lookup_card(&full, &failing);
             let mut suggestions = card.map_or_else(|| search::suggest_names(&names, seg), |_| Vec::new());
             suggestions.truncate(MAX_SUGGESTIONS);
-            let (line, column) = line_col(src, starts, t.offset);
+            let (line, column) = line_col(starts, dot_offset);
             let card_id = card.map(|c| c.id);
             out.push(Finding { file: file.into(), line, column, name: failing, card: card_id, suggestions });
         }
@@ -459,7 +465,7 @@ fn find_build_param<'a>(file: &str, tokens: &[Tok<'a>]) -> Option<&'a str> {
 }
 
 /// Camada 2: aplica `Card.patterns` e padrões extras sobre os tokens de um arquivo.
-fn scan_layer2_tokens(file: &str, src: &str, starts: &[usize], tokens: &[Tok<'_>], out: &mut Vec<Finding>) {
+fn scan_layer2_tokens(file: &str, starts: &[usize], tokens: &[Tok<'_>], out: &mut Vec<Finding>) {
     let fns: HashSet<&str> = tokens.windows(2)
         .filter_map(|w| (w[0].text == "fn" && w[1].kind == TokKind::Ident).then_some(w[1].text))
         .collect();
@@ -470,7 +476,7 @@ fn scan_layer2_tokens(file: &str, src: &str, starts: &[usize], tokens: &[Tok<'_>
         if matches!(tokens[i].kind, TokKind::Str | TokKind::Number | TokKind::QIdent) { continue; }
         for &(card, pat) in &rules {
             if let Some(name) = match_pattern(tokens, i, pat, &fns, build_param) {
-                let (line, column) = line_col(src, starts, tokens[i].offset);
+                let (line, column) = line_col(starts, tokens[i].offset);
                 out.push(Finding { file: file.into(), line, column, name, card, suggestions: Vec::new() });
             }
         }
@@ -521,7 +527,7 @@ pub fn scan_path(tc: &Toolchain, target: &str) -> Result<ScanReport, ScanError> 
         let tokens = tokenize(&src);
         let mut local = Vec::new();
         scan_layer1(&file_str, &src, &starts, &tokens, &mut zls, &mut local).map_err(ScanError::Lsp)?;
-        scan_layer2_tokens(&file_str, &src, &starts, &tokens, &mut local);
+        scan_layer2_tokens(&file_str, &starts, &tokens, &mut local);
         local.sort_by(|a, b| (a.line, a.column, &a.name).cmp(&(b.line, b.column, &b.name)));
         local.dedup_by(|a, b| (a.line, a.column, &a.name) == (b.line, b.column, &b.name));
         let room = MAX_FINDINGS - findings.len();
@@ -562,7 +568,7 @@ mod tests {
         let starts = line_starts(src);
         let tokens = tokenize(src);
         let mut out = Vec::new();
-        scan_layer2_tokens(file, src, &starts, &tokens, &mut out);
+        scan_layer2_tokens(file, &starts, &tokens, &mut out);
         out
     }
 
@@ -1007,5 +1013,155 @@ pub fn build(builder: *B) void {
         let val = serde_json::to_value(&rep).unwrap();
         assert!(val["findings"][0].get("suggestions").is_none());
         let _ = std::fs::remove_file(&dup);
+    }
+
+    fn check_deprecated_chain(
+        origin: &str,
+        mut path: String,
+        steps: &[Step<'_>],
+        zls: &mut ZlsCache,
+        checked: &mut HashSet<String>,
+        deprecated: &mut Vec<String>,
+    ) {
+        for (idx, step) in steps.iter().enumerate() {
+            match *step {
+                Step::Call { args, .. } => {
+                    if !zls.is_type_fn(&path).unwrap() {
+                        break;
+                    }
+                    path.push_str(args);
+                }
+                Step::Field { name: seg, .. } => {
+                    let items = zls.members(&path).unwrap();
+                    let Some(found) = items.iter().find(|it| it.label == seg) else {
+                        break;
+                    };
+                    let full = format!("{path}.{seg}");
+                    checked.insert(full.clone());
+                    if let Some(doc) = found.documentation.as_deref() {
+                        if lsp::is_deprecated_doc(doc) {
+                            let summary = lsp::first_sentence(doc, 120);
+                            deprecated.push(format!("{origin}: {full} ({summary})"));
+                        }
+                    }
+                    let next_call = matches!(steps.get(idx + 1), Some(Step::Call { .. }));
+                    let stop = lsp::is_fn_item(found) && !(lsp::is_type_fn_item(found) && next_call);
+                    path = full;
+                    if stop {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_zig_source_deprecated(
+        origin: &str,
+        src: &str,
+        zls: &mut ZlsCache,
+        checked: &mut HashSet<String>,
+        deprecated: &mut Vec<String>,
+    ) {
+        let tokens = tokenize(src);
+        let (aliases, redefined) = extract_aliases(src, &tokens, zls).unwrap();
+        let mut i = 0;
+        while i < tokens.len() {
+            let t = tokens[i];
+            let prev = i.checked_sub(1).and_then(|p| tok_at(&tokens, p));
+            let (base, chain_start) = if is_std_import_at(&tokens, i) {
+                ("std".to_string(), i + 4)
+            } else if t.kind == TokKind::Ident
+                && !matches!(prev, Some("." | "const" | "var" | "fn" | "error"))
+                && aliases.contains_key(t.text)
+                && !redefined.contains(t.text)
+            {
+                (aliases[t.text].clone(), i + 1)
+            } else {
+                i += 1;
+                continue;
+            };
+            let (end, steps) = parse_chain(src, &tokens, chain_start);
+            if steps.is_empty() {
+                i = chain_start;
+                continue;
+            }
+            check_deprecated_chain(origin, base, &steps, zls, checked, deprecated);
+            i = steps
+                .iter()
+                .find_map(|s| match *s {
+                    Step::Call { open_idx, .. } => Some(open_idx + 1),
+                    _ => None,
+                })
+                .unwrap_or(end);
+        }
+    }
+
+    /// Todo caminho `std.*` do lado novo de todas as fichas e do guia
+    /// (`INSTRUCTIONS`) é consultado no ZLS numa única sessão: nenhum pode
+    /// ter documentação começando com "Deprecated".
+    #[test]
+    fn nenhum_caminho_std_das_fichas_ou_do_guia_esta_descontinuado() {
+        let Some(tc) = real_tc() else {
+            return;
+        };
+        let sess = LspSession::start(&tc, &lsp::file_uri(&tc.root)).unwrap();
+        let mut zls = ZlsCache { sess, memo: HashMap::new() };
+        let mut checked = HashSet::new();
+        let mut deprecated = Vec::new();
+
+        for card in cards::CARDS {
+            let origin = format!("ficha {}", card.id);
+            check_zig_source_deprecated(&origin, card.after, &mut zls, &mut checked, &mut deprecated);
+            for (name, content) in card.extra_after {
+                if name.ends_with(".zig") {
+                    let extra_origin = format!("ficha {} ({name})", card.id);
+                    check_zig_source_deprecated(
+                        &extra_origin,
+                        content,
+                        &mut zls,
+                        &mut checked,
+                        &mut deprecated,
+                    );
+                }
+            }
+        }
+
+        let guide = crate::mcp::INSTRUCTIONS;
+        let bytes = guide.as_bytes();
+        let mut pos = 0;
+        while let Some(rel) = guide[pos..].find("std.") {
+            let start = pos + rel;
+            let prev_is_ident = start > 0
+                && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+            if !prev_is_ident {
+                let tail = &guide[start..];
+                let toks = tokenize(tail);
+                let (_, steps) = parse_chain(tail, &toks, 1);
+                if !steps.is_empty() {
+                    check_deprecated_chain(
+                        "INSTRUCTIONS",
+                        "std".to_string(),
+                        &steps,
+                        &mut zls,
+                        &mut checked,
+                        &mut deprecated,
+                    );
+                }
+            }
+            pos = start + 4;
+        }
+        zls.sess.close();
+
+        assert!(
+            checked.len() >= 60,
+            "verificou poucos caminhos std.* ({}): {:?}",
+            checked.len(),
+            checked
+        );
+        assert!(
+            deprecated.is_empty(),
+            "caminhos std.* descontinuados encontrados:\n{}",
+            deprecated.join("\n")
+        );
     }
 }

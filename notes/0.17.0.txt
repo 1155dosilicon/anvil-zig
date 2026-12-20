@@ -2,13 +2,13 @@
 
 Download & Documentation
 
-Zig is a general-purpose programming language and toolchain for maintainingrobust,optimal, andreusablesoftware.
+Zig is a general-purpose programming language and toolchain for maintaining robust, optimal, and reusable software.
 
-Zig development is funded viaZig Software Foundation, a 501(c)(3) non-profit organization. Please consider a recurring donation so that we can offer more billable hours to our core team members. This is the most straightforward way to accelerate the project along theRoadmapto 1.0. If you needdonation receiptsor are looking to migrate away from GitHub Sponsors, we recommenddonating via Every.org.
+Zig development is funded via Zig Software Foundation, a 501(c)(3) non-profit organization. Please consider a recurring donation so that we can offer more billable hours to our core team members. This is the most straightforward way to accelerate the project along the Roadmap to 1.0. If you need donation receipts or are looking to migrate away from GitHub Sponsors, we recommend donating via Every.org.
 
-This release features5 months of work: changes from206 different contributors, spread among925 commits.
+This release features 5 months of work: changes from 206 different contributors, spread among 925 commits.
 
-Originally predicted to be shorter, this release cycle ended up substantial, with theBuild Systemreworked, including the introduction of theBuild Server Protocol, and theELF Linkerenhanced to the point where we expectIncremental Compilationto work for everyone on x86_64-linux.
+Originally predicted to be shorter, this release cycle ended up substantial, with the Build System reworked, including the introduction of the Build Server Protocol, and the ELF Linker enhanced to the point where we expect Incremental Compilation to work for everyone on x86_64-linux.
 
 ## Table of Contents§
 
@@ -36,37 +36,37 @@ Originally predicted to be shorter, this release cycle ended up substantial, wit
 
 - Language Stability Progress
 
-- @bitCastchanges
+- @bitCast changes
 
 - Formally Specified and Fuzzed Grammar
 
 - C Translation Moving to External Package
 
-- Added@backingIntand@fromBackingInt
+- Added @backingInt and @fromBackingInt
 
-- Added@SpirvType
+- Added @SpirvType
 
 - Array Multiplication Syntax Removed
 
-- Added@divCeil
+- Added @divCeil
 
-- @hasDeclReturnstrueOnly for Public Declarations
+- @hasDecl Returns true Only for Public Declarations
 
-- Allow Dereference and Coercion to Array Pointer ofcomptimeLength Slices
+- Allow Dereference and Coercion to Array Pointer of comptime Length Slices
 
-- void{}Syntax Removed
+- void{} Syntax Removed
 
-- errdeferCapture Removed
+- errdefer Capture Removed
 
-- i0Removed
+- i0 Removed
 
-- internalandlink_onceGlobal Linkage Removed
+- internal and link_once Global Linkage Removed
 
 - Standard Library
 
 - Deprecations
 
-- PotentialcontainsAtLeastScalarFootgun
+- Potential containsAtLeastScalar Footgun
 
 - StackFallbackAllocator Reworked and Renamed
 
@@ -76,27 +76,27 @@ Originally predicted to be shorter, this release cycle ended up substantial, wit
 
 - ArrayList Pointer Stability
 
-- debug.SafetyLockGains Support for Shared Locking
+- debug.SafetyLock Gains Support for Shared Locking
 
-- fmt.allocPrintmoved tomem.Allocator
+- fmt.allocPrint moved to mem.Allocator
 
 - Formatted Printing Enhancements
 
-- std.zon.parseReworked
+- std.zon.parse Reworked
 
-- Renamebit_setVariants and Deprecate the Managed One
+- Rename bit_set Variants and Deprecate the Managed One
 
-- Struct-Of-Arrays Style forstd.lang.Type
+- Struct-Of-Arrays Style for std.lang.Type
 
-- Renamelang.OptimizeModetolang.Optimize
+- Rename lang.OptimizeMode to lang.Optimize
 
 - lang.Optimize.runtimeSafety
 
 - @import("builtin") Deprecations
 
-- Handle Floats Correctly inmem.eqlandmem.findDiff
+- Handle Floats Correctly in mem.eql and mem.findDiff
 
-- DecoupleUriandnet.HostName
+- Decouple Uri and net.HostName
 
 - Build System
 
@@ -194,7 +194,7 @@ Originally predicted to be shorter, this release cycle ended up substantial, wit
 
 - zig fmt
 
-- Added--complexityFlag
+- Added --complexity Flag
 
 - Roadmap
 
@@ -204,69 +204,69 @@ Originally predicted to be shorter, this release cycle ended up substantial, wit
 
 ## Target Support§
 
-Zig supports a wide range of architectures and operating systems. TheSupport TableandAdditional Platformssections cover the targets that Zig can build programs for, while thezig-bootstrap READMEcovers the targets that the ZigCompileritself can be easily cross-compiled to run on.
+Zig supports a wide range of architectures and operating systems. The Support Table and Additional Platforms sections cover the targets that Zig can build programs for, while the zig-bootstrap README covers the targets that the Zig Compiler itself can be easily cross-compiled to run on.
 
 Notable changes:
 
-- aarch64-openbsdis now tested natively in Zig's CI, ensuring high-quality support going forward.
+- aarch64-openbsd is now tested natively in Zig's CI, ensuring high-quality support going forward.
 
-- aarch64-freebsdandaarch64-netbsdCI jobs now run on pull requests too, in addition tomasterpushes.
+- aarch64-freebsd and aarch64-netbsd CI jobs now run on pull requests too, in addition to master pushes.
 
-- An LLVM bugthat broke mostaarch64-windowsbinaries, including the ZigCompiler, has been worked around.
+- An LLVM bug that broke most aarch64-windows binaries, including the Zig Compiler, has been worked around.
 
-- The ZigCompilernow applies mandatory code hardening techniques when targetingaarch64-openbsdso that the resulting binaries actually work.
+- The Zig Compiler now applies mandatory code hardening techniques when targeting aarch64-openbsd so that the resulting binaries actually work.
 
-- Zig now provides stack traces on crashes and failed assertions on 32-bit ARM. Some workstill remainsfor Thumb-only targets.
+- Zig now provides stack traces on crashes and failed assertions on 32-bit ARM. Some work still remains for Thumb-only targets.
 
 - Zig now provides stack traces on crashes and failed assertions on SPARC.
 
 - Zig now handles pointer authentication opcodes when doing stack unwinding on AArch64.
 
-- Support for theloongarch32-linux-gnu[sf]targets has been added.
+- Support for the loongarch32-linux-gnu[sf] targets has been added.
 
-- Zig now has generally usable support for 64-bit SPARC, and especiallysparc64-linux. This is largely thanks to Zig's new ELF linker which now has better support for this target than LLD.
+- Zig now has generally usable support for 64-bit SPARC, and especially sparc64-linux. This is largely thanks to Zig's new ELF linker which now has better support for this target than LLD.
 
-- The ZigStandard Libraryhas been ported to the x32 and N32 ABIs on x86-64 and 64-bit MIPS, respectively. These are niche ILP32 ABIs that allow using the 64-bit instruction set while only having 32-bit pointers - the idea being to trade available address space for lower memory usage and better cache utilization.
+- The Zig Standard Library has been ported to the x32 and N32 ABIs on x86-64 and 64-bit MIPS, respectively. These are niche ILP32 ABIs that allow using the 64-bit instruction set while only having 32-bit pointers - the idea being to trade available address space for lower memory usage and better cache utilization.
 
-- Target information has been added for some game consoles:aarch64-switch,arm-gba,mipsel-psx, andpowerpc-wiiu
+- Target information has been added for some game consoles: aarch64-switch, arm-gba, mipsel-psx, and powerpc-wiiu
 
-- Very earlyxtensa-linuxsupport has been added to Zig. Note that, for now, this support can only be exercised via the C backend or the experimentalLLVMbackend.
+- Very early xtensa-linux support has been added to Zig. Note that, for now, this support can only be exercised via the C backend or the experimental LLVM backend.
 
-- The ZigStandard Librarynow has support forarc[eb]-linux,csky-linux, andm88k-openbsdwhen using the C backend.
+- The Zig Standard Library now has support for arc[eb]-linux, csky-linux, and m88k-openbsd when using the C backend.
 
-- The ZigStandard Librarynow has support for no-libcmicroblaze[el]-linux,sh[eb]-linux, andsparc-linux.
+- The Zig Standard Library now has support for no-libc microblaze[el]-linux, sh[eb]-linux, and sparc-linux.
 
-- Zig now enforces-mabi=ieeelongdoublefor all PowerPC targets. This is just a formalization of what was already reality; Zig has never supported the IBM "double-double" format forlong doubleand likely never will. As a result, this release drops support forpowerpc-linux-gnueabi[hf]because glibc only supports the "double-double" format on these targets. Thepowerpc-linux-musleabi[hf]targets remain supported as they use the IEEE format.
+- Zig now enforces -mabi=ieeelongdouble for all PowerPC targets. This is just a formalization of what was already reality; Zig has never supported the IBM "double-double" format for long double and likely never will. As a result, this release drops support for powerpc-linux-gnueabi[hf] because glibc only supports the "double-double" format on these targets. The powerpc-linux-musleabi[hf] targets remain supported as they use the IEEE format.
 
-- This release drops support forpowerpc64-linux-gnu. Zig has only ever supported linking ELFv2 binaries for 64-bit PowerPC, and glibc does not officially support ELFv2 on big endian - nor IEEElong double, as above.
+- This release drops support for powerpc64-linux-gnu. Zig has only ever supported linking ELFv2 binaries for 64-bit PowerPC, and glibc does not officially support ELFv2 on big endian - nor IEEE long double, as above.
 
 - Zig's ability to detect the native CPU model and features has been greatly enhanced across the board; this affects almost every architecture on every supported OS.
 
 - The baseline CPU model has been changed for some targets:
 
-- aarch64-haiku:cortex_a55
+- aarch64-haiku: cortex_a55
 
-- m68k-*:M68030
+- m68k-*: M68030
 
-- mips64-openbsd:octeon
+- mips64-openbsd: octeon
 
-- powerpc-netbsd:750
+- powerpc-netbsd: 750
 
-- powerpc64-freebsd:pwr8
+- powerpc64-freebsd: pwr8
 
-- powerpc64-linux:pwr8
+- powerpc64-linux: pwr8
 
-- powerpc64-openbsd:pwr9
+- powerpc64-openbsd: pwr9
 
-- s390x-*:arch11
+- s390x-*: arch11
 
-- sparc-*:generic
+- sparc-*: generic
 
-- sparc-linux:v9
+- sparc-linux: v9
 
-- sparc64-*:ultrasparc
+- sparc64-*: ultrasparc
 
-- xtensa-*:esp32
+- xtensa-*: esp32
 
 - In Zig's target query syntax, native libc version detection now only happens if the triple actually uses native libc (i.e. the ABI component is omitted). We expect this new behavior to better match people's mental model for how target queries work, particularly when considering how the OS component works.
 
@@ -276,15 +276,15 @@ Zig's level of support for various targets is broadly categorized into four tier
 
 ## Tier 1§
 
-- All non-experimentallanguagefeatures are known to work correctly.
+- All non-experimental language features are known to work correctly.
 
-- TheCompilercan generate machine code for this target without relying onLLVM.
+- The Compiler can generate machine code for this target without relying on LLVM.
 
-- The integratedfuzzerworks on this target (if applicable).
+- The integrated fuzzer works on this target (if applicable).
 
 ## Tier 2§
 
-- TheStandard Librarycross-platform abstractions have implementations for this target.
+- The Standard Library cross-platform abstractions have implementations for this target.
 
 - Failed assertions and crashes produce stack traces on this target.
 
@@ -294,13 +294,13 @@ Zig's level of support for various targets is broadly categorized into four tier
 
 ## Tier 3§
 
-- TheCompilercan generate machine code for this target by relying on an external backend such asLLVM.
+- The Compiler can generate machine code for this target by relying on an external backend such as LLVM.
 
-- TheLinkercan produce object files, libraries, and executables for this target.
+- The Linker can produce object files, libraries, and executables for this target.
 
 ## Tier 4§
 
-- TheCompilercan generate assembly or C source code for this target.
+- The Compiler can generate assembly or C source code for this target.
 
 ## Support Table§
 
@@ -308,7 +308,7 @@ In the following table, ✅ indicates full support, ❌ indicates no support, an
 
 Targets marked with 🪦 are obsolescent; the Zig compiler and standard library maintain best-effort support for them, but that support is expected to be removed eventually.
 
-TierTargetCode Gen.LinkerLang. Feat.Std. Lib.Stack TracesFuzzerlibcCI
+Tier Target Code Gen. Linker Lang. Feat. Std. Lib. Stack Traces Fuzzer libc CI
 
  | 1 | x86_64-linux | 🖥️⚡ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅
 
@@ -492,7 +492,7 @@ TierTargetCode Gen.LinkerLang. Feat.Std. Lib.Stack TracesFuzzerlibcCI
 
 The Zig standard library has minimum version requirements for some supported operating systems, which in turn affect the Zig compiler itself:
 
-OSVersion
+OS Version
 
  | Darwin | 15.0+
 
@@ -658,37 +658,37 @@ Zig also has varying levels of support for these targets, for which the tier sys
 
 ## Language Stability Progress§
 
-Since the release of Zig 0.16.0, a lot of progress has been made towards stabilizing the language. This is a key step in ourroadmap, and a requirement before tagging Zig 1.0.
+Since the release of Zig 0.16.0, a lot of progress has been made towards stabilizing the language. This is a key step in our roadmap, and a requirement before tagging Zig 1.0.
 
-In particular, since the last release, we have discussed and made decisions on many language proposals—accepting around 25 and rejecting around 125. At the time of writing, 23 undecided language proposals remain open on the Codeberg issue tracker, and 61 undecided language proposals remain open on the legacy GitHub issue tracker. Therefore, this effort represents a significant step towards finalizing the language design (althoughsomemajordecisionsremain).
+In particular, since the last release, we have discussed and made decisions on many language proposals—accepting around 25 and rejecting around 125. At the time of writing, 23 undecided language proposals remain open on the Codeberg issue tracker, and 61 undecided language proposals remain open on the legacy GitHub issue tracker. Therefore, this effort represents a significant step towards finalizing the language design (although some major decisions remain).
 
-## @bitCastchanges§
+## @bitCast changes§
 
-Zig 0.17.0 changes the definition of the@bitCastbuiltin.
+Zig 0.17.0 changes the definition of the @bitCast builtin.
 
-In many cases, the new behavior is equivalent to the old: in particular, casting between an integer type and another integer type is unaffected, as is casting between an integer type and apacked structorpacked union.
+In many cases, the new behavior is equivalent to the old: in particular, casting between an integer type and another integer type is unaffected, as is casting between an integer type and a packed struct or packed union.
 
-However, the semantics of@bitCastcalls involving array or vector types have changed.Unfortunately, this change has the potential to break existing code without triggering a compile error.. Therefore, it may be useful when upgrading to audit any@bitCastuses which involve array or vector types.
+However, the semantics of @bitCast calls involving array or vector types have changed. Unfortunately, this change has the potential to break existing code without triggering a compile error.. Therefore, it may be useful when upgrading to audit any @bitCast uses which involve array or vector types.
 
-The new definition of@bitCastis that it reinterprets thelogical bit representationof a value as a different type. The following types are considered to have logical bit representations:
+The new definition of @bitCast is that it reinterprets the logical bit representation of a value as a different type. The following types are considered to have logical bit representations:
 
 - void
 
 - bool
 
-- integer types, except forcomptime_int
+- integer types, except for comptime_int
 
-- floating-point types, except forcomptime_float
+- floating-point types, except for comptime_float
 
-- integer-backed typesenum(T),packed struct(T), andpacked union(T)
+- integer-backed types enum(T), packed struct(T), and packed union(T)
 
 - arrays or vectors of any of these types
 
 For integer and floating-point types, the logical bit representation starts with the least-significant bit and ends with the most-significant bit. For array and vector types, all elements' logical bit representations are concatenated in order starting with the first element.
 
-In practice, this means that the new@bitCastdefinition largely aligns with the old behavior on little-endian targets. Unlike the old behavior, the new behavior is fully endian-agnostic, i.e. the operation behaves the same regardless of the target endian.
+In practice, this means that the new @bitCast definition largely aligns with the old behavior on little-endian targets. Unlike the old behavior, the new behavior is fully endian-agnostic, i.e. the operation behaves the same regardless of the target endian.
 
-The new@bitCastdefinition disallows casts between some types whichwerepreviously allowed. In particular, casts involvingextern structorextern uniontypes are no longer permitted. In most cases, code which was using such casts is aiming to reinterpret the value's in-memory representation (sometimes called "type punning")—to achieve this, use@ptrCastor anextern union.
+The new @bitCast definition disallows casts between some types which were previously allowed. In particular, casts involving extern struct or extern union types are no longer permitted. In most cases, code which was using such casts is aiming to reinterpret the value's in-memory representation (sometimes called "type punning")—to achieve this, use @ptrCast or an extern union.
 
 bitcast_extern_struct.zig
 
@@ -762,13 +762,13 @@ Zig's formal grammar.peg and the actual language implementation did not agree in
 
 This problem is now fixed and unblocks future grammar changes and language specification work.
 
-At a high level, the approach was to write a tool that accepts Zig's grammar.peg as input and outputs a simple recursive descent parser. This generated parser is then used as an oracle for fuzz testing and the handwrittenstd.zig.Ast.parse()is compared against it. This approach ensures a single source of truth and allows for easy iteration as the grammar changes.
+At a high level, the approach was to write a tool that accepts Zig's grammar.peg as input and outputs a simple recursive descent parser. This generated parser is then used as an oracle for fuzz testing and the handwritten std.zig.Ast.parse() is compared against it. This approach ensures a single source of truth and allows for easy iteration as the grammar changes.
 
-More details:#36094
+More details: #36094
 
 ## C Translation Moving to External Package§
 
-@cImport was deprecated in Zig 0.16.0and is now removed. Furthermore, in this releasestd.Build.Step.TranslateCis deprecated in favor of an explicit package dependency onofficial ZSF translate-c package, which is the same implementation the build step provides, but offers moreconfiguration optionsfor the translated code, and has an independent release cadence from the main Zig toolchain.
+@cImport was deprecated in Zig 0.16.0 and is now removed. Furthermore, in this release std.Build.Step.TranslateC is deprecated in favor of an explicit package dependency on official ZSF translate-c package, which is the same implementation the build step provides, but offers more configuration options for the translated code, and has an independent release cadence from the main Zig toolchain.
 
 Upgrade guide:
 
@@ -824,19 +824,19 @@ zig fetch --save git+https://codeberg.org/ziglang/translate-c#zig-0.17.x
 
 ```
 
-## Added@backingIntand@fromBackingInt§
+## Added @backingInt and @fromBackingInt§
 
-The@backingIntand@fromBackingIntbuiltins are new. These builtins replace the now-deprecated@intFromEnumand@enumFromIntbuiltins (#35966).
+The @backingInt and @fromBackingInt builtins are new. These builtins replace the now-deprecated @intFromEnum and @enumFromInt builtins (#35966).
 
-@backingIntworks with all enums and with bitpacks withexplicitbacking integer types only. It also works with tagged unions, returning the backing integer of the active tag value. Anundefinedenum or bitpack yields anundefinedbacking integer.
+@backingInt works with all enums and with bitpacks with explicit backing integer types only. It also works with tagged unions, returning the backing integer of the active tag value. An undefined enum or bitpack yields an undefined backing integer.
 
-@fromBackingIntinfers its result type, which may be any enum or a bitpack with anexplicitbacking integer type. It takes a parameter of exactly that backing integer type. For enums, passing a backing integer that is eitherundefinedor would yield an invalid tag value results in safety-checked Illegal Behavior. For bitpacks, passing anundefinedbacking integer yields anundefinedbitpack.
+@fromBackingInt infers its result type, which may be any enum or a bitpack with an explicit backing integer type. It takes a parameter of exactly that backing integer type. For enums, passing a backing integer that is either undefined or would yield an invalid tag value results in safety-checked Illegal Behavior. For bitpacks, passing an undefined backing integer yields an undefined bitpack.
 
-@bitCastnow also performs a safety check for invalid tag values if its destination type is anenum.
+@bitCast now also performs a safety check for invalid tag values if its destination type is an enum.
 
-Also adds astd.meta.BackingIntfunction to get the result type of@backingInt.
+Also adds a std.meta.BackingInt function to get the result type of @backingInt.
 
-Zig now requires empty enums to havenoreturnas their backing integer because they are uninstantiable.
+Zig now requires empty enums to have noreturn as their backing integer because they are uninstantiable.
 
 Upgrade example:
 
@@ -865,11 +865,11 @@ Upgrade example:
 
 ```
 
-zig fmtautomatically performs this upgrade.
+zig fmt automatically performs this upgrade.
 
-## Added@SpirvType§
+## Added @SpirvType§
 
-SPIR-V has a number of types, such as images and samplers, that have no equivalent in Zig's type system. Previously, the only way to refer to one of them was through inline assembly, which made it impossible to declare a texture or a storage buffer as an ordinary global variable. Zig 0.17.0 implements accepted proposal#35240, adding the@SpirvTypebuiltin alongside the other type-creating builtins:
+SPIR-V has a number of types, such as images and samplers, that have no equivalent in Zig's type system. Previously, the only way to refer to one of them was through inline assembly, which made it impossible to declare a texture or a storage buffer as an ordinary global variable. Zig 0.17.0 implements accepted proposal #35240, adding the @SpirvType builtin alongside the other type-creating builtins:
 
 sample_code
 
@@ -878,13 +878,13 @@ sample_code
 @SpirvType(comptime options: std.lang.Type.Spirv) type
 ```
 
-- .samplercreates anOpTypeSampler.
+- .sampler creates an OpTypeSampler.
 
-- .imagecreates anOpTypeImage.
+- .image creates an OpTypeImage.
 
-- .sampled_imagecreates anOpTypeSampledImagefrom an image type whose usage is.sampled.
+- .sampled_image creates an OpTypeSampledImage from an image type whose usage is .sampled.
 
-- .runtime_arraycreates anOpTypeRuntimeArray. It supports indexing and exposes alenfield just like the array type.
+- .runtime_array creates an OpTypeRuntimeArray. It supports indexing and exposes a len field just like the array type.
 
 Using this builtin when not targeting SPIR-V is a compile error. The options are also validated against the target OS.
 
@@ -933,7 +933,7 @@ $ zig build-obj spirv_type.zig -target spirv32-vulkan
 
 ## Array Multiplication Syntax Removed§
 
-Array multiplication syntax (a ** b) has been removed in favor of@splat.
+Array multiplication syntax (a ** b) has been removed in favor of @splat.
 
 Migration:
 
@@ -961,9 +961,9 @@ Migration:
 
 ```
 
-## Added@divCeil§
+## Added @divCeil§
 
-The new@divCeilbuiltin performs integer division rounded toward positive infinity, complementing the existing@divTrunc,@divFloor, and@divExactbuiltins.
+The new @divCeil builtin performs integer division rounded toward positive infinity, complementing the existing @divTrunc, @divFloor, and @divExact builtins.
 
 sample_code
 
@@ -973,13 +973,13 @@ sample_code
 @divCeil(-5, 3) == -1
 ```
 
-As with the other division builtins, caller guarantees thatdenominator !=0and that result does not overflow.
+As with the other division builtins, caller guarantees that denominator != 0 and that result does not overflow.
 
-No morestd.math.divCeil(a, b)catchunreachable!
+No more std.math.divCeil(a, b) catch unreachable!
 
-## @hasDeclReturnstrueOnly for Public Declarations§
+## @hasDecl Returns true Only for Public Declarations§
 
-Previously,@hasDeclreturnedtruefor public declarations and declarations in the same file. Now, the behavior is the same independently of which file@hasDeclis in.
+Previously, @hasDecl returned true for public declarations and declarations in the same file. Now, the behavior is the same independently of which file @hasDecl is in.
 
 hasdecl.zig
 
@@ -1011,7 +1011,7 @@ All 1 tests passed.
 
 ```
 
-## Allow Dereference and Coercion to Array Pointer ofcomptimeLength Slices§
+## Allow Dereference and Coercion to Array Pointer of comptime Length Slices§
 
 Now allowed:
 
@@ -1024,11 +1024,11 @@ const array: [3]u16 = slice.*;
 const array_ptr: *const [3]u16 = slice;
 ```
 
-## void{}Syntax Removed§
+## void{} Syntax Removed§
 
-void{}is no longer valid syntax. Use{}instead (#15213).
+void{} is no longer valid syntax. Use {} instead (#15213).
 
-## errdeferCapture Removed§
+## errdefer Capture Removed§
 
 sample_code
 
@@ -1056,83 +1056,83 @@ fn processOneTarget(job: Job) void {
 
 ```
 
-## i0Removed§
+## i0 Removed§
 
-i0is no longer an allowed primitive integer type.
+i0 is no longer an allowed primitive integer type.
 
-This type was nonsensical, so does not have a direct alternative. However, any uses of it can almost certainly be transparently replaced withu0.
+This type was nonsensical, so does not have a direct alternative. However, any uses of it can almost certainly be transparently replaced with u0.
 
-## internalandlink_onceGlobal Linkage Removed§
+## internal and link_once Global Linkage Removed§
 
-Theinternalandlink_oncetags ofstd.lang.GlobalLinkagehave been removed as they had unclear semantics and incomplete support in codegen and linking (#36956). Any use oflink_onceis likely served byweak, while the replacement forinternalis to simply not@exportthe symbol in the first place.
+The internal and link_once tags of std.lang.GlobalLinkage have been removed as they had unclear semantics and incomplete support in codegen and linking (#36956). Any use of link_once is likely served by weak, while the replacement for internal is to simply not @export the symbol in the first place.
 
 ## Standard Library§
 
-- Addedf128support for@expand@exp2based on "Table-Driven Implementation of the Exponential Function in IEEE Floating-Point Arithmetic" by Ping Tak Peter Tang, adapted to work with 128-bit numbers (#31846).
+- Added f128 support for @exp and @exp2 based on "Table-Driven Implementation of the Exponential Function in IEEE Floating-Point Arithmetic" by Ping Tak Peter Tang, adapted to work with 128-bit numbers (#31846).
 
-- Addedstd.Io.Semaphore.waitTimeout(#31924).
+- Added std.Io.Semaphore.waitTimeout (#31924).
 
-- Addedstd.spirvhelpers for sampling, querying, and writing images (#36187).
+- Added std.spirv helpers for sampling, querying, and writing images (#36187).
 
-- ArrayHashMap.setKeyno longer recomputes the entire index (#32136).
+- ArrayHashMap.setKey no longer recomputes the entire index (#32136).
 
-- std.Target.parseCpuModelnow returns optional rather than error.
+- std.Target.parseCpuModel now returns optional rather than error.
 
 - std.debug.Pdb: deduplicate inline source locations (#35438).
 
-- hash.crcfull namespace audit (#35952).
+- hash.crc full namespace audit (#35952).
 
-- std.fs.pathadd appending variants forrelativeandresolve(#36784).
+- std.fs.path add appending variants for relative and resolve (#36784).
 
 ## Deprecations§
 
-- std.heap.memory_pool.AlignedManagedremoved in favor ofstd.heap.memory_pool.Aligned.
+- std.heap.memory_pool.AlignedManaged removed in favor of std.heap.memory_pool.Aligned.
 
-- std.heap.memory_pool.ExtraManagedremoved in favor ofstd.heap.memory_pool.Extra.
+- std.heap.memory_pool.ExtraManaged removed in favor of std.heap.memory_pool.Extra.
 
-- Deprecatedstd.builtinin favor ofstd.lang.
+- Deprecated std.builtin in favor of std.lang.
 
-- Deprecatedstd.meta.fieldInfoin favor of@typeInfo.
+- Deprecated std.meta.fieldInfo in favor of @typeInfo.
 
-- Deprecatedstd.meta.fieldNamesin favor of@typeInfo.
+- Deprecated std.meta.fieldNames in favor of @typeInfo.
 
-- Deprecatedstd.meta.fieldTypesin favor of@typeInfo.
+- Deprecated std.meta.fieldTypes in favor of @typeInfo.
 
-- Deprecatedstd.DoublyLinkedList.popin favor ofstd.DoublyLinkedList.popLast.
+- Deprecated std.DoublyLinkedList.pop in favor of std.DoublyLinkedList.popLast.
 
-- Renamedstd.gputostd.spirv.
+- Renamed std.gpu to std.spirv.
 
-- Removedstd.ascii.indexOfIgnoreCasein favor ofstd.ascii.findIgnoreCase.
+- Removed std.ascii.indexOfIgnoreCase in favor of std.ascii.findIgnoreCase.
 
-- Removedstd.ascii.indexOfIgnoreCasePosin favor ofstd.ascii.findIgnoreCasePos.
+- Removed std.ascii.indexOfIgnoreCasePos in favor of std.ascii.findIgnoreCasePos.
 
-- Removedstd.ascii.indexOfIgnoreCasePosLinearin favor ofstd.ascii.findIgnoreCasePosLinear.
+- Removed std.ascii.indexOfIgnoreCasePosLinear in favor of std.ascii.findIgnoreCasePosLinear.
 
-- Removedstd.bit_set.Integer.initEmptyin favor ofstd.bit_set.Integer.empty.
+- Removed std.bit_set.Integer.initEmpty in favor of std.bit_set.Integer.empty.
 
-- Removedstd.bit_set.Integer.initFullin favor ofstd.bit_set.Integer.full.
+- Removed std.bit_set.Integer.initFull in favor of std.bit_set.Integer.full.
 
-- Removedstd.bit_set.Array.initEmptyin favor ofstd.bit_set.Array.empty.
+- Removed std.bit_set.Array.initEmpty in favor of std.bit_set.Array.empty.
 
-- Removedstd.bit_set.Array.initFullin favor ofstd.bit_set.Array.full.
+- Removed std.bit_set.Array.initFull in favor of std.bit_set.Array.full.
 
-- Removedstd.enums.EnumSet.initEmptyin favor ofstd.enums.EnumSet.empty.
+- Removed std.enums.EnumSet.initEmpty in favor of std.enums.EnumSet.empty.
 
-- Removedstd.enums.EnumSet.initFullin favor ofstd.enums.EnumSet.full.
+- Removed std.enums.EnumSet.initFull in favor of std.enums.EnumSet.full.
 
-- Renamedstd.mem.containsAtLeastScalar2tostd.mem.containsAtLeastScalar, replacing the deprecatedcontainsAtLeastScalar.
+- Renamed std.mem.containsAtLeastScalar2 to std.mem.containsAtLeastScalar, replacing the deprecated containsAtLeastScalar.
 
-- Removedstd.mem.readPackedIntNativein favor ofstd.mem.readPackedInt.
+- Removed std.mem.readPackedIntNative in favor of std.mem.readPackedInt.
 
-- Removedstd.mem.readPackedIntForeignin favor ofstd.mem.readPackedInt.
+- Removed std.mem.readPackedIntForeign in favor of std.mem.readPackedInt.
 
-- Removedstd.mem.writePackedIntNativein favor ofstd.mem.writePackedInt.
+- Removed std.mem.writePackedIntNative in favor of std.mem.writePackedInt.
 
-- Removedstd.mem.writePackedIntForeignin favor ofstd.mem.writePackedInt.
+- Removed std.mem.writePackedIntForeign in favor of std.mem.writePackedInt.
 
-## PotentialcontainsAtLeastScalarFootgun§
+## Potential containsAtLeastScalar Footgun§
 
-The previously deprecatedcontainsAtLeastScalarhas been replaced withcontainsAtLeastScalar2, which has a similar enough API that usage sites may still compile but now be incorrect since theelementandminimumparameters have swapped places.
+The previously deprecated containsAtLeastScalar has been replaced with containsAtLeastScalar2, which has a similar enough API that usage sites may still compile but now be incorrect since the element and minimum parameters have swapped places.
 
 Migration guide:
 
@@ -1154,17 +1154,17 @@ const result = containsAtLeastScalar(u8, "aa", 'a', 1);
 
 ## StackFallbackAllocator Reworked and Renamed§
 
-std.heap.StackFallbackAllocatoris an abstraction that is useful for the "small vec" optimization, in which common cases can fit on a pre-allocated stack buffer, but rare cases need dynamic heap allocation. The previous design had a few problems:
+std.heap.StackFallbackAllocator is an abstraction that is useful for the "small vec" optimization, in which common cases can fit on a pre-allocated stack buffer, but rare cases need dynamic heap allocation. The previous design had a few problems:
 
 - There was no way to specify the alignment of the buffer.
 
 - It was generic over the size of the buffer.
 
-- Calling.allocator().get()mutated the type, unlike all other allocators,requiring a runtime safety check.
+- Calling .allocator().get() mutated the type, unlike all other allocators, requiring a runtime safety check.
 
 Now, the buffer is provided as an argument, like most other std APIs that need a buffer.
 
-Consequently,StackFallbackAllocatorhas been renamed toBufferFirstAllocator, andstd.heap.stackFallbackhas been removed.
+Consequently, StackFallbackAllocator has been renamed to BufferFirstAllocator, and std.heap.stackFallback has been removed.
 
 Migration guide:
 
@@ -1192,21 +1192,21 @@ const allocator = stack.allocator();
 
 ## SafeAllocator Introduced§
 
-std.heap.DebugAllocatoris replaced by a thread-safe allocator with the following guarantees:
+std.heap.DebugAllocator is replaced by a thread-safe allocator with the following guarantees:
 
-- deinitreports all leaks and frees all backing memory.
+- deinit reports all leaks and frees all backing memory.
 
 - All allocation mismatches result in either a panic or segmentation fault.
 
-- Allocations from otherSafeAllocatorinstances cause a panic (ifOptions.canarydiffer).
+- Allocations from other SafeAllocator instances cause a panic (if Options.canary differ).
 
 - Double frees and operation (resize, remap, and free) races panic or segmentation fault.
 
 Given the backing allocator does not reuse memory, it does not reuse memory either and most writes after free will segmentation fault or are eventually detected and panic.
 
-std.heap.DebugAllocatorandstd.heap.Checkare deprecated.
+std.heap.DebugAllocator and std.heap.Check are deprecated.
 
-Every allocation is trailed by anAllocFooterwhich contains metadata for the allocation and stack traces. It is protected by a checksum to catch corruption from allocation overwrites and report canary mismatches. An allocation's memory has a minimum alignment ofAllocFooterso that the footer is at a fixed offset determined from the allocation size. An allocation's memory is stored either:
+Every allocation is trailed by an AllocFooter which contains metadata for the allocation and stack traces. It is protected by a checksum to catch corruption from allocation overwrites and report canary mismatches. An allocation's memory has a minimum alignment of AllocFooter so that the footer is at a fixed offset determined from the allocation size. An allocation's memory is stored either:
 
 - Inside linearly-filled buckets for small allocations.
 
@@ -1218,7 +1218,7 @@ In the case of producer-consumer operations, acquire/release ordering is assumed
 
 Two fuzz tests have also been added for the allocator. They check that there is no memory reuse, that returned memory is writable, and that it is not overwritten. The multi-threaded fuzz test spawns a number of worker threads which are used for all the test runs. I have run these tests extensively under TSAN.
 
-Building the standard library tests with an-Osafecompiler build and-Ddebug-allocator:
+Building the standard library tests with an -Osafe compiler build and -Ddebug-allocator:
 
 ```
 
@@ -1244,11 +1244,11 @@ Benchmark 2 (3 runs): ./branch-out/bin/zig test --zig-lib-dir lib lib/std/std.zi
 
 ## ArrayList§
 
-- getLastOrNullhas been deprecated and renamed tolast
+- getLastOrNull has been deprecated and renamed to last
 
-- getLasthas been deprecated in favor oflastcombined with.?
+- getLast has been deprecated in favor of last combined with .?
 
-- lastPtrhas been added which returns?*T
+- lastPtr has been added which returns ?*T
 
 Upgrade guide:
 
@@ -1280,11 +1280,11 @@ This is an enhancement that can help track down ArrayList usage bugs faster (#36
 
 Devlog Entry
 
-## debug.SafetyLockGains Support for Shared Locking§
+## debug.SafetyLock Gains Support for Shared Locking§
 
-The existinglockandunlockmethods continue to act exclusively. They should be used when data may be mutated. New methods,lockSharedandunlockShared, may be used for shared locking in situations where multiple independent users are reading but not mutating data.
+The existing lock and unlock methods continue to act exclusively. They should be used when data may be mutated. New methods, lockShared and unlockShared, may be used for shared locking in situations where multiple independent users are reading but not mutating data.
 
-## fmt.allocPrintmoved tomem.Allocator§
+## fmt.allocPrint moved to mem.Allocator§
 
 sample_code
 
@@ -1304,13 +1304,13 @@ try arena.print("{s}={d}", .{ x, y });
 
 ## Formatted Printing Enhancements§
 
-The"{q}"specifier which escapes strings so that they can appear in double-quoted string literals has relaxed escaping rules such that UTF-8 encoded data can pass through unmangled.
+The "{q}" specifier which escapes strings so that they can appear in double-quoted string literals has relaxed escaping rules such that UTF-8 encoded data can pass through unmangled.
 
-"{qf}"is introduced for double-quote escaping the output of aformat().
+"{qf}" is introduced for double-quote escaping the output of a format().
 
-## std.zon.parseReworked§
+## std.zon.parse Reworked§
 
-std.zon.parsenow takes struct args and allocates both its results and diagnostics from an arena.
+std.zon.parse now takes struct args and allocates both its results and diagnostics from an arena.
 
 Migration guide:
 
@@ -1353,31 +1353,31 @@ const result = std.zon.parse.fromSlice(MyZonType, .{
 
 Some methods were renamed:
 
-- fromSliceAlloc➡️fromSlice
+- fromSliceAlloc ➡️ fromSlice
 
-- fromSlice➡️fromSliceNoAlloc
+- fromSlice ➡️ fromSliceNoAlloc
 
 - The other "from" methods were renamed following this same scheme.
 
-"updateFrom" variants such asupdateFromSlicewere added. These update an in memory value, overwriting the value's fields with fields specified in the ZON source. This can be useful when using ZON to load configuration files with varying precedence, for example a text editor that has a global config file and a per-project config file.
+"updateFrom" variants such as updateFromSlice were added. These update an in memory value, overwriting the value's fields with fields specified in the ZON source. This can be useful when using ZON to load configuration files with varying precedence, for example a text editor that has a global config file and a per-project config file.
 
-## Renamebit_setVariants and Deprecate the Managed One§
+## Rename bit_set Variants and Deprecate the Managed One§
 
 Renames the types for consistency, deprecating the previous names and the managed variant.
 
-- std.bit_set.IntegerBitSet➡️std.bit_set.Integer
+- std.bit_set.IntegerBitSet ➡️ std.bit_set.Integer
 
-- std.bit_set.ArrayBitSet➡️std.bit_set.Array
+- std.bit_set.ArrayBitSet ➡️ std.bit_set.Array
 
-- std.StaticBitset,std.bit_set.StaticBitSet➡️std.bit_set.Static
+- std.StaticBitset, std.bit_set.StaticBitSet ➡️ std.bit_set.Static
 
-- std.DynamicBitSetUnmanaged,std.bit_set.DynamicBitSetUnmanaged➡️std.bit_set.Dynamic
+- std.DynamicBitSetUnmanaged, std.bit_set.DynamicBitSetUnmanaged ➡️ std.bit_set.Dynamic
 
-- std.DynamicBitSet,std.bit_set.DynamicBitSet➡️std.bit_set.DynamicManaged(deprecated)
+- std.DynamicBitSet, std.bit_set.DynamicBitSet ➡️ std.bit_set.DynamicManaged (deprecated)
 
-## Struct-Of-Arrays Style forstd.lang.Type§
+## Struct-Of-Arrays Style for std.lang.Type§
 
-When doing type reflection, structs and unions return their information in struct-of-arrays style(#35234).
+When doing type reflection, structs and unions return their information in struct-of-arrays style (#35234).
 
 ```
 
@@ -1399,41 +1399,41 @@ When doing type reflection, structs and unions return their information in struc
 
 ```
 
-## Renamelang.OptimizeModetolang.Optimize§
+## Rename lang.OptimizeMode to lang.Optimize§
 
 And remove "release" from the enum tag names.
 
-No functional change, however, despite the addition of backwards-compatibile declarations in this patch, it is breaking because expressions that use==or!=operators will not able to use the deprecated names.
+No functional change, however, despite the addition of backwards-compatibile declarations in this patch, it is breaking because expressions that use == or != operators will not able to use the deprecated names.
 
-- std.lang:OptimizeMode➡️Optimize
+- std.lang: OptimizeMode ➡️ Optimize
 
-- Debug➡️-debug
+- Debug ➡️- debug
 
-- ReleaseSafe➡️-safe
+- ReleaseSafe ➡️- safe
 
-- ReleaseFast➡️-fast
+- ReleaseFast ➡️- fast
 
-- ReleaseSmall➡️-small
+- ReleaseSmall ➡️- small
 
 ## lang.Optimize.runtimeSafety§
 
-std.lang.Optimize.runtimeSafetyis preferred as an alternative tostd.debug.runtime_safetysince it will offer callsites knowledge about their own module rather than standard library module.
+std.lang.Optimize.runtimeSafety is preferred as an alternative to std.debug.runtime_safety since it will offer callsites knowledge about their own module rather than standard library module.
 
 ## @import("builtin") Deprecations§
 
-The redundant constantscpu,os,abi, andobject_formatin@import("builtin")have been deprecated and will be removed in 0.18.0. Please replace any usage with the corresponding fields on thetargetconstant:
+The redundant constants cpu, os, abi, and object_format in @import("builtin") have been deprecated and will be removed in 0.18.0. Please replace any usage with the corresponding fields on the target constant:
 
-- @import("builtin").cpu➡️@import("builtin").target.cpu
+- @import("builtin").cpu ➡️ @import("builtin").target.cpu
 
-- @import("builtin").os➡️@import("builtin").target.os
+- @import("builtin").os ➡️ @import("builtin").target.os
 
-- @import("builtin").abi➡️@import("builtin").target.abi
+- @import("builtin").abi ➡️ @import("builtin").target.abi
 
-- @import("builtin").object_format➡️@import("builtin").target.ofmt
+- @import("builtin").object_format ➡️ @import("builtin").target.ofmt
 
-## Handle Floats Correctly inmem.eqlandmem.findDiff§
+## Handle Floats Correctly in mem.eql and mem.findDiff§
 
-The functionsstd.mem.eqlandstd.mem.findDiffshort-circuit when their two inputs are slices to the same memory. This short-circuiting is only correct when the==operator, for the given type, is reflexive. This isn't the case for floats, as for examplestd.math.nan(f64) != std.math.nan(f64). The change in this PR disables that optimisation when working on float slices.
+The functions std.mem.eql and std.mem.findDiff short-circuit when their two inputs are slices to the same memory. This short-circuiting is only correct when the == operator, for the given type, is reflexive. This isn't the case for floats, as for example std.math.nan(f64) != std.math.nan(f64). The change in this PR disables that optimisation when working on float slices.
 
 Previously-failing, now-succeeding tests:
 
@@ -1446,11 +1446,11 @@ try std.testing.expect(!std.mem.eql(f64, &x, &x));
 try std.testing.expectEqual(1, std.mem.findDiff(f64, &x, &x));
 ```
 
-## DecoupleUriandnet.HostName§
+## Decouple Uri and net.HostName§
 
-Uri was sometimes using HostName.validate forhost(in resolveInPlace) and sometimes not (in parseAfterScheme). On its own, this was a problem, but the bigger problem is that RFC3986 (Uri) has a much different idea of what a valid host name is than RFC1123 (HostName), and so just making Uri consistently use HostName.validate would make Uri less useful overall.
+Uri was sometimes using HostName.validate for host (in resolveInPlace) and sometimes not (in parseAfterScheme). On its own, this was a problem, but the bigger problem is that RFC3986 (Uri) has a much different idea of what a valid host name is than RFC1123 (HostName), and so just making Uri consistently use HostName.validate would make Uri less useful overall.
 
-Instead, allHostName-related stuff has been removed fromUri.Uri.getHosthas been moved toHostName.fromUri(without a graceful deprecation, since the semantics are different enough for users to need to evaluate usage sites), whileUri.getHostAllochas been removed entirely.
+Instead, all HostName-related stuff has been removed from Uri. Uri.getHost has been moved to HostName.fromUri (without a graceful deprecation, since the semantics are different enough for users to need to evaluate usage sites), while Uri.getHostAlloc has been removed entirely.
 
 Migration guide:
 
@@ -1477,45 +1477,45 @@ const host = try HostName.fromUri(uri, &host_buf);
 
 ## Build System§
 
-- b.build_root(Directory) ➡️b.root(Path)
+- b.build_root (Directory) ➡️ b.root (Path)
 
-- ConfigHeader.Options:include_guard_override➡️include_guard
+- ConfigHeader.Options: include_guard_override ➡️ include_guard
 
-- LazyPath:getDisplayName➡️format("{f}")
+- LazyPath: getDisplayName ➡️ format ("{f}")
 
 - LazyPath.basename: removed since the value is not known until make phase
 
-- b.findProgramdivided intofindProgramandfindProgramLazyand API future-proofed.
+- b.findProgram divided into findProgram and findProgramLazy and API future-proofed.
 
-- ConfigHeaderfixed; now reports unused values for all styles
+- ConfigHeader fixed; now reports unused values for all styles
 
-- addArtifactArg,addPrefixedArtifactArg➡️addArtifactArg2
+- addArtifactArg, addPrefixedArtifactArg ➡️ addArtifactArg2
 
-- addOutputFileArg,addPrefixedOutputFileArg➡️addOutputFileArg2
+- addOutputFileArg, addPrefixedOutputFileArg ➡️ addOutputFileArg2
 
-- addFileContentArg,addPrefixedFileContentArg➡️addFileContentArg2
+- addFileContentArg, addPrefixedFileContentArg ➡️ addFileContentArg2
 
-- addOutputDirectoryArg,addPrefixedOutputDirectoryArg➡️addOutputDirectoryArg2
+- addOutputDirectoryArg, addPrefixedOutputDirectoryArg ➡️ addOutputDirectoryArg2
 
-- addDirectoryArg,addPrefixedDirectoryArg,addDecoratedDirectoryArg➡️addDirectoryArg2
+- addDirectoryArg, addPrefixedDirectoryArg, addDecoratedDirectoryArg ➡️ addDirectoryArg2
 
-- addDepFileOutputArg,addPrefixedDepFileOutputArg➡️addDepFileOutputArg2
+- addDepFileOutputArg, addPrefixedDepFileOutputArg ➡️ addDepFileOutputArg2
 
-- addFileArg,addPrefixedFileArg➡️addFileArg2
+- addFileArg, addPrefixedFileArg ➡️ addFileArg2
 
 ## Separate the Maker Process from the Configurer Process§
 
-zig buildnow runs projects'build.zigcode in a separate executable than the one that performsPackage Managementand executes the build graph, makingzig buildfaster for several reasons (#35428):
+zig build now runs projects' build.zig code in a separate executable than the one that performs Package Management and executes the build graph, making zig build faster for several reasons (#35428):
 
-- Themakerexecutable remains unmodified whenbuild.zigscript is edited, and therefore only needs to be built exactly once ("first time setup") after installing Zig.
+- The maker executable remains unmodified when build.zig script is edited, and therefore only needs to be built exactly once ("first time setup") after installing Zig.
 
-- Themakerexecutable is built with optimizations enabled, which is starting to become more valuable now that we have introduced--watchand--fuzz.
+- The maker executable is built with optimizations enabled, which is starting to become more valuable now that we have introduced --watch and --fuzz.
 
-- build.ziglogic can be skipped sometimes depending on what CLI flags are used withzig build.
+- build.zig logic can be skipped sometimes depending on what CLI flags are used with zig build.
 
-Furthermore, configuration is now serialized into a compact binary format that can be consumed by third party tooling and is part of the newBuild Server Protocol. The prior way of satisfying this use case by forking the build runner isno longer supported.
+Furthermore, configuration is now serialized into a compact binary format that can be consumed by third party tooling and is part of the new Build Server Protocol. The prior way of satisfying this use case by forking the build runner is no longer supported.
 
-To render configuration as .zon to stdout, pass--print-configuration.
+To render configuration as .zon to stdout, pass --print-configuration.
 
 ## Cache System Reworked§
 
@@ -1525,33 +1525,33 @@ New features:
 
 - Metadata mode. Normally, only changed contents causes a cache miss. In metadata mode, when size, inode, or mtime changes, it always causes a cache miss independent of contents.
 
-All four combinations are possible (is_directory=true/false, metadata_mode=true/false). These features are exposed as new API in theBuild System.
+All four combinations are possible (is_directory=true/false, metadata_mode=true/false). These features are exposed as new API in the Build System.
 
-Since the Zig toolchain is heavily reliant on the caching system, this release also switches to a binary format, saving roughly 25% on file size, which eases a bit of pressure on the file system cache while also simplifying the work the computer needs to do - directly copy bytes from disk rather than parsing text files. The newzig cache-catsubcommand is available for troubleshooting or tinkering with files inside a zig-cache directory.
+Since the Zig toolchain is heavily reliant on the caching system, this release also switches to a binary format, saving roughly 25% on file size, which eases a bit of pressure on the file system cache while also simplifying the work the computer needs to do - directly copy bytes from disk rather than parsing text files. The new zig cache-cat subcommand is available for troubleshooting or tinkering with files inside a zig-cache directory.
 
-The cache system also now has the capability to explain why a "miss" happened. The public-facing API ofstd.Build.Cachehas many breaking changes, but outside of compiler tooling, this is an uncommon API to be used, and all the changes make it harder to misuse.
+The cache system also now has the capability to explain why a "miss" happened. The public-facing API of std.Build.Cache has many breaking changes, but outside of compiler tooling, this is an uncommon API to be used, and all the changes make it harder to misuse.
 
 This change has been observed to speed up cache hits by 5-10% (#36822).
 
 ## Introduce the Concept of Configure Cache Poisoning§
 
-If the cache is poisoned means that theconfigure logichad side effects, or otherwise did something that could not be tracked by the cache system.
+If the cache is poisoned means that the configure logic had side effects, or otherwise did something that could not be tracked by the cache system.
 
-This is not to be confused with whether individual steps may have side effects when being evaluated; it has to do with the logic inside build.zig itself. For example, aRunstep that prints "hello world" has side effectsat make timeand therefore does not warrant setting this flag, while checking for the existence ofscdocat configure timein order to choose the default value for a configuration option does.
+This is not to be confused with whether individual steps may have side effects when being evaluated; it has to do with the logic inside build.zig itself. For example, a Run step that prints "hello world" has side effects at make time and therefore does not warrant setting this flag, while checking for the existence of scdoc at configure time in order to choose the default value for a configuration option does.
 
-Keeping the cache pure will makezig buildfaster, bypassing the configurer process when identical configuration would be generated.
+Keeping the cache pure will make zig build faster, bypassing the configurer process when identical configuration would be generated.
 
 When the cache is poisoned, the maker process will delete the build configuration file upon ingesting it since it cannot be reused.
 
-Ways to poison the cache include callingfindProgram, or more directlystd.Build.Graph.poisonCache. A better alternative than cache poisoning is to explicitly declare the configuration dependencies with these new functions:
+Ways to poison the cache include calling findProgram, or more directly std.Build.Graph.poisonCache. A better alternative than cache poisoning is to explicitly declare the configuration dependencies with these new functions:
 
-- std.Build.dependOnFileContents- indicates that the build.zig logic depends on a particular file's contents.
+- std.Build.dependOnFileContents - indicates that the build.zig logic depends on a particular file's contents.
 
-- std.Build.dependOnFileMetadata- indicates that the build.zig logic depends on a particular file's size, inode, mtime, and contents.
+- std.Build.dependOnFileMetadata - indicates that the build.zig logic depends on a particular file's size, inode, mtime, and contents.
 
-- std.Build.dependOnDirectoryContents- indicates that the build.zig logic depends on a particular directory's entries.
+- std.Build.dependOnDirectoryContents - indicates that the build.zig logic depends on a particular directory's entries.
 
-- std.Build.dependOnDirectoryMetadata- indicates that the build.zig logic depends on a particular directory's last modification date.
+- std.Build.dependOnDirectoryMetadata - indicates that the build.zig logic depends on a particular directory's last modification date.
 
 Advanced users can override the cache poisoning behavior with a new CLI option:
 
@@ -1570,15 +1570,15 @@ Immediately (in the configure phase), searches for an executable on the host tha
 
 Names are searched in order, observing search prefixes first and then PATH environment variable.
 
-Calling this function poisons the configuration cache, so it is only appropriate when the existence of the program or its output needs to be observed by configuration logic. That's why there is alsofindProgramLazynow.
+Calling this function poisons the configuration cache, so it is only appropriate when the existence of the program or its output needs to be observed by configuration logic. That's why there is also findProgramLazy now.
 
 ## findProgramLazy§
 
-Creates an anonymousStepthat searches for an executable on the host that has more than one possible name.
+Creates an anonymous Step that searches for an executable on the host that has more than one possible name.
 
-UnlikefindProgram, this function does notpoison the configuration cache, however the result cannot be used in the configuration phase, hence the return type beingLazyPath.
+Unlike findProgram, this function does not poison the configuration cache, however the result cannot be used in the configuration phase, hence the return type being LazyPath.
 
-Returns theLazyPathof the found executable. The search only takes place if theLazyPathwill be used by a dependingStep.
+Returns the LazyPath of the found executable. The search only takes place if the LazyPath will be used by a depending Step.
 
 This API is useful in the following cases:
 
@@ -1606,7 +1606,7 @@ This removes a capability from build scripts since they can no longer observe th
 
 ## Fmt Step: Options§
 
-pathsandexclude_pathsare nowLazyPathlists. There is a convenience method to create them:b.pathList.
+paths and exclude_paths are now LazyPath lists. There is a convenience method to create them: b.pathList.
 
 ```
 
@@ -1624,11 +1624,11 @@ pathsandexclude_pathsare nowLazyPathlists. There is a convenience method to crea
 
 Now, when adding an option that is a file path, one must explicitly choose between (#36876):
 
-- addOptionPath(must be a file)
+- addOptionPath (must be a file)
 
-- addOptionPathDirectory(must be a directory)
+- addOptionPathDirectory (must be a directory)
 
-- addOptionPathUntracked(opt out of dependency tracking)
+- addOptionPathUntracked (opt out of dependency tracking)
 
 ## Lazy Dependency Ergonomic Enhancements§
 
@@ -1636,19 +1636,19 @@ Now, when adding an option that is a file path, one must explicitly choose betwe
 
 - std.Build.dependency: support lazy dependencies
 
-- Introducestd.Build.dependencyLazywhich possibly returnserror.LazyDependencyNeededinstead ofnull, so that you can usetry
+- Introduce std.Build.dependencyLazy which possibly returns error.LazyDependencyNeeded instead of null, so that you can use try
 
-- When userbuildfunctions returnerror.LazyDependencyNeeded, build system proceeds to fetch them rather than failing configuration.
+- When user build functions return error.LazyDependencyNeeded, build system proceeds to fetch them rather than failing configuration.
 
 ## Removed Ability to Override Build Runner§
 
-There is no concept of a "build runner" any more; it has beensplit into: configurer and maker
+There is no concept of a "build runner" any more; it has been split into: configurer and maker
 
-This use case is now handled by theBuild Server Protocol.
+This use case is now handled by the Build Server Protocol.
 
 ## Package Management§
 
-All package management functionality has been moved out of theCompilerand into theBuild System. This includes the following sub-commands:
+All package management functionality has been moved out of the Compiler and into the Build System. This includes the following sub-commands:
 
 - zig build
 
@@ -1674,7 +1674,7 @@ This means that large parts of what used to be included in the compiler executab
 
 - parsing, validation, and otherwise dealing with build.zig.zon files
 
-All of this functionality is now compiled in-Osafeoptimization mode rather than-Ofastdue to being in the compiler. When hacking on the build system itself, the environment variableZIG_DEBUG_CMD=1may be used to compile the build system in debug mode instead.
+All of this functionality is now compiled in -Osafe optimization mode rather than -Ofast due to being in the compiler. When hacking on the build system itself, the environment variable ZIG_DEBUG_CMD=1 may be used to compile the build system in debug mode instead.
 
 Miscellaneous changes:
 
@@ -1682,13 +1682,13 @@ Miscellaneous changes:
 
 ## Ability to Override Package Path§
 
---pkg-pathCLI arg andZIG_LOCAL_PKG_DIRenv var are now observed for both fetch and build commands.
+--pkg-path CLI arg and ZIG_LOCAL_PKG_DIR env var are now observed for both fetch and build commands.
 
 ## Global vs Local Fetching§
 
-Nowzig fetchonly fetches into the global cache, just like it used to. However, if--save(or any variant) is used, then it also fetches into the local package path. When fetching globally, does not requirebuild.zigto be present.zig buildalways fetches locally (in addition to globally).
+Now zig fetch only fetches into the global cache, just like it used to. However, if --save (or any variant) is used, then it also fetches into the local package path. When fetching globally, does not require build.zig to be present. zig build always fetches locally (in addition to globally).
 
-Notably, this fixes the regressed use casezig fetch .
+Notably, this fixes the regressed use case zig fetch .
 
 When fetching by path, the hash is always computed, recompressed tarball is always created, always overwrites any existing global cache entry.
 
@@ -1698,7 +1698,7 @@ It used to be the case that, when targeting Windows or Wine, artifact args added
 
 ## Build Server Protocol§
 
-Now, when--listen=-is passed, the build system serves a protocol that allows connected clients to monitor and control the build graph as it executes. This is intended to be consumed by third-party tooling such as IDEs.
+Now, when --listen=- is passed, the build system serves a protocol that allows connected clients to monitor and control the build graph as it executes. This is intended to be consumed by third-party tooling such as IDEs.
 
 Current things you can do:
 
@@ -1708,7 +1708,7 @@ Current things you can do:
 
 - Request specific steps to build.
 
-In particular, theseparation of maker process and configurer processis a breaking change that prevents theZLSproject from working with 0.17.0. Although some progress was made to restore functionality in this release cycle, Zig team and ZLS team are still working together to enhance the build server protocol further to the point that ZLS can not only restore functionality, but surpass the power and capabilities compared to before.
+In particular, the separation of maker process and configurer process is a breaking change that prevents the ZLS project from working with 0.17.0. Although some progress was made to restore functionality in this release cycle, Zig team and ZLS team are still working together to enhance the build server protocol further to the point that ZLS can not only restore functionality, but surpass the power and capabilities compared to before.
 
 In the future it is expected for much of Zig's own first-party build system tooling to become a client of the build server protocol, dogfooding it to ensure that third-party tooling enjoys equivalent capabilities (#36497).
 
@@ -1718,31 +1718,31 @@ It is also planned for the build server to multiplex compiler server protocol fo
 
 ## Incremental Compilation§
 
-The Zig compiler's implementation of incremental compilation—a feature allowing near-instant rebuilds of projects after changing the code—has been significantly improved in Zig 0.17.0. Many bugs have been fixed, and the newELF Linkerintroduced in the previous release has gained good support for the feature.
+The Zig compiler's implementation of incremental compilation—a feature allowing near-instant rebuilds of projects after changing the code—has been significantly improved in Zig 0.17.0. Many bugs have been fixed, and the new ELF Linker introduced in the previous release has gained good support for the feature.
 
-Thanks to these enhancements, it is now possible for most projects targetingx86_64-linuxto take advantage of incremental compilation.To do so, add the arguments-fincremental --watchto yourzig buildcommand (e.g.zig build -fincremental --watch)—this will cause the Zig build system to listen for changes to source files, and react to them by performing an incremental rebuild.
+Thanks to these enhancements, it is now possible for most projects targeting x86_64-linux to take advantage of incremental compilation. To do so, add the arguments -fincremental --watch to your zig build command (e.g. zig build -fincremental --watch)—this will cause the Zig build system to listen for changes to source files, and react to them by performing an incremental rebuild.
 
-For more information on ways to use incremental compilation in your own projects, or to learn more about how this feature works under the hood, consider checking outthis blog postby a Zig core team member.
+For more information on ways to use incremental compilation in your own projects, or to learn more about how this feature works under the hood, consider checking out this blog post by a Zig core team member.
 
-Future releases will continue to focus on improving this feature, including introducing a new Mach-O linker and self-hostedaarch64 Backendwith good support for incremental compilation; adding support for using incremental compilation without--watch; and fixing any remaining bugs.
+Future releases will continue to focus on improving this feature, including introducing a new Mach-O linker and self-hosted aarch64 Backend with good support for incremental compilation; adding support for using incremental compilation without --watch; and fixing any remaining bugs.
 
 ## SPIR-V Backend§
 
 The self-hosted SPIR-V backend is now multi-threaded like the other backends.
 
-Execution modes such asLocalSizeandOriginUpperLeftare now derived from the function's calling convention instead of being set through inline assembly, and the newspirv_taskandspirv_meshcalling conventions add support for task and mesh shaders (#35676).
+Execution modes such as LocalSize and OriginUpperLeft are now derived from the function's calling convention instead of being set through inline assembly, and the new spirv_task and spirv_mesh calling conventions add support for task and mesh shaders (#35676).
 
-Declaring capabilities and extensions in inline assembly withOpCapabilityandOpExtensionis no longer allowed. They are enabled through target CPU features instead, i.e. the-mcpuoption.
+Declaring capabilities and extensions in inline assembly with OpCapability and OpExtension is no longer allowed. They are enabled through target CPU features instead, i.e. the -mcpu option.
 
-22 bugs were fixedin the SPIR-V backend during this release cycle.
+22 bugs were fixed in the SPIR-V backend during this release cycle.
 
 ## aarch64 Backend§
 
-Progress towards this is blocked onLinkerenhancements, many of which were completed during this release cycle.
+Progress towards this is blocked on Linker enhancements, many of which were completed during this release cycle.
 
 ## loongarch Backend§
 
-Initial implementation of self-hosted backend for loongarch64 has been contributed (#36418). It is still experimental and not yet usable. There are two ways to contribute to this backend: working on it directly, and contributing toAIR Legalization Features, which helps all unfinished backends reach the finish line quicker.
+Initial implementation of self-hosted backend for loongarch64 has been contributed (#36418). It is still experimental and not yet usable. There are two ways to contribute to this backend: working on it directly, and contributing to AIR Legalization Features, which helps all unfinished backends reach the finish line quicker.
 
 ## WebAssembly Backend§
 
@@ -1782,7 +1782,7 @@ This release makes significant progress towards replacing Zig's legacy self-host
 
 - Support for small host file system block sizes
 
-While this linker has not quite reached feature parity with our old self-hosted ELF linker yet—and so remains disabled by default—it is already capable in practice of building the vast majority of Zig projects targetingx86_64-linux. This unlocks the ability to useIncremental Compilationfor these projects—like in Zig 0.16.0, the new linker is enabled by default in this case.
+While this linker has not quite reached feature parity with our old self-hosted ELF linker yet—and so remains disabled by default—it is already capable in practice of building the vast majority of Zig projects targeting x86_64-linux. This unlocks the ability to use Incremental Compilation for these projects—like in Zig 0.16.0, the new linker is enabled by default in this case.
 
 In the next release of Zig, we hope to fully eliminate the legacy ELF linker in favour of this implementation.
 
@@ -1806,19 +1806,19 @@ COFF support in the linker is enhanced with the following features (#35674):
 
 - TLS support
 
-- __dllimportsupport: Indirect calls / loads from the IAT directly
+- __dllimport support: Indirect calls / loads from the IAT directly
 
 - Detects which entrypoint to choose based on exported symbols
 
-- -gnu: Constructor / destructor support (ie. merge .ctor and .dtor, and set up the__CTOR_LIST__,__DTOR_LIST__symbols)
+- -gnu: Constructor / destructor support (ie. merge .ctor and .dtor, and set up the __CTOR_LIST__, __DTOR_LIST__ symbols)
 
-- Support for several.drectvearguments (these are required to correctly linkmsvclibc):
+- Support for several .drectve arguments (these are required to correctly link msvc libc):
 
 - /INCLUDE: Forcing a symbol to be referenced
 
 - /ALTERNATENAME: Adding symbol aliases
 
-- /MERGE: Section merging. This functionality is also used to direct certain sections into the right place (like.ctor/.dtorinto.rdata)
+- /MERGE: Section merging. This functionality is also used to direct certain sections into the right place (like .ctor / .dtor into .rdata)
 
 - /DEFAULTLIB: Adding new inputs
 
@@ -1828,7 +1828,7 @@ Zig is moving towards snapshot-based testing for its linkers.
 
 Tests are a combination of comparing objdump snapshot output, actually running the artifacts, and checking for linker errors.
 
-zig build -Dlink-snapshot-updatecauses tests to run in a mode that outputs snapshots instead of checking against them.
+zig build -Dlink-snapshot-update causes tests to run in a mode that outputs snapshots instead of checking against them.
 
 A typical workflow for adding a new test:
 
@@ -1836,7 +1836,7 @@ A typical workflow for adding a new test:
 
 - zig-debug build test-link -Dtest-filter=my-test -Dlink-snapshot-update
 
-- This will output a .dmp file for all the snapshot combinations defined in anyverifyObjdumpcalls.
+- This will output a .dmp file for all the snapshot combinations defined in any verifyObjdump calls.
 
 - A single snapshot intentionally aliases between many targets to reduce noise in the snapshot folder, so snapshot updates are made by whichever test runs first for that snapshot name. If differences between targets do exist, they will be revealed in step 4.
 
@@ -1846,17 +1846,17 @@ A typical workflow for adding a new test:
 
 - This will now run all targets against the newly added snapshots
 
-- If there are now snapshot failures, that means different targets had different snapshot outputs. The output should be inspected to see if these results are indeed valid differences. If they are, then thescopeparameter should be used to cause-Dlink-snapshot-updateto output snapshot to different filenames, scoped on the diference.
+- If there are now snapshot failures, that means different targets had different snapshot outputs. The output should be inspected to see if these results are indeed valid differences. If they are, then the scope parameter should be used to cause -Dlink-snapshot-update to output snapshot to different filenames, scoped on the diference.
 
-- Re-run-Dlink-snapshot-updateto update the new set of snapshots.
+- Re-run -Dlink-snapshot-update to update the new set of snapshots.
 
 ## SPIR-V§
 
-The SPIR-V linker has been rewritten (#36828). It now supports incremental compilation and can link external.spvobject files.
+The SPIR-V linker has been rewritten (#36828). It now supports incremental compilation and can link external .spv object files.
 
 ## Fuzzer§
 
-Although this release'sBuild Systemchanges are loosely related to Zig's integrated fuzzer and its interaction with the build system, no changes were made to the fuzzer itself.
+Although this release's Build System changes are loosely related to Zig's integrated fuzzer and its interaction with the build system, no changes were made to the fuzzer itself.
 
 We expect to focus on improving the fuzzer in a future release cycle.
 
@@ -1872,7 +1872,7 @@ Many bugs were both introduced and resolved within this release cycle. Most bug 
 
 ## This Release Contains Bugs§
 
-Zig has knownbugs,miscompilations, andregressions.
+Zig has known bugs, miscompilations, and regressions.
 
 Even with Zig 0.17.x, working on a non-trivial project using Zig may require participating in the development process.
 
@@ -1884,11 +1884,11 @@ We are aware of these notable regressions in 0.17.0:
 
 - #37006: compiler-rt fails to compile for soft float on x86
 
-- #36986:std.debug.simple_panicfails to compile
+- #36986: std.debug.simple_panic fails to compile
 
 - #36986: Weak Zig libc symbols cannot be reliably overridden
 
-- #36444: Theseparation of maker process and configurer processbreaks response file use cases forstd.Build.Step.Run
+- #36444: The separation of maker process and configurer process breaks response file use cases for std.Build.Step.Run
 
 - #37050: SPIR-V backend regressions
 
@@ -1896,13 +1896,13 @@ We are aware of these notable regressions in 0.17.0:
 
 ## LLVM 22§
 
-This release of Zig upgrades toLLVM 22.1.8. This covers Clang (zig cc), libc++, libc++abi, libunwind, and libtsan as well.
+This release of Zig upgrades to LLVM 22.1.8. This covers Clang (zig cc), libc++, libc++abi, libunwind, and libtsan as well.
 
 ## Loop Vectorization Disabled to Work Around Regression§
 
-In the previous release of Zig, we were forced to disable a key LLVM optimization pass—loop vectorization—to work around amiscompilationwhich affected the Zig compiler.
+In the previous release of Zig, we were forced to disable a key LLVM optimization pass—loop vectorization—to work around a miscompilation which affected the Zig compiler.
 
-Since we first introduced that workaround, afixhas been merged into LLVM's main branch. However, the fix is not available inLLVM 22, the LLVM version used by Zig 0.17.0. Therefore, this workaround remains enabled for now.
+Since we first introduced that workaround, a fix has been merged into LLVM's main branch. However, the fix is not available in LLVM 22, the LLVM version used by Zig 0.17.0. Therefore, this workaround remains enabled for now.
 
 Zig 0.18.0 will upgrade to LLVM 23, so will allow us to re-enable this optimization pass.
 
@@ -1910,7 +1910,7 @@ Zig 0.18.0 will upgrade to LLVM 23, so will allow us to re-enable this optimizat
 
 Zig 0.17.0 distributes musl 1.2.5 plus backported security and portability fixes. Meanwhile, upstream has tagged 1.2.6. Zig 0.18.0 will update to musl 1.2.6.
 
-When targeting musl statically, many functions are now provided byzig libcrather than source files copied from musl. Therefore, if you encounter bugs with musl libc provided by Zig, please respect upstream by reporting them to Zig's issue tracker rather than musl's.
+When targeting musl statically, many functions are now provided by zig libc rather than source files copied from musl. Therefore, if you encounter bugs with musl libc provided by Zig, please respect upstream by reporting them to Zig's issue tracker rather than musl's.
 
 ## glibc 2.44§
 
@@ -1926,9 +1926,9 @@ This release includes macOS system headers for version 27.0.
 
 ## MinGW-w64§
 
-Zig 0.17.distributes MinGW-w64 commit31bd54ab7d5fe03c67ed2bb1a57e531b9c7f8cc4.
+Zig 0.17.distributes MinGW-w64 commit 31bd54ab7d5fe03c67ed2bb1a57e531b9c7f8cc4.
 
-However, many functions are now provided byzig libcrather than source files copied from MinGW-w64. Therefore, if you encounter bugs with MinGW-w64 libc provided by Zig, please respect upstream by reporting them to Zig's issue tracker rather than MinGW-w64's.
+However, many functions are now provided by zig libc rather than source files copied from MinGW-w64. Therefore, if you encounter bugs with MinGW-w64 libc provided by Zig, please respect upstream by reporting them to Zig's issue tracker rather than MinGW-w64's.
 
 ## NetBSD 11.0 libc§
 
@@ -1940,11 +1940,11 @@ OpenBSD libc version 7.9 is now available when cross-compiling.
 
 ## WASI libc§
 
-Zig 0.17.0 continues to distributeWASI libccommitc89896107d7b57aef69dcadede47409ee4f702ee.
+Zig 0.17.0 continues to distribute WASI libc commit c89896107d7b57aef69dcadede47409ee4f702ee.
 
-However, many functions are now provided byzig libcrather than source files copied from WASI libc.
+However, many functions are now provided by zig libc rather than source files copied from WASI libc.
 
-Furthermore, starting with Zig 0.18.0, instead of distributing third party WASI libc code, Zig will provide libc for WASI targets viazig libc. For more information, see:
+Furthermore, starting with Zig 0.18.0, instead of distributing third party WASI libc code, Zig will provide libc for WASI targets via zig libc. For more information, see:
 
 - Define a distinct Zig libc ABI
 
@@ -1952,17 +1952,17 @@ Furthermore, starting with Zig 0.18.0, instead of distributing third party WASI 
 
 ## zig libc§
 
-Inlibc.txtfiles, thegcc_dirfield has been renamed tocc_dirto reflect the reality that it is not specific to GCC. The old name will still be accepted for now, but users are encouraged to migrate theirlibc.txtto the new name (#36951).
+In libc.txt files, the gcc_dir field has been renamed to cc_dir to reflect the reality that it is not specific to GCC. The old name will still be accepted for now, but users are encouraged to migrate their libc.txt to the new name (#36951).
 
-Additionally,cc_diris now required on Linux targets. Note that, because Android and OpenHarmony store the relevant object files in an unusual location, users of these targets will likely want to setcc_dirto the same path ascrt_dir.
+Additionally, cc_dir is now required on Linux targets. Note that, because Android and OpenHarmony store the relevant object files in an unusual location, users of these targets will likely want to set cc_dir to the same path as crt_dir.
 
 ## zig cc§
 
-zig ccandzig c++are now based on Clang 22.1.8.
+zig cc and zig c++ are now based on Clang 22.1.8.
 
 ## zig objdump§
 
-This was a requirement forsnapshot testing, as well as aiding in developing theCOFFLinker.
+This was a requirement for snapshot testing, as well as aiding in developing the COFF Linker.
 
 Supported features:
 
@@ -2103,19 +2103,19 @@ xxxxxxxxxxxxxxxx ordinal_table_rva
    1    0 xxxxxxxx | add
 ```
 
-The redaction (--redact=) and element removal (--elements=) functionality is used to remove parts of the output that don't matter for the particular test, as to not cause spurious failures if say, an RVA for a symbol changes due to some unrelated change to the linker.-sis shorthand which enables all the redacts and removes all extra output elements, but particular tests may not use this if they do care about specific values.
+The redaction (--redact=) and element removal (--elements=) functionality is used to remove parts of the output that don't matter for the particular test, as to not cause spurious failures if say, an RVA for a symbol changes due to some unrelated change to the linker. -s is shorthand which enables all the redacts and removes all extra output elements, but particular tests may not use this if they do care about specific values.
 
 ## resinator§
 
 ## Windows Resource Compilation Moving to an External Package§
 
-Windows resource script compilationwill be moved out of the compiler and into anofficial-but-external build system packagein the next release. As such, the correspondingstd.Buildfunctions and fields (Build.Module.addWin32ResourceFile, etc) have been marked as deprecated in this release.
+Windows resource script compilation will be moved out of the compiler and into an official-but-external build system package in the next release. As such, the corresponding std.Build functions and fields (Build.Module.addWin32ResourceFile, etc) have been marked as deprecated in this release.
 
-Thezig rcsubcommand will remain after this change in order to continue supporting the use case of using the Zig toolchain with other build systems.
+The zig rc subcommand will remain after this change in order to continue supporting the use case of using the Zig toolchain with other build systems.
 
 ## zig fmt§
 
-## Added--complexityFlag§
+## Added --complexity Flag§
 
 It's a simple tool for counting tokens and AST nodes, which can be used to share how an edit to a source file increases or reduces complexity with a heuristic that is more insightful than line count.
 
@@ -2142,7 +2142,7 @@ info: src/link/Elf/file.zig: tokens=2330 nodes=1087
 info: total: tokens=97031 nodes=47621
 ```
 
-Another example is after editing Lld.zig to usearena.printrather thanstd.fmt.allocPrint. The line count is roughly the same but--complexitytells a different story:
+Another example is after editing Lld.zig to use arena.print rather than std.fmt.allocPrint. The line count is roughly the same but --complexity tells a different story:
 
 - before: tokens=11929 nodes=5900
 
@@ -2152,23 +2152,23 @@ In the future this metric may be helpful for an automatic import organizer to de
 
 ## Roadmap§
 
-- Work with ZLS team to enhanceBuild Server Protocolto the point where satisfies all their use cases.
+- Work with ZLS team to enhance Build Server Protocol to the point where satisfies all their use cases.
 
 - Complete Windows support in the x86_64 backend so that it can be enabled by default.
 
-- Complete andstabilize the language.
+- Complete and stabilize the language.
 
-- Complete theaarch64 Backendand make it the default backend for debug mode.
+- Complete the aarch64 Backend and make it the default backend for debug mode.
 
-- Enhance theLinkerimplementations, eliminating dependency onLLDand supportIncremental Compilation.
+- Enhance the Linker implementations, eliminating dependency on LLD and support Incremental Compilation.
 
-- Enhance the integratedFuzzerto be competitive with AFL and other state-of-the-art fuzzers.
+- Enhance the integrated Fuzzer to be competitive with AFL and other state-of-the-art fuzzers.
 
 - Transition from a library dependency on LLVM to a process dependency on Clang (#16270).
 
-- Complete theBuild System, in particularPackage Managementfeatures.
+- Complete the Build System, in particular Package Management features.
 
-- Audit theStandard Library(#1629).
+- Audit the Standard Library (#1629).
 
 ## Thank You Contributors!§
 
@@ -2580,7 +2580,7 @@ Here are all the people who landed at least one contribution into this release:
 
 ## Thank You Sponsors!§
 
-Special thanks to those whosponsor Zig. Because of diverse, recurring donations, Zig is driven by the open source community, rather than the goal of making profit. In particular, those below sponsored Zig for an average of $50/month or more during this release cycle using ourpreferred donation platform:
+Special thanks to those who sponsor Zig. Because of diverse, recurring donations, Zig is driven by the open source community, rather than the goal of making profit. In particular, those below sponsored Zig for an average of $50/month or more during this release cycle using our preferred donation platform:
 
 - Sergey M
 
@@ -3022,4 +3022,4 @@ Special thanks to those whosponsor Zig. Because of diverse, recurring donations,
 
 - Gunnar Zötl
 
-Special thanks also toTigerBeetle,Synadia Communications, andZMLfor substantial contributions.
+Special thanks also to TigerBeetle, Synadia Communications, and ZML for substantial contributions.

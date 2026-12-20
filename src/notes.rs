@@ -1,138 +1,83 @@
 // anvil-zig: modulo-verificado
 //! Ferramenta `zig_notes` e comando `notes`: procura um termo nas notas de
-//! versão oficiais do Zig (0.15.1, 0.16.0 e 0.17.0), embutidas no binário a
-//! partir de `notes/*.txt` (texto puro convertido do HTML de ziglang.org).
+//! versão oficiais do Zig (0.17.0, 0.16.0 e 0.15.1), embutidas no binário a
+//! partir de `notes/*.txt`.
 //!
-//! Cada arquivo é dividido em seções `## `; a busca não diferencia
-//! maiúsculas, o índice é ignorado e seções cujo título contém o termo vêm
-//! primeiro. Cada trecho traz a versão de origem e é limitado a
-//! `langref::MAX_EXCERPT_CHARS` caracteres; o resultado a `MAX_EXCERPTS`
-//! seções no total, na ordem 0.15.1 -> 0.16.0 -> 0.17.0.
+//! Usa a mesma função `langref::search_sections` da referência da linguagem;
+//! como as notas entram da versão mais nova para a mais velha, dentro de cada
+//! grupo (título igual -> termo no título -> corpo) a versão mais nova vem
+//! primeiro.
 
 use std::process::ExitCode;
 
-use crate::langref::{window_around, MAX_EXCERPTS};
+use crate::langref::{format_outcome, search_sections, DocSearchOutcome, DocSection};
 
-/// Notas de versão oficiais, em texto puro, por versão.
+/// Notas de versão oficiais em texto puro, da versão mais nova para a mais velha.
 const NOTES: &[(&str, &str)] = &[
-    ("0.15.1", include_str!("../notes/0.15.1.txt")),
-    ("0.16.0", include_str!("../notes/0.16.0.txt")),
     ("0.17.0", include_str!("../notes/0.17.0.txt")),
+    ("0.16.0", include_str!("../notes/0.16.0.txt")),
+    ("0.15.1", include_str!("../notes/0.15.1.txt")),
 ];
 
-/// Uma seção de nota de versão que contém o termo.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Excerpt {
-    /// Versão do Zig a que a nota pertence (ex.: "0.16.0").
-    pub version: String,
-    /// Título da seção (ex.: "Writergate").
-    pub section: String,
-    /// Texto puro da seção (possivelmente uma janela ao redor do termo).
-    pub text: String,
-}
-
-/// Resultado da busca: trechos e sinal de corte (seções ou texto).
-#[derive(Debug)]
-pub struct NotesOutcome {
-    pub excerpts: Vec<Excerpt>,
-    pub truncated: bool,
-}
-
 /// Divide uma nota em seções `## `, ignorando o índice (que cita todos os
-/// títulos e poluiria a busca). Devolve (título, corpo) por seção.
-fn sections(text: &str) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
+/// títulos e poluiria a busca).
+fn parse_sections(version: &str, text: &str) -> Vec<DocSection> {
+    let mut out = Vec::new();
     let mut current: Option<(String, String)> = None;
     for line in text.lines() {
         if let Some(title) = line.strip_prefix("## ") {
-            if let Some((title, body)) = current.take() {
-                if title != "Table of Contents" {
-                    out.push((title, body));
+            if let Some((prev_title, body)) = current.take() {
+                if prev_title != "Table of Contents" {
+                    let header = format!("== Zig {version}: {prev_title} ==");
+                    out.push(DocSection {
+                        header,
+                        title: prev_title,
+                        body: body.trim().to_string(),
+                    });
                 }
             }
-            let title = title.trim_end().trim_end_matches('§').trim().to_string();
-            current = Some((title, String::new()));
+            let clean = title.trim_end().trim_end_matches('§').trim().to_string();
+            current = Some((clean, String::new()));
         } else if let Some((_, body)) = current.as_mut() {
             body.push_str(line);
             body.push('\n');
         }
     }
-    if let Some((title, body)) = current {
-        if title != "Table of Contents" {
-            out.push((title, body));
+    if let Some((prev_title, body)) = current {
+        if prev_title != "Table of Contents" {
+            let header = format!("== Zig {version}: {prev_title} ==");
+            out.push(DocSection {
+                header,
+                title: prev_title,
+                body: body.trim().to_string(),
+            });
         }
     }
     out
 }
 
-/// Busca o termo (sem diferenciar maiúsculas) nas três notas. Função pura
-/// sobre os textos embutidos, testável sem disco nem toolchain.
-pub fn find_term(term: &str) -> NotesOutcome {
-    let term_lower = term.to_lowercase();
-    let mut excerpts = Vec::new();
-    let mut truncated = false;
-    let mut excess = false;
-    'versions: for (version, text) in NOTES {
-        let secs = sections(text);
-        let mut used = vec![false; secs.len()];
-        for title_pass in [true, false] {
-            for (i, (title, body)) in secs.iter().enumerate() {
-                if used[i] {
-                    continue;
-                }
-                let hay = if title_pass { title.as_str() } else { body.as_str() };
-                if !hay.to_lowercase().contains(&term_lower) {
-                    continue;
-                }
-                if excerpts.len() >= MAX_EXCERPTS {
-                    excess = true;
-                    break 'versions;
-                }
-                used[i] = true;
-                let body = body.trim();
-                let (window, cut) = window_around(body, &term_lower);
-                truncated |= cut;
-                excerpts.push(Excerpt {
-                    version: version.to_string(),
-                    section: title.clone(),
-                    text: window,
-                });
-            }
-        }
+/// Busca o termo nas três notas usando o mesmo motor do `langref`.
+/// Função pura sobre os textos embutidos, testável sem disco nem toolchain.
+pub fn find_term(term: &str) -> DocSearchOutcome {
+    let mut all = Vec::new();
+    for (version, text) in NOTES {
+        all.extend(parse_sections(version, text));
     }
-    NotesOutcome { excerpts, truncated: truncated || excess }
-}
-
-/// Monta o texto puro com os trechos, compartilhado pelo CLI e pelo MCP.
-pub fn format_excerpts(term: &str, outcome: &NotesOutcome) -> String {
-    if outcome.excerpts.is_empty() {
-        return format!("Nenhum trecho encontrado para \"{term}\".");
-    }
-    let mut out = String::new();
-    for e in &outcome.excerpts {
-        out.push_str(&format!("== Zig {}: {} ==\n\n{}\n\n", e.version, e.section, e.text));
-    }
-    if outcome.truncated {
-        out.push_str("[resultado truncado]");
-    } else {
-        out.pop(); // remove a quebra final extra
-    }
-    out
+    search_sections(&all, term)
 }
 
 /// Ponto de entrada do comando `notes` no CLI: imprime os trechos em texto
-/// puro em stdout; nenhum trecho também é sucesso. As notas são embutidas,
-/// então não precisa da toolchain.
+/// puro em stdout (mesma saída do MCP); nenhum trecho também é sucesso.
 pub fn run(term: &str) -> ExitCode {
     let outcome = find_term(term);
-    println!("{}", format_excerpts(term, &outcome));
+    println!("{}", format_outcome(term, &outcome));
     ExitCode::SUCCESS
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::langref::MAX_EXCERPT_CHARS;
+    use crate::langref::MAX_RESPONSE_CHARS;
 
     const DOC: &str = concat!(
         "## 0.99.0 Release Notes\n\nintro\n\n",
@@ -142,65 +87,88 @@ mod tests {
     );
 
     #[test]
-    fn sections_ignora_indice_e_tira_marcador() {
-        let secs = sections(DOC);
-        let titles: Vec<&str> = secs.iter().map(|(t, _)| t.as_str()).collect();
+    fn parse_sections_ignora_indice_e_tira_marcador() {
+        let secs = parse_sections("0.99.0", DOC);
+        let titles: Vec<&str> = secs.iter().map(|s| s.title.as_str()).collect();
         assert_eq!(titles, vec!["0.99.0 Release Notes", "Alpha", "Beta"]);
-        assert!(secs[1].1.contains("widgets"));
+        assert_eq!(secs[1].header, "== Zig 0.99.0: Alpha ==");
+        assert!(secs[1].body.contains("widgets"));
     }
 
     #[test]
-    fn find_term_nas_notas_reais_traz_a_versao() {
-        // Writergate é o tópico central das notas 0.15.1.
+    fn find_term_nas_notas_reais_traz_versao_e_respeita_teto() {
+        // Writergate tem título exato em 0.15.1 -> vem primeiro.
         let out = find_term("writergate");
-        assert!(!out.excerpts.is_empty());
-        assert!(out.excerpts.iter().any(|e| e.version == "0.15.1"));
-        // fingerprint foi introduzido no build.zig.zon em 0.16.0.
+        let text = format_outcome("writergate", &out);
+        assert!(!out.shown.is_empty());
+        assert!(text.starts_with("== Zig 0.15.1: Writergate =="), "{text}");
+        assert!(text.chars().count() <= MAX_RESPONSE_CHARS);
+
+        // fingerprint aparece em 0.16.0 antes de 0.15.1 (versão mais nova primeiro).
         let out = find_term("fingerprint");
-        assert!(out.excerpts.iter().any(|e| e.version == "0.16.0"));
-        // O índice cita os títulos, mas não entra no resultado.
+        let text = format_outcome("fingerprint", &out);
+        assert!(text.starts_with("== Zig 0.16.0:"), "{text}");
+        assert!(text.chars().count() <= MAX_RESPONSE_CHARS);
+
+        // O índice não entra no resultado.
         let out = find_term("table of contents");
-        assert!(out.excerpts.is_empty());
+        assert!(out.shown.is_empty());
+    }
+
+    #[test]
+    fn notes_io_comeca_pela_versao_nova_e_nao_traz_version() {
+        let out = find_term("Io");
+        let text = format_outcome("Io", &out);
+        assert!(!out.shown.is_empty());
+        assert!(
+            text.starts_with("== Zig 0.17.0:") || text.starts_with("== Zig 0.16.0:"),
+            "início inesperado: {}",
+            text.lines().next().unwrap_or("")
+        );
+        assert!(!text.contains("OS Version Requirements"), "{text}");
+        assert!(!text.contains("Version"), "trouxe Version indevidamente:\n{text}");
+        assert!(
+            text.chars().count() <= MAX_RESPONSE_CHARS,
+            "passou de 9000: {}",
+            text.chars().count()
+        );
     }
 
     #[test]
     fn find_term_case_insensitive_e_sem_ocorrencia() {
         let out = find_term("WRITERGATE");
-        assert!(!out.excerpts.is_empty());
+        assert!(!out.shown.is_empty());
         let out = find_term("nao-existe-anvil-notes");
-        assert!(out.excerpts.is_empty());
-        assert!(!out.truncated);
-    }
-
-    #[test]
-    fn find_term_limita_secoes_e_marca_truncated() {
-        // "the" aparece em muitas seções das três notas.
-        let out = find_term("the");
-        assert_eq!(out.excerpts.len(), MAX_EXCERPTS);
-        assert!(out.truncated);
-        for e in &out.excerpts {
-            assert!(e.text.chars().count() <= MAX_EXCERPT_CHARS + 16);
-        }
-    }
-
-    #[test]
-    fn format_excerpts_mostra_versao_e_titulo() {
-        let out = find_term("writergate");
-        let text = format_excerpts("writergate", &out);
-        assert!(text.starts_with("== Zig 0.15.1:"), "texto: {}", &text[..80.min(text.len())]);
-        let vazio = find_term("nada");
+        assert!(out.shown.is_empty());
         assert_eq!(
-            format_excerpts("nada", &vazio),
-            "Nenhum trecho encontrado para \"nada\"."
+            format_outcome("nao-existe-anvil-notes", &out),
+            "Nenhum trecho encontrado para \"nao-existe-anvil-notes\"."
         );
     }
 
     #[test]
-    fn versoes_em_ordem_crescente() {
+    fn termo_comum_respeita_teto_de_9000_e_traz_outras_secoes() {
+        let out = find_term("the");
+        let text = format_outcome("the", &out);
+        assert!(text.chars().count() <= MAX_RESPONSE_CHARS);
+        assert!(!out.other_titles.is_empty());
+        let last = text.lines().last().unwrap();
+        assert!(last.starts_with("Outras seções"), "última linha: {last}");
+    }
+
+    #[test]
+    fn dentro_do_mesmo_grupo_versao_mais_nova_vem_primeiro() {
         let out = find_term("std");
-        let versions: Vec<&str> = out.excerpts.iter().map(|e| e.version.as_str()).collect();
-        let mut sorted = versions.clone();
-        sorted.sort();
-        assert_eq!(versions, sorted);
+        // Todas as seções de título que contêm "std" devem estar em ordem decrescente de versão.
+        let title_versions: Vec<&str> = out
+            .shown
+            .iter()
+            .filter(|s| s.title.to_lowercase().contains("std"))
+            .filter_map(|s| s.header.strip_prefix("== Zig ").and_then(|r| r.split(':').next()))
+            .collect();
+        assert!(!title_versions.is_empty());
+        let mut expected = title_versions.clone();
+        expected.sort_by(|a, b| b.cmp(a));
+        assert_eq!(title_versions, expected);
     }
 }

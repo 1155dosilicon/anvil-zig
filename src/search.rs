@@ -340,6 +340,8 @@ pub fn extinct_card(name: &str) -> Option<&'static Card> {
             ("mem.split", "mem-split"),
             ("std.mem.tokenize", "mem-split"),
             ("mem.tokenize", "mem-split"),
+            ("std.mem.page_size", "heap-page-size"),
+            ("mem.page_size", "heap-page-size"),
             ("std.rand", "rand"),
             ("std.crypto.random", "random-io"),
             ("crypto.random", "random-io"),
@@ -733,6 +735,8 @@ mod tests {
         assert_eq!(extinct_card("std.Thread.Condition").unwrap().id, "thread-condition");
         assert_eq!(extinct_card("std.mem.split").unwrap().id, "mem-split");
         assert_eq!(extinct_card("std.mem.trimLeft").unwrap().id, "mem-trim");
+        assert_eq!(extinct_card("std.mem.page_size").unwrap().id, "heap-page-size");
+        assert_eq!(extinct_card("mem.page_size").unwrap().id, "heap-page-size");
         assert_eq!(extinct_card("std.crypto.random").unwrap().id, "random-io");
         assert_eq!(extinct_card("std.rand").unwrap().id, "rand");
         assert_eq!(extinct_card("std.ArrayList.init").unwrap().id, "arraylist");

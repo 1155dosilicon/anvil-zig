@@ -1119,3 +1119,90 @@ fn cli_run_ctrl_c_encerra_os_dois_e_remove_pasta_temporaria() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ---------- Item 5 (CLI): cards --grep, langref/notes/members tetos, JSON formatado ----------
+
+#[test]
+fn cli_cards_grep_e_json_formatado() {
+    // Sem opção: JSON formatado (várias linhas) com todas as 63+ fichas.
+    let all = run_bin(&["cards"], None);
+    assert!(all.status.success());
+    let stdout = String::from_utf8_lossy(&all.stdout);
+    assert!(stdout.lines().count() > 10, "cards sem opção deve continuar formatado");
+    let arr: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(arr.as_array().unwrap().len() >= 63);
+
+    // --grep id exato: traz só aquela ficha, formatada.
+    let exact = run_bin(&["cards", "--grep", "heap-page-size"], None);
+    assert!(exact.status.success());
+    let out_exact = String::from_utf8_lossy(&exact.stdout);
+    assert!(out_exact.lines().count() > 1, "cards --grep deve continuar formatado");
+    let exact_val: serde_json::Value = serde_json::from_str(&out_exact).unwrap();
+    assert_eq!(exact_val.as_array().unwrap().len(), 1);
+    assert_eq!(exact_val[0]["id"], "heap-page-size");
+
+    // --grep termo amplo: no máximo 8 fichas + linha dizendo quantas ficaram de fora.
+    let many = run_bin(&["cards", "--grep", "std"], None);
+    assert!(many.status.success());
+    let out_many = String::from_utf8_lossy(&many.stdout);
+    let last_line = out_many.trim_end().lines().last().unwrap();
+    assert!(last_line.contains("ficaram de fora"), "{last_line}");
+    let json_part = out_many.trim_end().strip_suffix(last_line).unwrap().trim();
+    let many_val: serde_json::Value = serde_json::from_str(json_part).unwrap();
+    assert_eq!(many_val.as_array().unwrap().len(), 8);
+
+    // --grep sem resultado: sai 0 com aviso.
+    let none = run_bin(&["cards", "--grep", "nao-existe-anvil"], None);
+    assert!(none.status.success());
+    assert!(String::from_utf8_lossy(&none.stdout).contains("Nenhuma ficha encontrada"));
+
+    // --grep sem valor: sai 2.
+    let bad = run_bin(&["cards", "--grep"], None);
+    assert_eq!(bad.status.code(), Some(2));
+}
+
+#[test]
+fn cli_langref_notes_members_tetos_e_search_formatado() {
+    // notes Io: mesma saída do MCP, começa por 0.17.0/0.16.0, sem "Version", <= 9000.
+    let out_notes = run_bin(&["notes", "Io"], None);
+    assert!(out_notes.status.success());
+    let notes_txt = String::from_utf8_lossy(&out_notes.stdout);
+    assert!(
+        notes_txt.starts_with("== Zig 0.17.0:") || notes_txt.starts_with("== Zig 0.16.0:"),
+        "início: {}",
+        notes_txt.lines().next().unwrap_or("")
+    );
+    assert!(!notes_txt.contains("Version"), "{notes_txt}");
+    assert!(notes_txt.trim_end().chars().count() <= 9_000);
+
+    if !real_toolchain_available() {
+        return;
+    }
+
+    // langref @splat: subseção @splat primeiro, <= 9000.
+    let out_splat = run_bin(&["langref", "@splat"], Some(&real_toolchain()));
+    assert!(out_splat.status.success());
+    let splat_txt = String::from_utf8_lossy(&out_splat.stdout);
+    assert!(splat_txt.starts_with("== @splat (#splat) =="));
+    assert!(splat_txt.trim_end().chars().count() <= 9_000);
+
+    // search na CLI continua formatado (multi-linha).
+    let out_search = run_bin(&["search", "ArrayList"], Some(&real_toolchain()));
+    assert!(out_search.status.success());
+    assert!(String::from_utf8_lossy(&out_search.stdout).lines().count() > 5);
+
+    if !real_zls_available() {
+        return;
+    }
+
+    // members std.Io.Dir e std.os.linux: <= 12000 e cada linha <= 200.
+    for ty in ["std.Io.Dir", "std.os.linux"] {
+        let out = run_bin(&["members", ty], Some(&real_toolchain()));
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let txt = String::from_utf8_lossy(&out.stdout);
+        assert!(txt.trim_end().chars().count() <= 12_000, "{ty} len={}", txt.chars().count());
+        for line in txt.lines() {
+            assert!(line.chars().count() <= 200, "{ty} linha > 200: {line}");
+        }
+    }
+}

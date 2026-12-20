@@ -98,7 +98,7 @@ const BASE: Card = Card {
     extra_after: &[],
 };
 
-/// Fichas das APIs migradas no Zig 0.17.1 (62 no total).
+/// Fichas das APIs migradas no Zig 0.17.1 (63 no total).
 pub const CARDS: &[Card] = &[
     Card {
         id: "fs-cwd",
@@ -165,17 +165,17 @@ pub fn main() !void {
 "#,
         after: r#"const std = @import("std");
 pub fn main() !void {
-    var gpa: std.heap.DebugAllocator(.{}) = .init;
-    defer _ = gpa.deinit();
-    const alloc = gpa.allocator();
-    const buf = try alloc.alloc(u8, 8);
-    alloc.free(buf);
+    var sa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    defer _ = sa.deinit();
+    const gpa = sa.allocator();
+    const buf = try gpa.alloc(u8, 8);
+    gpa.free(buf);
 }
 "#,
-        explanation: "std.heap.GeneralPurposeAllocator foi renomeado para \
-std.heap.DebugAllocator; inicialize com `= .init` (em vez de `(.{}){}`) e \
-continue usando .allocator() e .deinit(), que devolve std.heap.Check.",
-        source: "lib/std/heap.zig (DebugAllocator)",
+        explanation: "std.heap.GeneralPurposeAllocator foi removido (e DebugAllocator está descontinuado): \
+use std.heap.SafeAllocator.init(backing, .{}), cujo deinit() devolve o número de vazamentos. \
+Em main(init: std.process.Init), já há um alocador pronto em init.gpa.",
+        source: "notas oficiais 0.17.0 (SafeAllocator Introduced); lib/std/heap.zig (SafeAllocator)",
         triggers: &["has no member named 'GeneralPurposeAllocator'"],
         ..BASE
     },
@@ -490,6 +490,26 @@ pub fn main(init: std.process.Init) !void {
         explanation: "readFileAlloc mudou de assinatura: Dir.readFileAlloc(dir, io, caminho, gpa, limite), com limite em Io.Limit (.limited(n)).",
         source: "notas oficiais 0.16.0; lib/std/Io/Dir.zig",
         triggers: &["struct 'fs' has no member named 'cwd'"],
+        ..BASE
+    },
+    Card {
+        id: "heap-page-size",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    const p: usize = std.mem.page_size;
+    std.debug.print("{d}\n", .{p});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() void {
+    const runtime_page: usize = std.heap.pageSize();
+    const min_page: usize = comptime std.heap.page_size_min;
+    std.debug.print("{d} {d}\n", .{ runtime_page, min_page });
+}
+"#,
+        explanation: "std.mem.page_size foi removido: use std.heap.pageSize() em tempo de execução e std.heap.page_size_min em tempo de compilação.",
+        source: "lib/std/heap.zig (pageSize, page_size_min)",
+        triggers: &["struct 'mem' has no member named 'page_size'"],
         ..BASE
     },
     Card {
@@ -1152,14 +1172,14 @@ pub fn main() !void {
         after: r#"const std = @import("std");
 const E = enum { a, b };
 pub fn main() !void {
-    var b: std.StaticBitSet(8) = .empty;
+    var b: std.bit_set.Static(8) = .empty;
     b.set(1);
     var s: std.EnumSet(E) = .empty;
     s.insert(.a);
     std.debug.print("{d} {d}\n", .{ b.count(), s.count() });
 }
 "#,
-        explanation: "initEmpty() e initFull() foram removidos de StaticBitSet/bit_set e EnumSet: inicialize com os literais de declaração .empty e .full.",
+        explanation: "initEmpty() e initFull() foram removidos de StaticBitSet/bit_set e EnumSet (e std.StaticBitSet foi descontinuado em favor de std.bit_set.Static): inicialize com .empty e .full.",
         source: "notas oficiais 0.16.0 e 0.17.0 (Deprecations); lib/std/bit_set.zig; lib/std/enums.zig",
         triggers: &[
             "has no member named 'initEmpty'",
@@ -1326,15 +1346,15 @@ pub fn main() !void {
 "#,
         after: r#"const std = @import("std");
 pub fn main(init: std.process.Init) !void {
-    const z = try std.fmt.allocPrintSentinel(init.gpa, "a{d}", .{1}, 0);
+    const z = try init.gpa.printSentinel("a{d}", .{1}, 0);
     defer init.gpa.free(z);
     var b: [8]u8 = undefined;
     const n = std.fmt.printInt(&b, 10, 10, .lower, .{});
     std.debug.print("{s} {s} {x}\n", .{ z, b[0..n], "ab" });
 }
 "#,
-        explanation: "std.fmt.allocPrintZ virou allocPrintSentinel(..., 0), formatIntBuf virou printInt, e fmtSliceHexLower/Upper foram removidos em favor dos especificadores {x}/{X}.",
-        source: "notas oficiais 0.15.1 (Deletions and Deprecations) e 0.16.0; lib/std/fmt.zig",
+        explanation: "std.fmt.allocPrintZ virou allocator.printSentinel(..., 0), formatIntBuf virou std.fmt.printInt, e fmtSliceHexLower/Upper foram removidos em favor dos especificadores {x}/{X}.",
+        source: "notas oficiais 0.15.1, 0.16.0 e 0.17.0 (fmt.allocPrint moved to mem.Allocator); lib/std/mem/Allocator.zig; lib/std/fmt.zig",
         triggers: &[
             "has no member named 'allocPrintZ'",
             "has no member named 'formatIntBuf'",
@@ -1891,16 +1911,105 @@ fn verify_sides(
     })
 }
 
-/// Ponto de entrada do comando `cards` no CLI: imprime todas as fichas
-/// como JSON em stdout. Não precisa da toolchain (dados estáticos).
-pub fn run() -> ExitCode {
-    match serde_json::to_string_pretty(CARDS) {
-        Ok(json) => {
-            println!("{json}");
+/// Teto de caracteres da explicação por linha no índice do `zig_cards`.
+pub const INDEX_EXPLANATION_MAX_CHARS: usize = 110;
+/// Teto de fichas inteiras devolvidas numa busca filtrada.
+pub const MAX_FILTERED_CARDS: usize = 8;
+
+/// Corta `s` em no máximo `max_chars` caracteres, acrescentando `...`.
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max_chars {
+        return flat;
+    }
+    let keep = max_chars.saturating_sub(3);
+    let cut = flat
+        .char_indices()
+        .nth(keep)
+        .map(|(i, _)| i)
+        .unwrap_or(flat.len());
+    format!("{}...", flat[..cut].trim_end())
+}
+
+/// Índice compacto das fichas: uma linha por ficha ("id: explicação"),
+/// com a explicação cortada em `INDEX_EXPLANATION_MAX_CHARS` caracteres,
+/// e no fim como pedir a ficha inteira.
+pub fn format_index() -> String {
+    let mut out = String::new();
+    for card in CARDS {
+        let exp = truncate_chars(card.explanation, INDEX_EXPLANATION_MAX_CHARS);
+        out.push_str(card.id);
+        out.push_str(": ");
+        out.push_str(&exp);
+        out.push('\n');
+    }
+    out.push_str(
+        "\nPara ver a ficha inteira (before/after), chame zig_cards com term=\"<id>\" ou um termo de busca.",
+    );
+    out
+}
+
+/// Filtra fichas por `term` (sem diferenciar maiúsculas): id exato traz só
+/// aquela; senão busca no id, na explicação e no before.
+pub fn filter_cards(term: &str) -> Vec<&'static Card> {
+    let q = term.trim();
+    if let Some(exact) = CARDS.iter().find(|c| c.id.eq_ignore_ascii_case(q)) {
+        return vec![exact];
+    }
+    let needle = q.to_lowercase();
+    CARDS
+        .iter()
+        .filter(|c| {
+            c.id.to_lowercase().contains(&needle)
+                || c.explanation.to_lowercase().contains(&needle)
+                || c.before.to_lowercase().contains(&needle)
+        })
+        .collect()
+}
+
+/// Formata as fichas filtradas por `term` (até `MAX_FILTERED_CARDS`), em JSON
+/// formatado (CLI) ou compacto (MCP). Sem casamento devolve aviso em texto.
+pub fn format_filtered(term: &str, pretty: bool) -> Result<String, String> {
+    let matched = filter_cards(term);
+    if matched.is_empty() {
+        return Ok(format!("Nenhuma ficha encontrada para \"{term}\"."));
+    }
+    let total = matched.len();
+    let shown = &matched[..total.min(MAX_FILTERED_CARDS)];
+    let mut out = if pretty {
+        serde_json::to_string_pretty(shown)
+    } else {
+        serde_json::to_string(shown)
+    }
+    .map_err(|e| format!("Falha ao serializar fichas: {e}"))?;
+    if total > MAX_FILTERED_CARDS {
+        let omitted = total - MAX_FILTERED_CARDS;
+        let resto = if omitted == 1 {
+            "Mais 1 ficha ficou de fora; refine o termo ou informe o id exato.".to_string()
+        } else {
+            format!("Mais {omitted} fichas ficaram de fora; refine o termo ou informe o id exato.")
+        };
+        out.push('\n');
+        out.push_str(&resto);
+    }
+    Ok(out)
+}
+
+/// Ponto de entrada do comando `cards` no CLI: sem opção imprime todas as
+/// fichas como JSON formatado; com `--grep` filtra e limita a 8.
+pub fn run(grep: Option<&str>) -> ExitCode {
+    let result = match grep {
+        None => serde_json::to_string_pretty(CARDS)
+            .map_err(|e| format!("Falha ao serializar fichas: {e}")),
+        Some(term) => format_filtered(term, true),
+    };
+    match result {
+        Ok(text) => {
+            println!("{text}");
             ExitCode::SUCCESS
         }
-        Err(e) => {
-            eprintln!("Falha ao serializar fichas: {e}");
+        Err(msg) => {
+            eprintln!("{msg}");
             ExitCode::FAILURE
         }
     }
@@ -1995,6 +2104,7 @@ mod tests {
             ("root source file struct 'fs' has no member named 'cwd'", "fs-file-write"),
             ("root source file struct 'fs' has no member named 'cwd'", "fs-makepath"),
             ("root source file struct 'fs' has no member named 'cwd'", "fs-read-file-alloc"),
+            ("root source file struct 'mem' has no member named 'page_size'", "heap-page-size"),
             ("root source file struct 'heap' has no member named 'stackFallback'", "heap-stack-fallback"),
             ("root source file struct 'heap' has no member named 'ThreadSafeAllocator'", "heap-threadsafe"),
             ("missing struct field: io", "http-client"),
@@ -2098,6 +2208,62 @@ mod tests {
         assert_eq!(ids[0], "fs-cwd");
         assert!(ids.contains(&"thread-sleep"));
         assert_eq!(ids.iter().filter(|&&id| id == "fs-cwd").count(), 1);
+    }
+
+    #[test]
+    fn indice_de_fichas_tem_uma_linha_por_ficha_e_cabe_perto_de_7k() {
+        let index = format_index();
+        let len = index.chars().count();
+        assert!(len < 10_000, "índice grande demais: {len} chars");
+        assert!(index.contains("zig_cards"), "falta instrução no fim: {index}");
+        let card_lines: Vec<&str> = index
+            .lines()
+            .take_while(|l| !l.is_empty())
+            .collect();
+        assert_eq!(card_lines.len(), CARDS.len());
+        for (line, card) in card_lines.iter().zip(CARDS.iter()) {
+            let prefix = format!("{}: ", card.id);
+            let exp = line
+                .strip_prefix(&prefix)
+                .unwrap_or_else(|| panic!("linha fora do formato: {line}"));
+            assert!(
+                exp.chars().count() <= INDEX_EXPLANATION_MAX_CHARS,
+                "explicação longa em {}: {}",
+                card.id,
+                exp.chars().count()
+            );
+        }
+    }
+
+    #[test]
+    fn filter_cards_traz_id_exato_busca_sem_caixa_limita_em_8_e_avisa_vazio() {
+        // Id exato traz só aquela ficha (mesmo que "void" apareça em outros before).
+        let exata = filter_cards("VOID");
+        assert_eq!(exata.len(), 1);
+        assert_eq!(exata[0].id, "void");
+
+        // Busca na explicação e no before, sem diferenciar maiúsculas.
+        let by_before = filter_cards("page_size");
+        assert!(by_before.iter().any(|c| c.id == "heap-page-size"));
+        let by_exp = filter_cards("TEMPO DE COMPILAÇÃO");
+        assert!(by_exp.iter().any(|c| c.id == "heap-page-size"));
+
+        // Mais de 8 resultados: limita em 8 e diz quantas ficaram de fora.
+        let many = format_filtered("std", false).unwrap();
+        let (json_line, note_line) = many
+            .split_once('\n')
+            .expect("esperava linha com contagem de omitidas");
+        let parsed: serde_json::Value = serde_json::from_str(json_line).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), MAX_FILTERED_CARDS);
+        let expected_omitted = filter_cards("std").len() - MAX_FILTERED_CARDS;
+        assert!(
+            note_line.contains(&expected_omitted.to_string()),
+            "nota sem contagem ({expected_omitted}): {note_line}"
+        );
+
+        // Nada encontrado: mensagem clara, sem erro.
+        let none = format_filtered("termo-inexistente-anvil", false).unwrap();
+        assert!(none.contains("Nenhuma ficha encontrada"), "{none}");
     }
 
     /// Compila os dois lados de cada ficha com o Zig instalado: o "antes"
