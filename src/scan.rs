@@ -918,6 +918,8 @@ pub fn build(builder: *B) void {
         ("build-zon-fingerprint", "mudança está em build.zig.zon, não em arquivo .zig"),
         ("build-zon-name", "mudança está em build.zig.zon, não em arquivo .zig"),
         ("cast", "mudança é aridade de @intCast (1 vs 2 argumentos), não nome extinto"),
+        ("dir-metodos", "método de variável local cujo tipo depende do compilador"),
+        ("reader-writer-metodos", "método de variável local cujo tipo depende do compilador"),
         ("packed-union", "erro depende do @bitSizeOf dos campos da packed union"),
     ];
 

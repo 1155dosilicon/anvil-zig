@@ -329,25 +329,28 @@ fn doctor_tool() -> Value {
 }
 
 /// Guia curto devolvido no `initialize` (campo `instructions`): o que
-/// derruba quem só conhece Zig antigo e qual ferramenta usar. Teto de
-/// 2500 caracteres, conferido em teste.
+/// derruba quem só conhece Zig antigo e qual ferramenta usar. O Claude Code
+/// corta as instruções em 4096 caracteres (2048 nas versões antigas): o teto é
+/// 4000, e o fluxo e as mudanças mais comuns vêm no começo. Conferido em teste.
 pub const INSTRUCTIONS: &str = concat!(
-    "anvil-zig: apoio a Zig 0.17.1 (migração de 0.14/0.15).\n\n",
+    "anvil-zig: apoio a Zig 0.17.1 (migração de 0.14/0.15). Fluxo: zig_scan primeiro -> aplicar fichas -> zig_build -> zig_test.\n\n",
     "Mudanças críticas:\n",
-    "- I/O reescrito (Writergate): std.io.getStdOut/bufferedWriter/bufferedReader/fixedBufferStream sumiram. Escreva via std.Io.File.stdout().writeStreamingAll(io,...) ou writer(io,&buf).interface; leia via file.reader(io,&buf).interface (io vem de main(init: std.process.Init)).\n",
-    "- std.fs.cwd() -> std.Io.Dir.cwd(); openFile/createFile/deleteFile/rename/stat exigem io; readFileAlloc/readToEndAlloc exigem io+limite. makePath -> createDirPath.\n",
-    "- GeneralPurposeAllocator (e DebugAllocator, descontinuado) -> std.heap.SafeAllocator (.init(std.heap.page_allocator,.{}), deinit devolve nº de vazamentos); main com std.process.Init já traz init.gpa.\n",
+    "- I/O reescrito (Writergate): std.io.getStdOut/bufferedWriter/bufferedReader/fixedBufferStream sumiram. Escreva via std.Io.File.stdout().writeStreamingAll(io,...) ou writer(io,&buf).interface; leia via file.reader(io,&buf).interface (pub fn main(init: std.process.Init) !void; io = init.io).\n",
+    "- std.fs.cwd() -> std.Io.Dir.cwd(); openFile/createFile/deleteFile/rename/stat/close exigem io; readFileAlloc(io,path,gpa,.limited(n)); readToEndAlloc -> reader.interface.allocRemaining(gpa,.limited(n)); makePath -> createDirPath.\n",
+    "- GeneralPurposeAllocator/DebugAllocator -> std.heap.SafeAllocator (.init(std.heap.page_allocator,.{}), deinit devolve nº de vazamentos); main com std.process.Init já traz init.gpa.\n",
     "- argsAlloc -> init.minimal.args.toSlice(init.arena.allocator()); getenv -> init.environ_map.get. Thread.sleep -> std.Io.sleep(io,.fromSeconds(n),.awake); Mutex/Condition/Pool -> std.Io.*. Child.run -> std.process.run(gpa,io,...).\n",
-    "- ArrayList é unmanaged: .empty + append(gpa,x). time.Timer/timestamp -> std.Io.Timestamp.now(io,.awake). meta.Int -> @Int; @Type -> @Struct/@Enum/@Union/@Fn.\n",
+    "- ArrayList é unmanaged: .empty + append(gpa,x). time.Timer/timestamp -> std.Io.Timestamp.now(io,.awake/.real). meta.Int -> @Int; @Type -> @Struct/@Enum/@Union/@Fn.\n",
     "- json.stringifyAlloc -> std.json.Stringify.valueAlloc; net.Address/tcpConnectToHost -> std.Io.net.IpAddress/connect.\n",
-    "- build.zig: addExecutable sem root_source_file; use b.createModule(.{.root_source_file=...}) e .root_module. build.zig.zon exige .name (enum literal) e .fingerprint.\n\n",
+    "- build.zig: addExecutable sem root_source_file; use b.createModule(.{.root_source_file=...}) e .root_module. build.zig.zon exige .name (enum literal) e .fingerprint.\n",
+    "- Métodos: file.readAll -> readPositionalAll(io,&buf,0); file.writeAll -> writeStreamingAll(io,x); dir.makeDir -> createDir(io,nome,.default_dir); no Reader, readByte -> takeByte, readUntilDelimiterOrEof -> takeDelimiter.\n",
+    "- Linguagem: for (xs, 0..) |x, i|; usingnamespace e @cImport removidos; @intToEnum/@enumToInt -> @fromBackingInt/@backingInt (@enumFromInt/@intFromEnum obsoletos); .optimize = .debug/.safe/.fast/.small.\n\n",
     "Ferramentas:\n",
     "- zig_scan('file'): varre .zig/pasta SEM compilar e lista APIs removidas e sintaxes antigas com 'cards'.\n",
     "- zig_members('type','filter'?): campos/funções de tipo/namespace da std (ex.: std.process.Init, std.Io.Dir, std.ArrayList(u8)).\n",
-    "- zig_build/zig_test('file','single'?,'timeout_ms'? máx 600000): .zig/build.zig/pasta; em projeto {'project','diagnostics'} (+'cards'); 'single':true força solto.\n",
+    "- zig_build/zig_test('file','single'?,'timeout_ms'? máx 600000): .zig/build.zig/pasta; em projeto {'project','diagnostics'} (+'cards'); 'warning' = deu certo sem compilar ou testar nada; 'single':true força solto.\n",
     "- zig_run('file','args'?,'stdin'?,'bin'?,'single'?,'timeout_ms'? 7300): roda .zig/projeto; saída até 32 KiB/fluxo; 'cards' se falhar.\n",
     "- zig_search('name') busca pub na lib/std. zig_cards('term'?) índice das fichas (ou até 8 inteiras com 'term'/id exato). zig_notes('term') notas 0.17.0-0.15.1. zig_langref('term') referência. zig_hover('file','line','column' base 1, col em bytes como nos diagnósticos do Zig) hover ZLS. zig_fmt formata no lugar. zig_doctor confere toolchain.\n\n",
-    "Cache: $XDG_CACHE_HOME/anvil-zig (ou ANVIL_ZIG_CACHE_DIR); nada no projeto. Compilação: 120s/600s (1ª vez). Usa maior zig/zls (ANVIL_ZIG_VERSION fixa). Fluxo: zig_scan primeiro -> aplicar fichas -> zig_build.",
+    "Cache: $XDG_CACHE_HOME/anvil-zig (ou ANVIL_ZIG_CACHE_DIR); nada no projeto. Compilação: 120s/600s (1ª vez). Usa maior zig/zls (ANVIL_ZIG_VERSION fixa).",
 );
 
 /// Extrai o parâmetro obrigatório `file` dos argumentos da ferramenta.
@@ -1085,9 +1088,14 @@ mod tests {
     }
 
     #[test]
-    fn instructions_cabem_em_2500_caracteres_e_guiam_a_migracao() {
+    fn instructions_cabem_no_limite_do_cliente_e_guiam_a_migracao() {
         let len = INSTRUCTIONS.chars().count();
-        assert!(len <= 2500, "instructions com {len} caracteres (teto 2500)");
+        assert!(len <= 4000, "instructions com {len} caracteres (teto 4000)");
+        // Cliente antigo corta em 2048: o essencial precisa vir antes.
+        let inicio: String = INSTRUCTIONS.chars().take(2000).collect();
+        for essencial in ["Fluxo: zig_scan", "init.gpa", "init.io", "std.Io.Dir.cwd()", "readToEndAlloc", "ArrayList", "build.zig"] {
+            assert!(inicio.contains(essencial), "fora do começo: {essencial}");
+        }
         assert!(len > 500, "guia curto demais: {len}");
         for tool in [
             "zig_doctor", "zig_build", "zig_test", "zig_fmt", "zig_run",

@@ -100,7 +100,7 @@ const BASE: Card = Card {
     extra_after: &[],
 };
 
-/// Fichas das APIs migradas no Zig 0.17.1 (73 no total).
+/// Fichas das APIs migradas no Zig 0.17.1 (75 no total).
 pub const CARDS: &[Card] = &[
     Card {
         id: "fs-cwd",
@@ -376,6 +376,7 @@ pub fn main(init: std.process.Init) !void {
         explanation: "std.process.Child.init/spawn/wait sem io saíram: use std.process.spawn(io, .{ .argv = ... }) e child.wait(io)/kill(io).",
         source: "notas oficiais 0.16.0; lib/std/process.zig",
         triggers: &[
+            "named 'spawnAndWait' in 'process.Child'",
             "struct 'process.Child' has no member named 'init'",
             "has no member named 'ChildProcess'",
         ],
@@ -425,9 +426,22 @@ pub fn main(init: std.process.Init) !void {
     _ = n;
 }
 "#,
-        explanation: "Io.File não tem mais read/readAll: use readStreaming(io, &.{&buf})/readStreamingAll, ou file.reader(io, &buf) para leitura com buffer.",
+        explanation: "Io.File não tem mais read/readAll/pread/readToEndAlloc. Um trecho: readStreaming(io, &.{&buf}) ou readPositionalAll(io, &buf, posição). Arquivo inteiro: var r = file.reader(io, &buf); r.interface.allocRemaining(gpa, .limited(n)). Também: seekTo -> r.seekTo(n) no reader, getEndPos -> file.length(io), setEndPos -> file.setLength(io, n).",
         source: "notas oficiais 0.16.0; lib/std/Io/File.zig",
-        triggers: &["no field or member function named 'read' in 'Io.File'"],
+        triggers: &[
+            "named 'read' in 'Io.File'",
+            "named 'readAll' in 'Io.File'",
+            "named 'readToEndAlloc' in 'Io.File'",
+            "named 'readToEndAllocOptions' in 'Io.File'",
+            "named 'pread' in 'Io.File'",
+            "named 'preadAll' in 'Io.File'",
+            "named 'seekTo' in 'Io.File'",
+            "named 'seekBy' in 'Io.File'",
+            "named 'seekFromEnd' in 'Io.File'",
+            "named 'getPos' in 'Io.File'",
+            "named 'getEndPos' in 'Io.File'",
+            "named 'setEndPos' in 'Io.File'",
+        ],
         ..BASE
     },
     Card {
@@ -453,9 +467,17 @@ pub fn main(init: std.process.Init) !void {
     try w.flush();
 }
 "#,
-        explanation: "Escrita com buffer: std.io.bufferedWriter saiu; file.writer(io, &buf) devolve um File.Writer com buffer próprio — imprima pelo .interface (print/flush).",
+        explanation: "Escrita com buffer: std.io.bufferedWriter saiu; file.writer(io, &buf) devolve um File.Writer com buffer próprio — imprima pelo .interface (print/flush). Sem buffer: file.writeAll(x) virou file.writeStreamingAll(io, x), e pwriteAll virou writePositionalAll(io, x, posição).",
         source: "notas oficiais 0.15.1 (Writergate) e 0.16.0 (I/O as an Interface)",
-        triggers: &["has no member named 'bufferedWriter'", "struct 'fs' has no member named 'cwd'"],
+        triggers: &[
+            "has no member named 'bufferedWriter'",
+            "struct 'fs' has no member named 'cwd'",
+            "in 'Io.File.Writer'",
+            "named 'write' in 'Io.File'",
+            "named 'writeAll' in 'Io.File'",
+            "named 'pwrite' in 'Io.File'",
+            "named 'pwriteAll' in 'Io.File'",
+        ],
         ..BASE
     },
     Card {
@@ -472,7 +494,7 @@ pub fn main(init: std.process.Init) !void {
 "#,
         explanation: "std.fs.cwd().makePath virou std.Io.Dir.cwd().createDirPath(io, caminho).",
         source: "notas oficiais 0.16.0; lib/std/Io/Dir.zig",
-        triggers: &["has no member named 'makePath'", "struct 'fs' has no member named 'cwd'"],
+        triggers: &["struct 'fs' has no member named 'cwd'"],
         ..BASE
     },
     Card {
@@ -812,7 +834,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("{d}\n", .{ts.nanoseconds});
 }
 "#,
-        explanation: "std.time.timestamp/milliTimestamp viraram std.Io.Timestamp.now(io, .real), com campos .nanoseconds/.seconds.",
+        explanation: "std.time.timestamp/milliTimestamp viraram std.Io.Timestamp.now(io, .real), com o campo .nanoseconds e os métodos toSeconds()/toMilliseconds().",
         source: "notas oficiais 0.16.0; lib/std/Io.zig",
         triggers: &[
             "struct 'time' has no member named 'timestamp'",
@@ -2010,6 +2032,77 @@ pub fn main() void {
         patterns: &[Pattern::Keyword("usingnamespace")],
         ..BASE
     },
+    Card {
+        id: "dir-metodos",
+        before: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    const dir = std.Io.Dir.cwd();
+    dir.makeDir("anvil-d") catch {};
+    const caminho = try dir.realpathAlloc(init.gpa, ".");
+    defer init.gpa.free(caminho);
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const dir = std.Io.Dir.cwd();
+    dir.createDir(io, "anvil-d", .default_dir) catch {};
+    const caminho = try dir.realPathFileAlloc(io, ".", init.gpa);
+    defer init.gpa.free(caminho);
+}
+"#,
+        explanation: "Métodos de std.Io.Dir com nome novo, todos com io: makeDir -> createDir(io, nome, .default_dir), makePath -> createDirPath(io, caminho), makeOpenPath -> createDirPathOpen(io, caminho, .{}), realpath/realpathAlloc -> realPathFile/realPathFileAlloc(io, caminho, gpa), openIterableDir -> openDir(io, nome, .{ .iterate = true }).",
+        source: "notas oficiais 0.16.0; lib/std/Io/Dir.zig",
+        triggers: &[
+            "named 'makeDir' in 'Io.Dir'",
+            "named 'makePath' in 'Io.Dir'",
+            "named 'makeOpenPath' in 'Io.Dir'",
+            "named 'realpath' in 'Io.Dir'",
+            "named 'realpathAlloc' in 'Io.Dir'",
+            "named 'openIterableDir' in 'Io.Dir'",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "reader-writer-metodos",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    var r: std.Io.Reader = .fixed("a\nbc");
+    var buf: [16]u8 = undefined;
+    while (try r.readUntilDelimiterOrEof(&buf, '\n')) |linha| {
+        std.debug.print("{s}\n", .{linha});
+    }
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() !void {
+    var r: std.Io.Reader = .fixed("a\nbc");
+    while (try r.takeDelimiter('\n')) |linha| {
+        std.debug.print("{s}\n", .{linha});
+    }
+}
+"#,
+        explanation: "Métodos novos de std.Io.Reader: readUntilDelimiterOrEof -> takeDelimiter (null no fim), readUntilDelimiter -> takeDelimiterExclusive/Inclusive, readByte -> takeByte, readInt -> takeInt, readNoEof -> readSliceAll, readAll/read -> readSliceShort, readAllAlloc -> allocRemaining(gpa, .limited(n)), skipBytes -> discardAll. Em std.Io.Writer: writeByteNTimes -> splatByteAll. file.reader(io, &buf) devolve um File.Reader: chame pelo .interface.",
+        source: "notas oficiais 0.15.1 (Writergate); lib/std/Io/Reader.zig",
+        triggers: &[
+            "named 'readUntilDelimiterOrEof' in 'Io.Reader'",
+            "named 'readUntilDelimiter' in 'Io.Reader'",
+            "named 'readUntilDelimiterAlloc' in 'Io.Reader'",
+            "named 'readUntilDelimiterOrEofAlloc' in 'Io.Reader'",
+            "named 'streamUntilDelimiter' in 'Io.Reader'",
+            "named 'readByte' in 'Io.Reader'",
+            "named 'readInt' in 'Io.Reader'",
+            "named 'readNoEof' in 'Io.Reader'",
+            "named 'readAll' in 'Io.Reader'",
+            "named 'read' in 'Io.Reader'",
+            "named 'readAllAlloc' in 'Io.Reader'",
+            "named 'skipBytes' in 'Io.Reader'",
+            "named 'writeByteNTimes' in 'Io.Writer'",
+            "named 'writeBytesNTimes' in 'Io.Writer'",
+            "in 'Io.File.Reader'",
+        ],
+        ..BASE
+    },
 ];
 
 /// Funções da std que passaram a receber `io` ou o alocador: arquivo da
@@ -2018,6 +2111,7 @@ const CHANGED_ARGUMENTS: &[(&str, &str)] = &[
     ("/lib/std/array_list.zig", "arraylist"),
     ("/lib/std/Io/Dir.zig", "fs-cwd"),
     ("/lib/std/Io/File.zig", "fs-cwd"),
+    ("/lib/std/process/Child.zig", "child-spawn"),
 ];
 
 /// Fichas de um erro que nenhum trigger reconhece: pelo nome extinto da std,
@@ -2456,6 +2550,8 @@ mod tests {
             ("root source file struct 'ascii' has no member named 'isAlNum'", "ascii-nomes"),
             ("root source file struct 'math' has no member named 'absCast'", "math-abs"),
             ("root source file struct 'atomic' has no member named 'Atomic'", "atomic-value"),
+            ("no field or member function named 'makeDir' in 'Io.Dir'", "dir-metodos"),
+            ("no field or member function named 'readByte' in 'Io.Reader'", "reader-writer-metodos"),
         ];
         let com_trigger = CARDS.iter().filter(|c| !c.triggers.is_empty()).count();
         assert_eq!(casos.len(), com_trigger);
@@ -2468,6 +2564,11 @@ mod tests {
         }
         // Triggers irmãos das fichas existentes e novas.
         for (msg, id) in [
+            ("no field or member function named 'readToEndAlloc' in 'Io.File'", "fs-file-read"),
+            ("no field or member function named 'writeAll' in 'Io.File'", "fs-file-write"),
+            ("no field or member function named 'print' in 'Io.File.Writer'", "fs-file-write"),
+            ("no field or member function named 'takeByte' in 'Io.File.Reader'", "reader-writer-metodos"),
+            ("no field or member function named 'spawnAndWait' in 'process.Child'", "child-spawn"),
             ("root source file struct 'time' has no member named 'sleep'", "thread-sleep"),
             ("root source file struct 'time' has no member named 'nanoTimestamp'", "time-timestamp"),
             ("root source file struct 'posix' has no member named 'getenv'", "process-env"),
@@ -2609,6 +2710,84 @@ mod tests {
         // Nada encontrado: mensagem clara, sem erro.
         let none = format_filtered("termo-inexistente-anvil", false).unwrap();
         assert!(none.contains("Nenhuma ficha encontrada"), "{none}");
+    }
+
+    /// Chamadas que as fichas e as instruções do MCP citam só no texto, sem
+    /// aparecer no código "agora": nada mais garante que elas existem.
+    const CHAMADAS_CITADAS: &str = r#"const std = @import("std");
+fn f() void {}
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const gpa = init.gpa;
+    var b: [64]u8 = undefined;
+    const dir = std.Io.Dir.cwd();
+
+    const file = try dir.openFile(io, "a", .{});
+    defer file.close(io);
+    _ = try file.readStreaming(io, &.{&b});
+    _ = try file.readPositionalAll(io, &b, 0);
+    _ = try file.length(io);
+    try file.setLength(io, 1);
+    try file.writeStreamingAll(io, "x");
+    try file.writePositionalAll(io, "x", 0);
+    var fr = file.reader(io, &b);
+    try fr.seekTo(0);
+    gpa.free(try fr.interface.allocRemaining(gpa, .limited(9)));
+
+    try dir.createDirPath(io, "a/b");
+    var sub = try dir.createDirPathOpen(io, "a/b", .{});
+    sub.close(io);
+    sub = try dir.openDir(io, "a", .{ .iterate = true });
+    _ = try dir.realPathFile(io, ".", &b);
+    gpa.free(try dir.readFileAlloc(io, "a", gpa, .limited(9)));
+
+    const r = &fr.interface;
+    _ = try r.takeDelimiterExclusive('a');
+    _ = try r.takeDelimiterInclusive('a');
+    _ = try r.takeByte();
+    _ = try r.takeInt(u16, .little);
+    try r.readSliceAll(&b);
+    _ = try r.readSliceShort(&b);
+    try r.discardAll(1);
+    var w: std.Io.Writer = .fixed(&b);
+    try w.splatByteAll('x', 3);
+
+    const agora: std.Io.Timestamp = .now(io, .real);
+    _ = agora.toSeconds() + agora.toMilliseconds();
+    try std.Io.sleep(io, .fromSeconds(0), .awake);
+    var child = try std.process.spawn(io, .{ .argv = &.{"true"} });
+    child.kill(io);
+    gpa.free(try std.process.currentPathAlloc(io, gpa));
+    _ = try std.process.executablePath(io, &b);
+    _ = try init.minimal.args.toSlice(init.arena.allocator());
+    var g: std.Io.Group = .init;
+    g.async(io, f, .{});
+    try g.await(io);
+    gpa.free(try gpa.printSentinel("{d}", .{1}, 0));
+    _ = std.fmt.printInt(&b, 10, 10, .lower, .{});
+    const src: std.Random.IoSource = .{ .io = io };
+    _ = src.interface().int(u8);
+    std.mem.sortUnstable(u8, &b, {}, std.sort.desc(u8));
+    std.mem.copyBackwards(u8, b[1..], b[0..9]);
+}
+"#;
+
+    #[test]
+    fn chamadas_citadas_nos_textos_compilam() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let zig = root.join("toolchain/zig-0.17.1/zig");
+        if !zig.is_file() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("anvil-citadas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("t.zig"), CHAMADAS_CITADAS).unwrap();
+        let args = ["build-exe", "t.zig", "--color", "off", "-fno-emit-bin", "--cache-dir", "c"];
+        let gcache = root.join("target/anvil-cards-cache");
+        let (ok, stderr) = run_zig(&zig, &args.map(String::from), &dir, &gcache).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ok, "{stderr}");
     }
 
     /// Compila os dois lados de cada ficha com o Zig instalado: o "antes"

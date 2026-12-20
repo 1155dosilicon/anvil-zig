@@ -722,7 +722,7 @@ fn initialize_traz_instructions_com_guia_curto() {
         .as_str()
         .unwrap_or_else(|| panic!("instructions ausente: {}", responses[0]));
     let len = instructions.chars().count();
-    assert!(len <= 2500, "instructions com {len} caracteres");
+    assert!(len <= 4000, "instructions com {len} caracteres");
     assert!(instructions.contains("zig_scan"));
     assert!(instructions.contains("zig_members"));
     assert!(instructions.contains("zig_build"));

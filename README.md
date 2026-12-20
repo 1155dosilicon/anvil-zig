@@ -212,7 +212,7 @@ artefato é deixado ao lado dos fontes.
   ficaram de fora; nada encontrado imprime aviso e sai com 0. `before` é o
   trecho antigo que não compila mais, `after` o equivalente que compila no
   Zig 0.17.1 e `source` a origem (notas oficiais ou arquivo da `lib/std`).
-  São **73 fichas verificadas**, cobrindo Writergate (`std.Io`),
+  São **75 fichas verificadas**, cobrindo Writergate (`std.Io`),
   `std.fs` → `std.Io.Dir`, argumentos de processo, alocadores e
   `std.mem.page_size` (`heap-page-size`), threads,
   `Child`, `ArrayList`, `PriorityQueue`, listas intrusivas, `BitSet`/`EnumSet`,
@@ -255,7 +255,7 @@ protocolo. Suporta `initialize` (versões `2025-11-25`, `2025-06-18`,
 `2025-03-26` e `2024-11-05`; pedida outra, responde com a mais nova), `ping`,
 `tools/list`, `tools/call` e lotes JSON-RPC. Linha inválida (inclusive fora de
 UTF-8) devolve erro `-32700` e o servidor segue rodando. O `initialize` devolve um campo `instructions` com um guia
-curto (≤ 2500 caracteres) das mudanças de API e do fluxo de migração para
+curto (≤ 4000 caracteres; o Claude Code corta em 4096) das mudanças de API e do fluxo de migração para
 código antigo (`zig_scan` primeiro → aplicar as fichas → `zig_build`). O
 stdin fechado (EOF) encerra o servidor. Erros de ferramenta viram `isError: true` no resultado; o servidor continua
 rodando. Todas as respostas JSON das ferramentas MCP são compactas (uma
@@ -353,7 +353,7 @@ Detalhes das fichas de migração (`zig_cards`, `cards` e o anexo em
   oficiais ou arquivo da `lib/std`). Os dois lados são compilados de
   verdade nos testes com o Zig instalado: o `before` precisa falhar e o
   `after` compilar; ficha reprovada vai para `FICHAS-PENDENTES.md`.
-- São **73 fichas verificadas**; os testes compilam os dois lados de todas em
+- São **75 fichas verificadas**; os testes compilam os dois lados de todas em
   paralelo (no máximo 4 compilações simultâneas, com `-fno-emit-bin` nas
   fichas de arquivo único e fila compartilhada entre as threads).
 - No MCP, `zig_cards` sem `term` devolve o índice compacto em texto (uma
