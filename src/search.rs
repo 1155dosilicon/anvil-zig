@@ -460,11 +460,11 @@ pub fn suggest_names(names: &[String], query: &str) -> Vec<String> {
 /// Builtins renomeados e o nome atual de cada um.
 const RENAMED_BUILTINS: &[(&str, &str)] = &[
     ("@boolToInt", "@intFromBool"),
-    ("@enumToInt", "@intFromEnum"),
+    ("@enumToInt", "@backingInt"),
     ("@errorToInt", "@intFromError"),
-    ("@floatToInt", "@intFromFloat"),
+    ("@floatToInt", "@trunc"),
     ("@ptrToInt", "@intFromPtr"),
-    ("@intToEnum", "@enumFromInt"),
+    ("@intToEnum", "@fromBackingInt"),
     ("@intToError", "@errorFromInt"),
     ("@intToFloat", "@floatFromInt"),
     ("@intToPtr", "@ptrFromInt"),
@@ -527,7 +527,22 @@ fn collect_pub_names(tc: &Toolchain) -> Result<Vec<String>, SearchError> {
     Ok(names)
 }
 
-/// Busca completa: nome exato na lib/std; sem ocorrências, ficha do nome
+/// Ocorrência de um builtin existente: a seção dele na referência da linguagem
+/// ou, sem ela, só o nome na lista do compilador.
+fn builtin_match(tc: &Toolchain, name: &str) -> Match {
+    let path = crate::langref::langref_path(tc);
+    let html = std::fs::read(&path).unwrap_or_default();
+    if let Some((line, signature, doc)) = crate::langref::builtin_doc(&String::from_utf8_lossy(&html), name) {
+        return Match { file: path.display().to_string(), line, signature, doc };
+    }
+    let path = std_lib_dir(tc).join("zig").join("BuiltinFn.zig");
+    let source = std::fs::read_to_string(&path).unwrap_or_default();
+    let quoted = format!("\"{name}\"");
+    let line = source.lines().position(|l| l.contains(&quoted)).map_or(1, |i| i + 1);
+    Match { file: path.display().to_string(), line, signature: name.to_string(), doc: None }
+}
+
+/// Busca completa: nome exato na lib/std (ou builtin na referência); sem ocorrências, ficha do nome
 /// extinto; sem ficha, nomes parecidos da lib/std.
 pub fn search(tc: &Toolchain, name: &str) -> Result<SearchOutcome, SearchError> {
     let mut outcome = search_std(tc, name)?;
@@ -535,7 +550,12 @@ pub fn search(tc: &Toolchain, name: &str) -> Result<SearchOutcome, SearchError> 
         if let Some(card) = extinct_card(name) {
             outcome.cards.push(card);
         } else if name.starts_with('@') {
-            outcome.suggestions = suggest_builtins(&builtin_names(tc), name);
+            let valid = builtin_names(tc);
+            if valid.iter().any(|v| v == name) {
+                outcome.matches.push(builtin_match(tc, name));
+            } else {
+                outcome.suggestions = suggest_builtins(&valid, name);
+            }
         } else {
             let names = collect_pub_names(tc)?;
             outcome.suggestions = suggest_names(&names, name);
@@ -880,11 +900,48 @@ mod tests {
 
     #[test]
     fn suggest_builtins_usa_o_nome_novo_quando_existe() {
-        let valid: Vec<String> = ["@enumFromInt", "@intCast"].map(String::from).to_vec();
-        assert_eq!(suggest_builtins(&valid, "@intToEnum"), vec!["@enumFromInt"]);
+        let valid: Vec<String> = ["@fromBackingInt", "@intCast"].map(String::from).to_vec();
+        assert_eq!(suggest_builtins(&valid, "@intToEnum"), vec!["@fromBackingInt"]);
         // Sem o nome novo no Zig instalado, cai para os parecidos.
         assert_eq!(suggest_builtins(&valid, "@maximum"), Vec::<String>::new());
         assert_eq!(suggest_builtins(&valid, "@intCst"), vec!["@intCast"]);
+    }
+
+    #[test]
+    fn todo_builtin_existente_e_encontrado_na_referencia() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("toolchain");
+        let tc = Toolchain {
+            zig: root.join("zig-0.17.1/zig"),
+            zls: root.join("zls-0.17.1/zls"),
+            root,
+        };
+        if !tc.zig.is_file() {
+            return;
+        }
+        let names = builtin_names(&tc);
+        assert!(names.len() > 100, "{}", names.len());
+        let out = search(&tc, "@memcpy").unwrap();
+        assert_eq!(out.matches.len(), 1);
+        assert!(out.suggestions.is_empty());
+        assert!(out.matches[0].signature.starts_with("@memcpy(noalias dest"), "{:?}", out.matches);
+        assert!(out.matches[0].doc.as_deref().unwrap().contains("copies bytes"));
+        let html = std::fs::read_to_string(crate::langref::langref_path(&tc)).unwrap();
+        let sem: Vec<&String> =
+            names.iter().filter(|n| crate::langref::builtin_doc(&html, n).is_none()).collect();
+        // Sem seção na referência oficial: cai na lista do compilador.
+        assert!(sem.len() < 10, "{sem:?}");
+        for name in sem {
+            let found = builtin_match(&tc, name);
+            let source = std::fs::read_to_string(&found.file).unwrap();
+            assert!(source.lines().nth(found.line - 1).unwrap().contains(name.as_str()), "{found:?}");
+        }
+        // Nenhum nome novo que sugerimos pode ser obsoleto no Zig instalado.
+        for (old, new) in RENAMED_BUILTINS {
+            let found = &search(&tc, new).unwrap().matches[0];
+            let doc = found.doc.as_deref().unwrap_or_default();
+            assert!(!doc.contains("Deprecated"), "{old} -> {new}: {doc}");
+        }
+        assert!(!search(&tc, "@memcpi").unwrap().suggestions.is_empty());
     }
 
     #[test]

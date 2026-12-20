@@ -205,30 +205,75 @@ pub struct RunOutcome {
     pub diagnostics_parsed: bool,
     pub timed_out: bool,
     pub output_limit: bool,
-    /// Ressalva de um sucesso (ver [`NOTHING_COMPILED`]).
+    /// Ressalva de um sucesso que não verificou o código (ver
+    /// [`NOTHING_COMPILED`] e [`NO_TESTS`]).
     pub warning: Option<&'static str>,
 }
 
 /// Ressalva do `build` de projeto que deu certo sem compilar nada.
-pub const NOTHING_COMPILED: &str = "nada foi compilado: o passo padrão do build.zig não inclui \
+const NOTHING_COMPILED: &str = "nada foi compilado: o passo padrão do build.zig não inclui \
     nenhum executável, biblioteca ou objeto, então o código não foi verificado. Rode os testes \
     (test / zig_test) ou inclua o artefato no passo padrão (b.installArtifact).";
 
-/// Separa o resumo do `zig build --summary all` do resto da saída e diz se
-/// algum passo compilou código (`compile exe ...`, mesmo vindo do cache). Sem
-/// resumo não dá para saber: vale como compilado.
-fn split_build_summary(stderr: &str) -> (&str, bool) {
+/// Ressalva do `test` cujo passo não executa teste nenhum.
+const NO_TEST_STEP: &str = "nenhum teste rodou: o passo test do build.zig não executa testes. \
+    Faça-o depender de b.addRunArtifact(b.addTest(...)).";
+
+/// Ressalva do `test` que rodou um binário sem testes.
+const NO_TESTS: &str = "nenhum teste rodou: não há testes no arquivo raiz. O Zig só coleta os de \
+    outro arquivo se ele for citado dentro de um bloco test do arquivo raiz, \
+    como test { _ = @import(\"outro.zig\"); }";
+
+/// Ressalva do `test` em que todos os testes devolveram `error.SkipZigTest`.
+const ALL_SKIPPED: &str = "nenhum teste rodou até o fim: todos foram pulados (error.SkipZigTest).";
+
+/// Separa o resumo do `zig build --summary all` (passos e contagem de testes)
+/// do resto da saída.
+fn split_build_summary(stderr: &str) -> (&str, Option<&str>) {
     const HEADER: &str = "Build Summary:";
     let start = match stderr.rfind(&format!("\n{HEADER}")) {
         Some(i) => i + 1,
         None if stderr.starts_with(HEADER) => 0,
-        None => return (stderr, true),
+        None => return (stderr, None),
     };
-    let (rest, summary) = stderr.split_at(start);
-    let compiled = summary
-        .lines()
-        .any(|l| l.trim_start_matches(|c: char| !c.is_alphanumeric()).starts_with("compile "));
-    (rest, compiled)
+    (&stderr[..start], Some(&stderr[start..]))
+}
+
+/// Nomes dos passos de um resumo, sem o desenho da árvore.
+fn summary_steps(summary: &str) -> impl Iterator<Item = &str> {
+    summary.lines().skip(1).map(|l| l.trim_start_matches(|c: char| !c.is_alphanumeric()))
+}
+
+/// Ressalva de um `build` de projeto bem-sucedido, pelo resumo do Zig. Passo
+/// vindo do cache também conta como compilado.
+fn build_warning(summary: &str) -> Option<&'static str> {
+    (!summary_steps(summary).any(|s| s.starts_with("compile "))).then_some(NOTHING_COMPILED)
+}
+
+/// Ressalva de um `test` de projeto bem-sucedido. Um passo que roda outra
+/// coisa (`run exe ...`, `run sh`) vale como teste. Com executor de testes
+/// próprio o Zig não conta os testes: não há como saber, então não avisa.
+fn project_test_warning(summary: &str, build_zig: &str) -> Option<&'static str> {
+    let header = summary.lines().next().unwrap_or_default();
+    if let Some((before, _)) = header.split_once(" tests passed") {
+        let passed = before.rsplit(' ').next().and_then(|n| n.split('/').next());
+        return (passed == Some("0")).then_some(ALL_SKIPPED);
+    }
+    let runs: Vec<&str> = summary_steps(summary).filter(|s| s.starts_with("run ")).collect();
+    if runs.is_empty() {
+        return Some(NO_TEST_STEP);
+    }
+    let uncounted = ["test_runner", "use_llvm"].iter().any(|w| build_zig.contains(w));
+    (!uncounted && runs.iter().all(|s| s.starts_with("run test "))).then_some(NO_TESTS)
+}
+
+/// Ressalva de um `zig test` de arquivo solto bem-sucedido, pela última linha.
+fn single_test_warning(stderr: &str) -> Option<&'static str> {
+    let last = stderr.trim_end().lines().next_back()?;
+    if last == "All 0 tests passed." {
+        return Some(NO_TESTS);
+    }
+    (last.starts_with("0 passed; ") && last.ends_with(" skipped; 0 failed.")).then_some(ALL_SKIPPED)
 }
 
 /// Resultado do `zig fmt` sobre um arquivo (formatação no lugar).
@@ -834,10 +879,17 @@ fn outcome_from_output(
     }
     if zr.status.map(|s| s.success()).unwrap_or(false) {
         let (mut stderr, mut warning) = (zr.stderr, None);
-        if mode == Mode::Build && project.is_some() {
-            let (rest, compiled) = split_build_summary(&stderr);
-            warning = (!compiled).then_some(NOTHING_COMPILED);
+        if project.is_some() {
+            let (rest, summary) = split_build_summary(&stderr);
+            warning = summary.and_then(|s| match mode {
+                Mode::Build => build_warning(s),
+                Mode::Test => {
+                    project_test_warning(s, &std::fs::read_to_string(fallback).unwrap_or_default())
+                }
+            });
             stderr = rest.to_string();
+        } else if mode == Mode::Test {
+            warning = single_test_warning(&stderr);
         }
         return RunOutcome {
             success: true,
@@ -989,11 +1041,9 @@ fn execute_inner(
                 let ms = per_test_timeout_ms(timeout.as_millis() as u64);
                 cmd.arg("--test-timeout").arg(format!("{ms}ms"));
             }
-            if mode == Mode::Build {
-                // Lista os passos: mostra se algo foi mesmo compilado.
-                cmd.args(["--summary", "all"]);
-            }
-            cmd.args(["--color", "off"])
+            // `--summary all` lista os passos: mostra se algo foi mesmo
+            // compilado ou testado.
+            cmd.args(["--summary", "all", "--color", "off"])
                 .arg("--prefix")
                 .arg(work.join("out"))
                 .current_dir(proj);
@@ -1011,7 +1061,7 @@ fn execute_inner(
     // Compilação com sucesso: marca o cache global como pronto para este
     // modo/versão, para as próximas usarem o limite padrão menor. Se nada foi
     // compilado, o cache continua como estava.
-    if outcome.success && outcome.warning.is_none() {
+    if outcome.success && !matches!(outcome.warning, Some(NOTHING_COMPILED | NO_TEST_STEP)) {
         cache::mark_ready(&global, &version, kind);
     }
     Ok(outcome)
@@ -1609,16 +1659,50 @@ mod tests {
 
     #[test]
     fn resumo_do_build_diz_se_algo_foi_compilado() {
+        let avisa = |stderr: &str| split_build_summary(stderr).1.and_then(build_warning);
         let vazio = "Build Summary: 1/1 steps succeeded\ninstall success\n\n";
-        assert_eq!(split_build_summary(vazio), ("", false));
+        assert_eq!(avisa(vazio), Some(NOTHING_COMPILED));
         let copia = "oi\nBuild Summary: 2/2 steps succeeded\ninstall success\n\
             +- install generated to compile a.txt success\n";
-        assert_eq!(split_build_summary(copia), ("oi\n", false));
+        assert_eq!(split_build_summary(copia).0, "oi\n");
+        assert_eq!(avisa(copia), Some(NOTHING_COMPILED));
         let cache = "Build Summary: 3/3 steps succeeded\ninstall success\n\
             +- install x cached\n   +- compile exe x debug native cached 7ms\n";
-        assert_eq!(split_build_summary(cache), ("", true));
+        assert_eq!(avisa(cache), None);
         // Sem resumo não há como saber: não avisa.
-        assert_eq!(split_build_summary("qualquer coisa\n"), ("qualquer coisa\n", true));
+        assert_eq!(split_build_summary("qualquer coisa\n"), ("qualquer coisa\n", None));
+    }
+
+    /// Resumos reais do `zig build test --summary all` e do `zig test`.
+    #[test]
+    fn aviso_de_nenhum_teste_rodado() {
+        let compila = "   +- compile test debug native success 965ms MaxRSS:154M\n";
+        let resumo = |contagem: &str, passos: &str| {
+            format!("Build Summary: 3/3 steps succeeded{contagem}\ntest success\n{passos}")
+        };
+        let sem_testes = resumo("", &format!("+- run test success 5ms MaxRSS:5M\n{compila}"));
+        assert_eq!(project_test_warning(&sem_testes, ""), Some(NO_TESTS));
+        // Executor próprio: o Zig não conta os testes.
+        assert_eq!(project_test_warning(&sem_testes, ".test_runner = .{}"), None);
+        let nomeado = resumo("", "+- run test unidade success 6ms\n");
+        assert_eq!(project_test_warning(&nomeado, ""), Some(NO_TESTS));
+
+        let pulados = resumo("; 0/1 tests passed (1 skipped)", "+- run test 0 pass, 1 skip (1 total)\n");
+        assert_eq!(project_test_warning(&pulados, ""), Some(ALL_SKIPPED));
+        let parte = resumo("; 10/12 tests passed (2 skipped)", "+- run test 10 pass, 2 skip (12 total)\n");
+        assert_eq!(project_test_warning(&parte, ""), None);
+
+        assert_eq!(project_test_warning(&resumo("", ""), ""), Some(NO_TEST_STEP));
+        assert_eq!(project_test_warning(&resumo("", &format!("+- {}", compila.trim_start())), ""), Some(NO_TEST_STEP));
+        // Teste de integração: roda um programa ou comando.
+        assert_eq!(project_test_warning(&resumo("", "+- run exe integra success 761us\n"), ""), None);
+        assert_eq!(project_test_warning(&resumo("", "+- run sh success 1ms\n"), ""), None);
+
+        assert_eq!(single_test_warning("All 0 tests passed.\n"), Some(NO_TESTS));
+        assert_eq!(single_test_warning("All 10 tests passed.\n"), None);
+        assert_eq!(single_test_warning("1/1 a...SKIP\n0 passed; 1 skipped; 0 failed.\n"), Some(ALL_SKIPPED));
+        assert_eq!(single_test_warning("10 passed; 1 skipped; 0 failed.\n"), None);
+        assert_eq!(single_test_warning(""), None);
     }
 
     #[test]

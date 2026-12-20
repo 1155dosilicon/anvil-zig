@@ -717,12 +717,12 @@ fn f(comptime T: type) void {
             vec![(4, "@typeInfo(...).Int", card), (4, "@typeInfo(...).Float", card), (6, "@typeInfo(...).Pointer", card)]
         );
 
-        let valid = ["@intCast", "@typeInfo", "@enumFromInt"].map(String::from);
+        let valid = ["@intCast", "@typeInfo", "@fromBackingInt"].map(String::from);
         let mut out = Vec::new();
         scan_builtins("a.zig", &starts, &tokens, &valid, &mut out);
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!((out[0].line, out[0].name.as_str()), (10, "@intToEnum"));
-        assert_eq!(out[0].suggestions, vec!["@enumFromInt"]);
+        assert_eq!(out[0].suggestions, vec!["@fromBackingInt"]);
         let mut out = Vec::new();
         scan_builtins("a.zig", &starts, &tokens, &[], &mut out);
         assert!(out.is_empty(), "sem a lista, não acusa nada");

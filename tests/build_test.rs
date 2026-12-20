@@ -840,3 +840,39 @@ pub fn build(b: *std.Build) void {
     assert!(stderr.contains("Compilação concluída") && !stderr.contains("Build Summary"), "{stderr}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Um teste que falharia em um arquivo importado não é coletado: o Zig sai com
+/// 0, e o `test` precisa dizer que nada rodou.
+#[test]
+fn test_que_nao_roda_nenhum_teste_avisa() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = make_project("zero-testes", "const o = @import(\"outro.zig\");\npub fn main() void { o.f(); }\n");
+    let main = dir.join("src/main.zig");
+    fs::write(dir.join("src/outro.zig"), "pub fn f() void {}\ntest \"x\" { return error.Falha; }\n").unwrap();
+    let rodar = |args: &[&str], code: i32| {
+        let out = run_bin(args, &toolchain_home());
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(code), "{stderr}");
+        (stdout_json(&out), stderr)
+    };
+    let projeto = ["test", dir.to_str().unwrap()];
+    let solto = ["test", main.to_str().unwrap(), "--single"];
+
+    let (json, stderr) = rodar(&projeto, 0);
+    assert!(json["warning"].as_str().unwrap().starts_with("nenhum teste rodou"), "{json}");
+    assert!(stderr.contains("Aviso: nenhum teste rodou"), "{stderr}");
+    assert!(!stderr.contains("Todos os testes passaram"), "{stderr}");
+    let (json, stderr) = rodar(&solto, 0);
+    assert_eq!(json, serde_json::json!([]));
+    assert!(stderr.contains("Aviso: nenhum teste rodou"), "{stderr}");
+
+    // Seguindo o conselho do aviso, o teste é coletado e falha.
+    let fonte = fs::read_to_string(&main).unwrap() + "test { _ = @import(\"outro.zig\"); }\n";
+    fs::write(&main, fonte).unwrap();
+    let (json, _) = rodar(&projeto, 1);
+    assert!(json["diagnostics"][0]["message"].as_str().unwrap().contains("falhou"), "{json}");
+    assert_project_clean(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}

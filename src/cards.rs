@@ -924,7 +924,7 @@ pub fn build(b: *std.Build) void {
         .name = "demo",
         .root_source_file = b.path("main.zig"),
         .target = b.graph.host,
-        .optimize = .Debug,
+        .optimize = .debug,
     });
     b.installArtifact(exe);
 }
@@ -936,7 +936,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("main.zig"),
             .target = b.graph.host,
-            .optimize = .Debug,
+            .optimize = .debug,
         }),
     });
     b.installArtifact(exe);
@@ -973,7 +973,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("main.zig"),
             .target = b.graph.host,
-            .optimize = .Debug,
+            .optimize = .debug,
         }),
     });
     b.installArtifact(exe);
@@ -986,7 +986,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("main.zig"),
             .target = b.graph.host,
-            .optimize = .Debug,
+            .optimize = .debug,
         }),
     });
     b.installArtifact(exe);
@@ -1022,7 +1022,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("main.zig"),
             .target = b.graph.host,
-            .optimize = .Debug,
+            .optimize = .debug,
         }),
     });
     b.installArtifact(exe);
@@ -1035,7 +1035,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("main.zig"),
             .target = b.graph.host,
-            .optimize = .Debug,
+            .optimize = .debug,
         }),
     });
     b.installArtifact(exe);
@@ -1797,12 +1797,12 @@ pub fn main() void {
         after: r#"const std = @import("std");
 pub fn main() void {
     const E = enum(u8) { a, b };
-    const e: E = @enumFromInt(1);
-    std.debug.print("{d}\n", .{@intFromEnum(e)});
+    const e: E = @fromBackingInt(1);
+    std.debug.print("{d}\n", .{@backingInt(e)});
 }
 "#,
-        explanation: "Builtins renomeados para @<destino>From<origem>: @intToEnum -> @enumFromInt, @enumToInt -> @intFromEnum, @intToFloat -> @floatFromInt, @floatToInt -> @intFromFloat, @intToPtr -> @ptrFromInt, @ptrToInt -> @intFromPtr, @boolToInt -> @intFromBool, @errorToInt/@intToError -> @intFromError/@errorFromInt, @errSetCast -> @errorCast, @maximum/@minimum -> @max/@min, @byteOffsetOf -> @offsetOf, @setCold -> @branchHint. Os que convertem perdem o argumento de tipo: ele vem do contexto (const x: T = ...) ou de @as(T, ...).",
-        source: "lib/std/zig/BuiltinFn.zig",
+        explanation: "Builtins renomeados: @intToEnum -> @fromBackingInt, @enumToInt -> @backingInt (no 0.17 substituem @enumFromInt e @intFromEnum, que ainda compilam, mas são obsoletos), @floatToInt -> @trunc, @intToFloat -> @floatFromInt, @intToPtr -> @ptrFromInt, @ptrToInt -> @intFromPtr, @boolToInt -> @intFromBool, @errorToInt/@intToError -> @intFromError/@errorFromInt, @errSetCast -> @errorCast, @maximum/@minimum -> @max/@min, @byteOffsetOf -> @offsetOf, @setCold -> @branchHint. Os que convertem perdem o argumento de tipo: ele vem do contexto (const x: T = ...) ou de @as(T, ...). @fromBackingInt exige o inteiro exato do enum: com outro tipo, @fromBackingInt(@intCast(n)).",
+        source: "notas oficiais 0.17.0; lib/std/zig/BuiltinFn.zig",
         triggers: &[
             "invalid builtin function: '@boolToInt'",
             "invalid builtin function: '@enumToInt'",

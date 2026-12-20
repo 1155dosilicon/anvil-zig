@@ -611,6 +611,18 @@ pub fn find_term(html: &str, term: &str) -> DocSearchOutcome {
     search_sections(&secs, term)
 }
 
+/// Linha, assinatura e primeiro parágrafo de um builtin (`@memcpy`) na
+/// referência; `None` se ele não tem seção própria.
+pub fn builtin_doc(html: &str, name: &str) -> Option<(usize, String, Option<String>)> {
+    let sec = sections(html).into_iter().find(|s| s.title == name)?;
+    let anchor = sec.header.rsplit_once("(#")?.1.split(')').next()?.to_string();
+    let pos = html.find(&format!("id=\"{anchor}\""))?;
+    let flat = |p: &str| p.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut paragraphs = sec.body.split("\n\n").map(flat).filter(|p| !p.is_empty());
+    let signature = paragraphs.next().filter(|s| s.starts_with(name))?;
+    Some((html[..pos].matches('\n').count() + 1, signature, paragraphs.next()))
+}
+
 /// Lê o langref.html da toolchain e busca o termo.
 pub fn search(tc: &Toolchain, term: &str) -> Result<DocSearchOutcome, LangrefError> {
     let path = langref_path(tc);

@@ -141,6 +141,12 @@ artefato é deixado ao lado dos fontes.
 - `build` em projeto cujo passo padrão não compila nada (comum em biblioteca
   que só tem o passo `test`) sai com 0, como o Zig, mas traz `"warning"` no
   objeto: o código não foi verificado; use `test`.
+- `test` que dá certo sem rodar nenhum teste também avisa: nenhum teste
+  coletado (o Zig só pega os de outro arquivo citado em um bloco `test` do
+  arquivo raiz), todos pulados, ou passo `test` que não executa nada. O aviso
+  vai para stderr e, em projeto, para `"warning"`; o `zig_test` do MCP traz
+  `"warning"` também em arquivo solto. Projeto com executor de testes próprio
+  não é avisado, porque o Zig não conta os testes dele.
 - `run`: compila (reaproveitando o mesmo fluxo de projeto/escolha de executável
   do `zig_run`) e executa o programa no terminal herdando stdin, stdout e
   stderr, sem limite de tempo nem de saída. Argumentos do programa vão após

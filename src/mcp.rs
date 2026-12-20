@@ -84,7 +84,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "zig_test",
-            "description": "Roda os testes de um arquivo .zig ou projeto (pasta/build.zig) e devolve diagnósticos JSON. Em projeto usa zig build test e o JSON é um objeto {\"project\": pasta absoluta, \"diagnostics\": [...]}; teste que falha vira diagnóstico com caminho absoluto. Em arquivo solto é um array. Quando a falha casa uma API que mudou no Zig 0.17.1, acrescenta \"cards\". 'single' força arquivo solto; timeout_ms limita a compilação (padrão adaptativo: 120000 com cache pronto, 600000 na primeira vez).",
+            "description": "Roda os testes de um arquivo .zig ou projeto (pasta/build.zig) e devolve diagnósticos JSON. Em projeto usa zig build test e o JSON é um objeto {\"project\": pasta absoluta, \"diagnostics\": [...]}; teste que falha vira diagnóstico com caminho absoluto. Em arquivo solto é um array. Sucesso sem nenhum teste rodado (nenhum coletado, todos pulados ou passo test vazio) traz \"warning\" num objeto, também em arquivo solto. Quando a falha casa uma API que mudou no Zig 0.17.1, acrescenta \"cards\". 'single' força arquivo solto; timeout_ms limita a compilação (padrão adaptativo: 120000 com cache pronto, 600000 na primeira vez).",
             "inputSchema": build_test_schema
         },
         {
@@ -134,7 +134,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "zig_search",
-            "description": "Procura uma declaração pub pelo nome exato na biblioteca padrão do Zig instalado (lib/std). Devolve JSON {\"matches\": [{\"file\", \"line\", \"signature\", \"doc\"}], \"truncated\", \"cards\", \"suggestions\"}: até 50 ocorrências; doc é o comentário /// acima da declaração ou null. Se o nome não existe mais (extinto), 'cards' traz a ficha de migração antes->agora; sem ficha, 'suggestions' traz até 10 nomes parecidos da lib/std. Para nomes qualificados (com ponto), use zig_members.",
+            "description": "Procura uma declaração pub pelo nome exato na biblioteca padrão do Zig instalado (lib/std). Devolve JSON {\"matches\": [{\"file\", \"line\", \"signature\", \"doc\"}], \"truncated\", \"cards\", \"suggestions\"}: até 50 ocorrências; doc é o comentário /// acima da declaração ou null. Builtin (@memcpy) devolve a assinatura e o primeiro parágrafo da referência da linguagem. Se o nome não existe mais (extinto), 'cards' traz a ficha de migração antes->agora; sem ficha, 'suggestions' traz até 10 nomes parecidos da lib/std. Para nomes qualificados (com ponto), use zig_members.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
