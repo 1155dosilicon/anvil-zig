@@ -164,6 +164,8 @@ pub enum RunError {
     FileNotFound(String),
     /// O argumento é uma pasta, mas não tem `build.zig`.
     NotAProject(String),
+    /// O argumento é uma pasta onde só um arquivo serve (`fmt`).
+    IsDirectory(String),
     /// Falha de I/O (diretório temporário, spawn do Zig, etc.).
     Io(String),
 }
@@ -176,6 +178,9 @@ impl std::fmt::Display for RunError {
                 f,
                 "A pasta {arg} não tem build.zig. Aponte para um arquivo .zig ou para a pasta do projeto."
             ),
+            RunError::IsDirectory(arg) => {
+                write!(f, "{arg} é uma pasta; informe um arquivo .zig.")
+            }
             RunError::Io(msg) => f.write_str(msg),
         }
     }
@@ -947,6 +952,9 @@ fn target_kind(target: &Target) -> &'static str {
 /// Formata `file_arg` no lugar com `zig fmt`. Erros de sintaxe viram
 /// diagnósticos; o stdout do Zig lista os arquivos reescritos.
 pub fn fmt(tc: &Toolchain, file_arg: &str) -> Result<FmtOutcome, RunError> {
+    if Path::new(file_arg).is_dir() {
+        return Err(RunError::IsDirectory(file_arg.to_string()));
+    }
     let file = std::fs::canonicalize(file_arg)
         .ok()
         .filter(|p| p.is_file())
@@ -1195,7 +1203,7 @@ fn run_exe_inner(
 fn report_run_error(err: RunError) -> ExitCode {
     eprintln!("{err}");
     match err {
-        RunError::FileNotFound(_) | RunError::NotAProject(_) => ExitCode::from(2),
+        RunError::FileNotFound(_) | RunError::NotAProject(_) | RunError::IsDirectory(_) => ExitCode::from(2),
         RunError::Io(_) => ExitCode::FAILURE,
     }
 }

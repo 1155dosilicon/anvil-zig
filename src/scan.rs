@@ -483,6 +483,52 @@ fn scan_layer2_tokens(file: &str, starts: &[usize], tokens: &[Tok<'_>], out: &mu
     }
 }
 
+/// Builtins que o Zig instalado não tem (ex.: `@intToEnum`). `valid` vazio
+/// significa lista indisponível: não acusa nada.
+fn scan_builtins(
+    file: &str, starts: &[usize], tokens: &[Tok<'_>], valid: &[String], out: &mut Vec<Finding>,
+) {
+    if valid.is_empty() { return; }
+    for t in tokens.iter().filter(|t| t.kind == TokKind::Builtin) {
+        // Os `@c...` só existem dentro de `@cImport`, que já é acusado.
+        if valid.iter().any(|v| v == t.text) || matches!(t.text, "@cInclude" | "@cDefine" | "@cUndef") {
+            continue;
+        }
+        let card = search::extinct_card(t.text).map(|c| c.id);
+        let mut suggestions = if card.is_none() { search::suggest_builtins(valid, t.text) } else { Vec::new() };
+        suggestions.truncate(MAX_SUGGESTIONS);
+        let (line, column) = line_col(starts, t.offset);
+        out.push(Finding { file: file.into(), line, column, name: t.text.into(), card, suggestions });
+    }
+}
+
+/// Tags antigas nos casos de `switch (@typeInfo(T)) { .Int => ... }`.
+fn scan_typeinfo_switches(file: &str, starts: &[usize], tokens: &[Tok<'_>], out: &mut Vec<Finding>) {
+    let card = cards::CARDS.iter().find(|c| c.patterns.contains(&Pattern::TypeInfoOldTag)).map(|c| c.id);
+    for i in 0..tokens.len() {
+        if !tok_eq(tokens, i, &["switch", "(", "@typeInfo", "("]) { continue; }
+        let Some(close) = match_delim(tokens, i + 1, "(", ")", true) else { continue };
+        // Só `switch (@typeInfo(T))`, sem nada depois da chamada.
+        if match_delim(tokens, i + 3, "(", ")", true) != Some(close - 1) { continue; }
+        let Some(end) = match_delim(tokens, close + 1, "{", "}", true) else { continue };
+        let mut depth = 0usize;
+        for j in close + 2..end {
+            match tok_at(tokens, j) {
+                Some("(" | "{" | "[") => depth += 1,
+                Some(")" | "}" | "]") => depth = depth.saturating_sub(1),
+                Some(".") if depth == 0 && matches!(tok_at(tokens, j - 1), Some("{" | "," | "}")) => {
+                    let Some(tag) = ident_at(tokens, j + 1).filter(|t| OLD_TYPE_TAGS.contains(t)) else { continue };
+                    if !matches!(tok_at(tokens, j + 2), Some("=>" | ",")) { continue; }
+                    let (line, column) = line_col(starts, tokens[j].offset);
+                    let name = format!("@typeInfo(...).{tag}");
+                    out.push(Finding { file: file.into(), line, column, name, card, suggestions: Vec::new() });
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Coleta `.zig` em `dir` sem seguir links simbólicos e ignorando `.*`, `zig-out` e `zig-pkg`.
 fn collect_zig_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ScanError> {
     let err = |e: std::io::Error| ScanError::Io(format!("Falha ao ler {}: {e}", dir.display()));
@@ -516,6 +562,7 @@ pub fn scan_path(tc: &Toolchain, target: &str) -> Result<ScanReport, ScanError> 
     }
     let sess = LspSession::start(tc, &lsp::file_uri(&tc.root)).map_err(ScanError::Lsp)?;
     let mut zls = ZlsCache { sess, memo: HashMap::new() };
+    let builtins = search::builtin_names(tc);
     let mut findings = Vec::new();
     let mut truncated = false;
     for p in &files {
@@ -528,6 +575,8 @@ pub fn scan_path(tc: &Toolchain, target: &str) -> Result<ScanReport, ScanError> 
         let mut local = Vec::new();
         scan_layer1(&file_str, &src, &starts, &tokens, &mut zls, &mut local).map_err(ScanError::Lsp)?;
         scan_layer2_tokens(&file_str, &starts, &tokens, &mut local);
+        scan_typeinfo_switches(&file_str, &starts, &tokens, &mut local);
+        scan_builtins(&file_str, &starts, &tokens, &builtins, &mut local);
         local.sort_by(|a, b| (a.line, a.column, &a.name).cmp(&(b.line, b.column, &b.name)));
         local.dedup_by(|a, b| (a.line, a.column, &a.name) == (b.line, b.column, &b.name));
         let room = MAX_FINDINGS - findings.len();
@@ -606,6 +655,44 @@ pub fn main() void {
 "#;
         let found = scan_layer2_source("ok.zig", src);
         assert!(found.is_empty(), "falsos positivos: {found:?}");
+    }
+
+    #[test]
+    fn builtins_extintos_e_tags_em_switch_de_typeinfo() {
+        let src = r#"
+fn f(comptime T: type) void {
+    switch (@typeInfo(T)) {
+        .Int, .Float => |x| g(.Enum, x),
+        .@"struct" => {},
+        .Pointer => {},
+        else => {},
+    }
+    switch (outro) { .Int => {}, else => {} }
+    _ = @intToEnum(T, @intCast(1));
+    const s = "@boolToInt";
+    _ = s; // @maximum
+}
+"#;
+        let tokens = tokenize(src);
+        let starts = line_starts(src);
+        let mut out = Vec::new();
+        scan_typeinfo_switches("a.zig", &starts, &tokens, &mut out);
+        let vistos: Vec<_> = out.iter().map(|f| (f.line, f.name.as_str(), f.card)).collect();
+        let card = Some("type-info");
+        assert_eq!(
+            vistos,
+            vec![(4, "@typeInfo(...).Int", card), (4, "@typeInfo(...).Float", card), (6, "@typeInfo(...).Pointer", card)]
+        );
+
+        let valid = ["@intCast", "@typeInfo", "@enumFromInt"].map(String::from);
+        let mut out = Vec::new();
+        scan_builtins("a.zig", &starts, &tokens, &valid, &mut out);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!((out[0].line, out[0].name.as_str()), (10, "@intToEnum"));
+        assert_eq!(out[0].suggestions, vec!["@enumFromInt"]);
+        let mut out = Vec::new();
+        scan_builtins("a.zig", &starts, &tokens, &[], &mut out);
+        assert!(out.is_empty(), "sem a lista, não acusa nada");
     }
 
     #[test]

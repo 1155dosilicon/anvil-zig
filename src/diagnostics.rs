@@ -63,6 +63,8 @@ fn split_location(head: &str) -> Option<(String, u32, u32)> {
 
 /// Erros de compilação localizados (`: error: `) e as notas (`: note: `) que
 /// os seguem. Notas sem erro anterior e erros sem localização são ignorados.
+/// Um erro idêntico repetido (arquivo usado por dois executáveis do projeto)
+/// aparece uma vez só.
 pub fn parse_compile_errors(stderr: &str) -> Vec<Diagnostic> {
     let mut out: Vec<Diagnostic> = Vec::new();
     let mut accept_notes = false;
@@ -87,7 +89,13 @@ pub fn parse_compile_errors(stderr: &str) -> Vec<Diagnostic> {
             }
         }
     }
-    out
+    let mut unique: Vec<Diagnostic> = Vec::with_capacity(out.len());
+    for d in out {
+        if !unique.contains(&d) {
+            unique.push(d);
+        }
+    }
+    unique
 }
 
 /// Teto de erros sem localização devolvidos de uma vez.
@@ -700,6 +708,15 @@ error: the following command failed with exit code 1:
                 notes: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn erro_identico_de_dois_executaveis_aparece_uma_vez() {
+        let erro = "src/c.zig:1:33: error: ruim\nsrc/c.zig:2:1: note: aqui\n";
+        let outro = "src/c.zig:1:33: error: outro\n";
+        let diags = parse_compile_errors(&format!("{erro}{erro}{outro}"));
+        assert_eq!(diags.len(), 2, "{diags:?}");
+        assert_eq!(diags[0].notes.len(), 1);
     }
 
     #[test]

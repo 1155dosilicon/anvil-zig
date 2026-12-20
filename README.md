@@ -174,7 +174,9 @@ artefato é deixado ao lado dos fontes.
 - `scan`: stdout é JSON compacto
   `{"files", "findings": [{"file", "line", "column", "name", "card", "suggestions"?}], "cards", "truncated"}`
   (linha e coluna contam de 1, coluna em bytes; teto de 200 achados; cada ficha citada
-  aparece uma vez só em `cards`; `suggestions` só aparece quando não há
+  aparece uma vez só em `cards`; builtins que o Zig instalado não tem, como
+  `@intToEnum`, e tags antigas em `switch (@typeInfo(T))` também são achados;
+  `suggestions` só aparece quando não há
   ficha, com até 3 nomes parecidos do trecho válido). Em pastas, percorre
   todos os `.zig` sem seguir links simbólicos e sem entrar em pastas
   iniciadas por ponto, `zig-out` e `zig-pkg`. Sai com 0 sem achados, 1 com

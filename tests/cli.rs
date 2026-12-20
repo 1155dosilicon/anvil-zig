@@ -1404,6 +1404,15 @@ fn pasta_sem_build_zig_explica_o_motivo() {
 }
 
 #[test]
+fn fmt_de_pasta_explica_que_precisa_de_arquivo() {
+    let home = fake_toolchain("fmt-pasta");
+    let out = run_bin(&["fmt", home.to_str().unwrap()], Some(&home));
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("é uma pasta"));
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
 fn cache_relativo_nao_cria_pasta_ao_lado_do_codigo() {
     // O zig falso cria o cache onde mandarem, como o de verdade.
     let home = fake_toolchain("cache-rel");

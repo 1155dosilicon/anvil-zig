@@ -403,17 +403,18 @@ fn edit_distance(a: &[u8], b: &[u8]) -> usize {
 }
 
 /// Nomes parecidos com `query`, ordenados por proximidade (distância de
-/// edição, depois alfabético). Aceita distância <= max(2, len/3) ou
-/// contenção de substring (mínimo 3 caracteres). Função pura.
+/// edição, depois alfabético). Aceita distância <= max(2, len/3), sempre menor
+/// que o próprio nome, ou contenção de substring (mínimo 3 caracteres; um nome
+/// contido na consulta precisa cobrir pelo menos metade dela). Função pura.
 pub fn suggest_names(names: &[String], query: &str) -> Vec<String> {
     let q = query.to_ascii_lowercase();
-    let threshold = 2.max(q.len() / 3);
+    let threshold = 2.max(q.len() / 3).min(q.len().saturating_sub(1));
     let mut scored: Vec<(usize, &String)> = names
         .iter()
         .filter_map(|n| {
             let l = n.to_ascii_lowercase();
             let d = edit_distance(q.as_bytes(), l.as_bytes());
-            let substring = q.len() >= 3 && (l.contains(&q) || q.contains(&l));
+            let substring = q.len() >= 3 && (l.contains(&q) || (l.len() * 2 >= q.len() && q.contains(&l)));
             if d <= threshold || substring {
                 Some((d, n))
             } else {
@@ -424,6 +425,46 @@ pub fn suggest_names(names: &[String], query: &str) -> Vec<String> {
     scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
     scored.truncate(MAX_SUGGESTIONS);
     scored.into_iter().map(|(_, n)| n.clone()).collect()
+}
+
+/// Builtins renomeados e o nome atual de cada um.
+const RENAMED_BUILTINS: &[(&str, &str)] = &[
+    ("@boolToInt", "@intFromBool"),
+    ("@enumToInt", "@intFromEnum"),
+    ("@errorToInt", "@intFromError"),
+    ("@floatToInt", "@intFromFloat"),
+    ("@ptrToInt", "@intFromPtr"),
+    ("@intToEnum", "@enumFromInt"),
+    ("@intToError", "@errorFromInt"),
+    ("@intToFloat", "@floatFromInt"),
+    ("@intToPtr", "@ptrFromInt"),
+    ("@errSetCast", "@errorCast"),
+    ("@byteOffsetOf", "@offsetOf"),
+    ("@maximum", "@max"),
+    ("@minimum", "@min"),
+    ("@setCold", "@branchHint"),
+];
+
+/// Builtins do Zig instalado, lidos de `lib/std/zig/BuiltinFn.zig`. Vazio se o
+/// arquivo não existir ou mudar de formato: quem chama não conclui nada.
+pub fn builtin_names(tc: &Toolchain) -> Vec<String> {
+    let path = std_lib_dir(tc).join("zig").join("BuiltinFn.zig");
+    let source = std::fs::read_to_string(path).unwrap_or_default();
+    source
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix('"')?.strip_suffix("\","))
+        .filter(|n| n.starts_with('@') && is_simple_name(n))
+        .map(String::from)
+        .collect()
+}
+
+/// Nome atual de um builtin renomeado ou, sem registro, os mais parecidos.
+pub fn suggest_builtins(valid: &[String], name: &str) -> Vec<String> {
+    let renamed = RENAMED_BUILTINS.iter().find(|(old, _)| *old == name).map(|(_, new)| *new);
+    match renamed.filter(|new| valid.iter().any(|v| v == new)) {
+        Some(new) => vec![new.to_string()],
+        None => suggest_names(valid, name),
+    }
 }
 
 /// Coleta todos os nomes de declarações `pub` da lib/std (únicos, ordenados).
@@ -459,6 +500,8 @@ pub fn search(tc: &Toolchain, name: &str) -> Result<SearchOutcome, SearchError> 
     if outcome.matches.is_empty() {
         if let Some(card) = extinct_card(name) {
             outcome.cards.push(card);
+        } else if name.starts_with('@') {
+            outcome.suggestions = suggest_builtins(&builtin_names(tc), name);
         } else {
             let names = collect_pub_names(tc)?;
             outcome.suggestions = suggest_names(&names, name);
@@ -791,6 +834,23 @@ mod tests {
         assert!(suggest_names(&names, "arraylist").contains(&"ArrayList".to_string()));
         // Nada parecido: lista vazia.
         assert!(suggest_names(&names, "NaoExisteAnvilZig").is_empty());
+    }
+
+    #[test]
+    fn suggest_names_nao_sugere_nomes_curtos_sem_relacao() {
+        let names: Vec<String> =
+            ["Io", "Tz", "c", "DW", "Fe", "Buffer", "buffered", "Writer"].map(String::from).to_vec();
+        assert_eq!(suggest_names(&names, "io"), vec!["Io"]);
+        assert_eq!(suggest_names(&names, "bufferedWriterr"), vec!["buffered"]);
+    }
+
+    #[test]
+    fn suggest_builtins_usa_o_nome_novo_quando_existe() {
+        let valid: Vec<String> = ["@enumFromInt", "@intCast"].map(String::from).to_vec();
+        assert_eq!(suggest_builtins(&valid, "@intToEnum"), vec!["@enumFromInt"]);
+        // Sem o nome novo no Zig instalado, cai para os parecidos.
+        assert_eq!(suggest_builtins(&valid, "@maximum"), Vec::<String>::new());
+        assert_eq!(suggest_builtins(&valid, "@intCst"), vec!["@intCast"]);
     }
 
     #[test]
