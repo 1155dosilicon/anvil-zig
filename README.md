@@ -129,7 +129,12 @@ artefato é deixado ao lado dos fontes.
   vaza gera dois diagnósticos.
   `--timeout-ms N` limita a compilação/teste (faixa 1–600000; padrão adaptativo:
   120000 com o cache pronto, 600000 na primeira vez); ao estourar, a árvore de
-  processos é morta e um diagnóstico com "tempo limite" é emitido (exit 1). Se
+  processos é morta e um diagnóstico com "tempo limite" é emitido (exit 1). Um
+  teste travado é nomeado (`teste 'NOME' travou: ...`), com o que ele imprimiu
+  em `detail`. Em projeto, para isso, cada teste pode usar até 80% do limite
+  (96 s no padrão de 120 s); se um teste é só demorado, aumente o limite. Com
+  limite curto, a compilação pode não caber nos 20% restantes; aí a mensagem é
+  a genérica e sugere aumentar o limite. Se
   stdout + stderr da compilação/teste passarem de 16 MiB em disco, a árvore
   também é encerrada com diagnóstico de limite de saída. O progresso do Zig vai
   para stderr.

@@ -109,6 +109,13 @@ fn timeout_message(timeout_ms: u64, ready: bool) -> String {
     m
 }
 
+/// Limite por teste em projeto, em ms: 80% do total. O `zig build` só diz qual
+/// teste travou se ele mesmo o encerrar; a sobra cobre a compilação, para isso
+/// acontecer antes do limite total.
+fn per_test_timeout_ms(timeout_ms: u64) -> u64 {
+    (timeout_ms / 5 * 4).max(1)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Build,
@@ -573,6 +580,9 @@ fn test_name_from_message(msg: &str) -> Option<&str> {
     if let Some((name, _)) = rest.rsplit_once("' derrubou o processo: ") {
         return Some(name);
     }
+    if let Some((name, _)) = rest.rsplit_once("' travou: ") {
+        return Some(name);
+    }
     if let Some((name, _)) = rest.rsplit_once("' falhou: ") {
         return Some(name);
     }
@@ -737,16 +747,40 @@ fn outcome_from_output(
     ready: bool,
 ) -> RunOutcome {
     if zr.timed_out {
-        return RunOutcome {
-            success: false,
-            diagnostics: vec![Diagnostic {
-                file: fallback.display().to_string(),
+        let ms = timeout.as_millis() as u64;
+        let file = fallback.display().to_string();
+        // Arquivo solto: a saída parcial diz qual teste estava rodando e quais
+        // já tinham falhado. Em projeto o Zig só imprime no fim.
+        let mut diagnostics = Vec::new();
+        if mode == Mode::Test && project.is_none() {
+            let source = std::fs::read_to_string(fallback).unwrap_or_default();
+            // Com um teste rodando, a compilação já acabou: sem aviso de cache.
+            let reason = timeout_message(ms, true);
+            if let Some(hung) = diagnostics::parse_hung_test(&zr.stderr, &file, &source, &reason) {
+                let tc_root = tc.root.display().to_string();
+                diagnostics.push(hung);
+                diagnostics.extend(diagnostics::parse_test_failures(&zr.stderr, &file, &source, &tc_root));
+            }
+        }
+        if diagnostics.is_empty() {
+            let mut message = timeout_message(ms, ready);
+            if mode == Mode::Test && project.is_some() {
+                message.push_str(
+                    "; se foi um teste travado, aumente o limite para o nome dele aparecer",
+                );
+            }
+            diagnostics.push(Diagnostic {
+                file,
                 line: 1,
                 column: 1,
-                message: timeout_message(timeout.as_millis() as u64, ready),
+                message,
                 detail: None,
                 notes: Vec::new(),
-            }],
+            });
+        }
+        return RunOutcome {
+            success: false,
+            diagnostics,
             stderr: zr.stderr,
             project,
             diagnostics_parsed: true,
@@ -916,6 +950,10 @@ fn execute_inner(
             cmd.arg("build");
             if let Some(step) = mode.build_step() {
                 cmd.arg(step);
+            }
+            if mode == Mode::Test && tc.supports_test_timeout() {
+                let ms = per_test_timeout_ms(timeout.as_millis() as u64);
+                cmd.arg("--test-timeout").arg(format!("{ms}ms"));
             }
             cmd.args(["--color", "off"])
                 .arg("--prefix")

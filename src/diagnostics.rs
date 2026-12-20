@@ -466,21 +466,11 @@ fn split_fail_line(line: &str) -> Option<(&str, &str)> {
     (!err.is_empty() && !err.contains('(') && !err.contains(')')).then_some((&body[..idx], err))
 }
 
-/// Falhas de teste em runtime no modo arquivo solto (`zig test`).
-/// `source_text` é o conteúdo do arquivo-fonte (usado para desambiguar `...`
-/// no nome do teste e localizar testes sem stack trace).
-pub fn parse_test_failures(
-    stderr: &str,
-    source_file: &str,
-    source_text: &str,
-    toolchain_root: &str,
-) -> Vec<Diagnostic> {
-    let ctx = TestCtx {
-        fallback: source_file,
-        source: source_text,
-        tc_root: toolchain_root,
-        proj_root: parent_root(source_file),
-    };
+/// Blocos por teste da saída do `zig test` (índice, total, nome, linhas), com o
+/// sinal de que o resumo final apareceu e o motivo do rodapé de erro.
+type ProgressBlocks<'a> = (Vec<(usize, usize, &'a str, Vec<&'a str>)>, bool, Option<String>);
+
+fn progress_blocks<'a>(stderr: &'a str, source_text: &str) -> ProgressBlocks<'a> {
     let mut blocks: Vec<(usize, usize, &str, Vec<&str>)> = Vec::new();
     let mut expected: Option<(usize, usize)> = None;
     let (mut in_footer, mut saw_summary) = (false, false);
@@ -507,6 +497,53 @@ pub fn parse_test_failures(
             in_footer = true;
         }
     }
+    (blocks, saw_summary, footer_reason)
+}
+
+/// Diagnóstico do teste que estava rodando quando o `zig test` foi encerrado
+/// por tempo: o último iniciado que não chegou a `OK`, `SKIP` ou `FAIL`.
+/// `None` se nenhum teste estava em andamento (ex.: ainda compilando).
+pub fn parse_hung_test(
+    stderr: &str,
+    source_file: &str,
+    source_text: &str,
+    reason: &str,
+) -> Option<Diagnostic> {
+    let (blocks, saw_summary, footer_reason) = progress_blocks(stderr, source_text);
+    let (_, _, name, lines) = blocks.last()?;
+    let finished = saw_summary
+        || footer_reason.is_some()
+        || lines.iter().any(|l| split_fail_line(l).is_some())
+        || lines.last().is_some_and(|l| l.ends_with("OK") || l.ends_with("SKIP"));
+    if finished {
+        return None;
+    }
+    Some(Diagnostic {
+        file: source_file.to_string(),
+        line: find_test_line(source_text, test_label(name)).unwrap_or(1),
+        column: 1,
+        message: format!("teste '{name}' travou: {reason}"),
+        detail: clean_detail(&lines.join("\n")),
+        notes: Vec::new(),
+    })
+}
+
+/// Falhas de teste em runtime no modo arquivo solto (`zig test`).
+/// `source_text` é o conteúdo do arquivo-fonte (usado para desambiguar `...`
+/// no nome do teste e localizar testes sem stack trace).
+pub fn parse_test_failures(
+    stderr: &str,
+    source_file: &str,
+    source_text: &str,
+    toolchain_root: &str,
+) -> Vec<Diagnostic> {
+    let ctx = TestCtx {
+        fallback: source_file,
+        source: source_text,
+        tc_root: toolchain_root,
+        proj_root: parent_root(source_file),
+    };
+    let (blocks, saw_summary, footer_reason) = progress_blocks(stderr, source_text);
 
     let mut out = Vec::new();
     let last_idx = blocks.len().saturating_sub(1);
@@ -546,6 +583,8 @@ enum BuildBlockKind {
     Leaked,
     Logged,
     Crashed(String),
+    /// Passou do limite por teste (`--test-timeout`), com a duração.
+    TimedOut(String),
 }
 
 /// Cabeçalho de erro de teste no `zig build test` (sempre na coluna 0).
@@ -566,6 +605,9 @@ fn parse_build_header(line: &str) -> Option<(&str, BuildBlockKind)> {
         return digits(c).then_some((n, BuildBlockKind::Logged));
     }
     let core = rest.strip_suffix(" with stderr:").unwrap_or(rest);
+    if let Some((n, limit)) = core.rsplit_once("' timed out after ") {
+        return (!limit.is_empty()).then(|| (n, BuildBlockKind::TimedOut(limit.to_string())));
+    }
     if let Some((n, sig)) = core.rsplit_once("' terminated with signal ") {
         return (!sig.is_empty()).then(|| (n, BuildBlockKind::Crashed(format!("sinal {sig}"))));
     }
@@ -675,6 +717,10 @@ pub fn parse_build_test_failures(
                 out.push(ctx.diag_from_lines(name, msg, &stripped, ""));
             }
             BuildBlockKind::Crashed(reason) => ctx.emit_crash(name, &stripped, reason, 0, &mut out),
+            BuildBlockKind::TimedOut(limit) => {
+                let msg = format!("teste '{name}' travou: tempo limite de {limit} por teste estourado");
+                out.push(ctx.diag_from_lines(name, msg, &stripped, ""));
+            }
         }
     }
     out
@@ -708,6 +754,25 @@ error: the following command failed with exit code 1:
                 notes: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn teste_travado_e_nomeado_nos_dois_modos() {
+        let src = "test \"ok\" {}\ntest \"falha\" {}\ntest \"trava\" {}\n";
+        let inicio = "1/4 m.test.ok...OK\n2/4 m.test.falha...FAIL (Ruim)\n";
+        let d = parse_hung_test(&format!("{inicio}3/4 m.test.trava...cheguei\n"), "/m.zig", src, "R").unwrap();
+        assert_eq!((d.line, d.message.as_str()), (3, "teste 'm.test.trava' travou: R"));
+        assert_eq!(d.detail.as_deref(), Some("cheguei"));
+        // Compilando, entre um teste e outro ou já no fim: ninguém a acusar.
+        for s in ["", inicio, "1/4 m.test.ok...OK\n", "1/1 m.test.ok...OK\nAll 1 tests passed.\n"] {
+            assert_eq!(parse_hung_test(s, "/m.zig", src, "R"), None, "{s}");
+        }
+
+        let stderr = "error: 'm.test.trava' timed out after 3.2s with stderr:\n       cheguei\nfailed command: x\n";
+        let diags = parse_build_test_failures(stderr, "/p/build.zig", "/tc");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].message, "teste 'm.test.trava' travou: tempo limite de 3.2s por teste estourado");
+        assert_eq!(diags[0].detail.as_deref(), Some("cheguei"));
     }
 
     #[test]

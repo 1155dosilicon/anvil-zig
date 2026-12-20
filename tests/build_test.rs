@@ -730,3 +730,73 @@ fn toolchain_por_link_simbolico_aponta_para_o_codigo_do_usuario() {
     let _ = fs::remove_file(&link);
     let _ = fs::remove_dir_all(&dir);
 }
+
+const TRAVA_ZIG: &str = r#"const std = @import("std");
+pub fn main() void {}
+test "ok" {}
+test "falha" {
+    try std.testing.expectEqual(@as(u8, 1), 2);
+}
+test "trava" {
+    std.debug.print("cheguei\n", .{});
+    while (true) {}
+}
+"#;
+
+/// Confere que o teste travado e o que falhou antes dele aparecem, cada um na
+/// própria linha.
+fn assert_travado(diags: &serde_json::Value, main: &Path) {
+    let achar = |trecho: &str| {
+        let lista = diags.as_array().expect("lista de diagnósticos");
+        lista
+            .iter()
+            .find(|d| d["message"].as_str().unwrap().contains(trecho))
+            .unwrap_or_else(|| panic!("sem {trecho:?}: {diags}"))
+            .clone()
+    };
+    let travou = achar("test.trava' travou: ");
+    assert!(travou["message"].as_str().unwrap().contains("tempo limite"), "{travou}");
+    assert_eq!(travou["file"].as_str(), main.to_str());
+    assert_eq!(travou["line"], 7);
+    assert_eq!(travou["detail"], "cheguei");
+    assert_eq!(achar("test.falha' falhou")["line"], 5);
+}
+
+#[test]
+fn teste_travado_em_arquivo_solto_e_nomeado() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = make_project("trava-solto", TRAVA_ZIG);
+    let main = dir.join("src/main.zig");
+    let args = ["test", main.to_str().unwrap(), "--single", "--timeout-ms", "12000"];
+    let out = run_bin(&args, &toolchain_home());
+    assert_eq!(out.status.code(), Some(1));
+    assert_travado(&stdout_json(&out), &main);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn teste_travado_em_projeto_e_nomeado() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = make_project("trava-projeto", TRAVA_ZIG);
+    let rodar = |limite: &str| {
+        let out = run_bin(&["test", dir.to_str().unwrap(), "--timeout-ms", limite], &toolchain_home());
+        assert_eq!(out.status.code(), Some(1));
+        stdout_json(&out)["diagnostics"].clone()
+    };
+    // Máquina ocupada: a compilação pode não caber na folga de 20%. A mensagem
+    // sugere aumentar o limite, e com ele maior o nome tem de aparecer.
+    let mut diags = serde_json::Value::Null;
+    for limite in ["15000", "40000", "75000"] {
+        diags = rodar(limite);
+        if !diags[0]["message"].as_str().unwrap().contains("aumente o limite") {
+            break;
+        }
+    }
+    assert_travado(&diags, &dir.join("src/main.zig"));
+    assert_project_clean(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}

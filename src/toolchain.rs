@@ -111,6 +111,11 @@ impl Toolchain {
             .to_string()
     }
 
+    /// `zig build --test-timeout` existe a partir do Zig 0.16.
+    pub fn supports_test_timeout(&self) -> bool {
+        parse_version(&self.zig_version()).is_some_and(|v| v >= vec![0, 16, 0])
+    }
+
     /// Caminhos esperados que não existem como arquivo.
     pub fn missing(&self) -> Vec<&Path> {
         [self.zig.as_path(), self.zls.as_path()]

@@ -61,7 +61,7 @@ fn tool_definitions() -> Value {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": runner::MAX_BUILD_TIMEOUT_MS,
-                "description": "Tempo limite da compilação em ms (faixa 1–600000). Se omitido, o padrão é adaptativo: 120000 com o cache global pronto (marcador por versão do Zig e modo arquivo/projeto) ou 600000 na primeira compilação com cache vazio. Ao estourar, mata a árvore de processos e devolve diagnóstico de tempo limite (avisando sobre a primeira vez quando o cache não está pronto)."
+                "description": "Tempo limite da compilação em ms (faixa 1–600000). Se omitido, o padrão é adaptativo: 120000 com o cache global pronto (marcador por versão do Zig e modo arquivo/projeto) ou 600000 na primeira compilação com cache vazio. Ao estourar, mata a árvore de processos e devolve diagnóstico de tempo limite (avisando sobre a primeira vez quando o cache não está pronto). Em zig_test o teste travado é nomeado; em projeto, cada teste pode usar até 80% do limite."
             }
         },
         "required": ["file"],
