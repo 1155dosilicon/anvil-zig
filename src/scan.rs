@@ -15,7 +15,7 @@ use crate::toolchain::Toolchain;
 pub const MAX_FINDINGS: usize = 200;
 const MAX_SUGGESTIONS: usize = 3;
 const MAX_TYPE_ARGS_CHARS: usize = 200;
-const EXTRA_PATTERNS: &[Pattern] = &[Pattern::Seq(&["@fence"]), Pattern::Keyword("usingnamespace")];
+const EXTRA_PATTERNS: &[Pattern] = &[Pattern::Seq(&["@fence"])];
 const OLD_TYPE_TAGS: &[&str] = &[
     "Type", "Void", "Bool", "NoReturn", "Int", "Float", "Pointer", "Array", "Struct",
     "ComptimeFloat", "ComptimeInt", "Undefined", "Null", "Optional", "ErrorUnion", "ErrorSet",
@@ -438,6 +438,23 @@ fn match_pattern(
             (tok_at(tokens, close + 1) == Some(".") && OLD_TYPE_TAGS.contains(&tag))
                 .then(|| format!("@typeInfo(...).{tag}"))
         }
+        Pattern::ForIndex if tok_eq(tokens, i, &["for", "("]) => {
+            let close = match_delim(tokens, i + 1, "(", ")", true)?;
+            if tok_at(tokens, close + 1) != Some("|") { return None; }
+            let end = capture_end(tokens, close + 1)?;
+            if !tokens[close + 1..end].iter().any(|t| t.text == ",") { return None; }
+            // Vírgula fora de qualquer grupo: já há mais de um operando.
+            let mut depth = 0usize;
+            for t in &tokens[i + 2..close] {
+                match t.text {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                    "," if depth == 0 => return None,
+                    _ => {}
+                }
+            }
+            Some("for (...) |x, i|".into())
+        }
         Pattern::EmptyMethod(m) if !fns.contains(m) && tok_eq(tokens, i, &[".", m, "(", ")"]) =>
             Some(format!(".{m}()")),
         Pattern::BuildParamField(f) if prev.map(|t| t.text) != Some(".") => {
@@ -483,6 +500,17 @@ fn scan_layer2_tokens(file: &str, starts: &[usize], tokens: &[Tok<'_>], out: &mu
     }
 }
 
+/// Fichas das sintaxes antigas (Camada 2) em uma linha de um arquivo `.zig`.
+/// Arquivo ilegível ou de outro tipo não traz nada.
+pub fn cards_at_line(file: &Path, line: u32) -> Vec<&'static str> {
+    if file.extension().is_none_or(|e| e != "zig") { return Vec::new(); }
+    let Ok(bytes) = std::fs::read(file) else { return Vec::new() };
+    let src = String::from_utf8_lossy(&bytes);
+    let mut found = Vec::new();
+    scan_layer2_tokens(&file.display().to_string(), &line_starts(&src), &tokenize(&src), &mut found);
+    found.into_iter().filter(|f| f.line == line).filter_map(|f| f.card).collect()
+}
+
 /// Builtins que o Zig instalado não tem (ex.: `@intToEnum`). `valid` vazio
 /// significa lista indisponível: não acusa nada.
 fn scan_builtins(
@@ -495,7 +523,12 @@ fn scan_builtins(
             continue;
         }
         let card = search::extinct_card(t.text).map(|c| c.id);
-        let mut suggestions = if card.is_none() { search::suggest_builtins(valid, t.text) } else { Vec::new() };
+        // Renomeado: o nome novo vale mesmo com ficha, que cobre vários de uma vez.
+        let mut suggestions = if card.is_none() || search::renamed_builtin(t.text).is_some() {
+            search::suggest_builtins(valid, t.text)
+        } else {
+            Vec::new()
+        };
         suggestions.truncate(MAX_SUGGESTIONS);
         let (line, column) = line_col(starts, t.offset);
         out.push(Finding { file: file.into(), line, column, name: t.text.into(), card, suggestions });
@@ -769,8 +802,19 @@ fn fora(b: anytype) void {
         assert_eq!(found.iter().find(|f| f.name == "@fence").unwrap().card, None);
         assert_eq!(
             found.iter().find(|f| f.name == "usingnamespace").unwrap().card,
-            None
+            Some("usingnamespace")
         );
+
+        // `for` com índice: só o formato antigo, de um operando, é acusado.
+        let for_src = "fn f(a: []u8, b: []u8) void {\n\
+            for (a) |x, i| {}\n\
+            for (g(a, b)) |*x, i| {}\n\
+            for (a, 0..) |x, i| {}\n\
+            for (a, b) |x, y| {}\n\
+            for (g(a, b)) |x| {}\n\
+            for (a) |x| h(x, 1);\n}\n";
+        let linhas: Vec<u32> = scan_layer2_source("for.zig", for_src).iter().map(|f| f.line).collect();
+        assert_eq!(linhas, [2, 3]);
 
         // Padrão de método não acusa se o próprio arquivo define a função.
         let local_fn =

@@ -290,6 +290,28 @@ pub const EXTINCT: &[(&str, &str)] = &[
     ("trimLeft", "mem-trim"),
     ("trimRight", "mem-trim"),
     ("rand", "rand"),
+    ("@boolToInt", "builtins-renomeados"),
+    ("@enumToInt", "builtins-renomeados"),
+    ("@errorToInt", "builtins-renomeados"),
+    ("@floatToInt", "builtins-renomeados"),
+    ("@ptrToInt", "builtins-renomeados"),
+    ("@intToEnum", "builtins-renomeados"),
+    ("@intToError", "builtins-renomeados"),
+    ("@intToFloat", "builtins-renomeados"),
+    ("@intToPtr", "builtins-renomeados"),
+    ("@errSetCast", "builtins-renomeados"),
+    ("@byteOffsetOf", "builtins-renomeados"),
+    ("@maximum", "builtins-renomeados"),
+    ("@minimum", "builtins-renomeados"),
+    ("@setCold", "builtins-renomeados"),
+    ("isAlNum", "ascii-nomes"),
+    ("isAlpha", "ascii-nomes"),
+    ("isSpace", "ascii-nomes"),
+    ("isCntrl", "ascii-nomes"),
+    ("isPunct", "ascii-nomes"),
+    ("isGraph", "ascii-nomes"),
+    ("absCast", "math-abs"),
+    ("absInt", "math-abs"),
 ];
 
 /// Ficha do nome extinto, se houver. Nomes simples (`argsAlloc`) ou
@@ -348,6 +370,14 @@ pub fn extinct_card(name: &str) -> Option<&'static Card> {
             ("std.zon.parse.fromSliceAlloc", "zon-parse"),
             ("std.fs.openFileAbsolute", "fs-absolute"),
             ("fs.openFileAbsolute", "fs-absolute"),
+            ("std.sort.sort", "mem-sort"),
+            ("std.json.parse", "json-parse"),
+            ("std.json.parseFree", "json-parse"),
+            ("std.json.TokenStream", "json-parse"),
+            ("std.os.exit", "process-exit"),
+            ("std.os.argv", "process-args"),
+            ("std.atomic.Atomic", "atomic-value"),
+            ("std.math.fabs", "math-abs"),
             ("std.mem.copy", "mem-copy"),
             ("mem.copy", "mem-copy"),
             ("std.mem.split", "mem-split"),
@@ -458,10 +488,14 @@ pub fn builtin_names(tc: &Toolchain) -> Vec<String> {
         .collect()
 }
 
+/// Nome atual de um builtin renomeado.
+pub fn renamed_builtin(name: &str) -> Option<&'static str> {
+    RENAMED_BUILTINS.iter().find(|(old, _)| *old == name).map(|(_, new)| *new)
+}
+
 /// Nome atual de um builtin renomeado ou, sem registro, os mais parecidos.
 pub fn suggest_builtins(valid: &[String], name: &str) -> Vec<String> {
-    let renamed = RENAMED_BUILTINS.iter().find(|(old, _)| *old == name).map(|(_, new)| *new);
-    match renamed.filter(|new| valid.iter().any(|v| v == new)) {
+    match renamed_builtin(name).filter(|new| valid.iter().any(|v| v == new)) {
         Some(new) => vec![new.to_string()],
         None => suggest_names(valid, name),
     }

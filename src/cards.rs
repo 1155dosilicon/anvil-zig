@@ -43,6 +43,8 @@ pub enum Pattern {
     Keyword(&'static str),
     /// `@typeInfo(...).Tag` com tag maiúscula antiga de `std.lang.Type`.
     TypeInfoOldTag,
+    /// `for (itens) |x, i|`: um só operando e mais de uma captura.
+    ForIndex,
     /// Chamada `.nome()` sem argumentos (ignorada se o arquivo define `fn nome`).
     EmptyMethod(&'static str),
     /// Só em arquivo com `fn build(X: *std.Build`: acesso `X.<campo>`.
@@ -98,7 +100,7 @@ const BASE: Card = Card {
     extra_after: &[],
 };
 
-/// Fichas das APIs migradas no Zig 0.17.1 (64 no total).
+/// Fichas das APIs migradas no Zig 0.17.1 (73 no total).
 pub const CARDS: &[Card] = &[
     Card {
         id: "fs-cwd",
@@ -1783,18 +1785,286 @@ pub fn main() !void {
         patterns: &[Pattern::VoidLiteral],
         ..BASE
     },
+    Card {
+        id: "builtins-renomeados",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    const E = enum(u8) { a, b };
+    const e = @intToEnum(E, 1);
+    std.debug.print("{d}\n", .{@enumToInt(e)});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() void {
+    const E = enum(u8) { a, b };
+    const e: E = @enumFromInt(1);
+    std.debug.print("{d}\n", .{@intFromEnum(e)});
+}
+"#,
+        explanation: "Builtins renomeados para @<destino>From<origem>: @intToEnum -> @enumFromInt, @enumToInt -> @intFromEnum, @intToFloat -> @floatFromInt, @floatToInt -> @intFromFloat, @intToPtr -> @ptrFromInt, @ptrToInt -> @intFromPtr, @boolToInt -> @intFromBool, @errorToInt/@intToError -> @intFromError/@errorFromInt, @errSetCast -> @errorCast, @maximum/@minimum -> @max/@min, @byteOffsetOf -> @offsetOf, @setCold -> @branchHint. Os que convertem perdem o argumento de tipo: ele vem do contexto (const x: T = ...) ou de @as(T, ...).",
+        source: "lib/std/zig/BuiltinFn.zig",
+        triggers: &[
+            "invalid builtin function: '@boolToInt'",
+            "invalid builtin function: '@enumToInt'",
+            "invalid builtin function: '@errorToInt'",
+            "invalid builtin function: '@floatToInt'",
+            "invalid builtin function: '@ptrToInt'",
+            "invalid builtin function: '@intToEnum'",
+            "invalid builtin function: '@intToError'",
+            "invalid builtin function: '@intToFloat'",
+            "invalid builtin function: '@intToPtr'",
+            "invalid builtin function: '@errSetCast'",
+            "invalid builtin function: '@byteOffsetOf'",
+            "invalid builtin function: '@maximum'",
+            "invalid builtin function: '@minimum'",
+            "invalid builtin function: '@setCold'",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "for-indice",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    for ("abc") |c, i| {
+        std.debug.print("{d}: {c}\n", .{ i, c });
+    }
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() void {
+    for ("abc", 0..) |c, i| {
+        std.debug.print("{d}: {c}\n", .{ i, c });
+    }
+}
+"#,
+        explanation: "O índice do for não vem mais sozinho: inclua o intervalo 0.. na lista, for (itens, 0..) |x, i|. O mesmo formato percorre várias fatias de mesmo tamanho: for (a, b) |x, y|.",
+        source: "lib/std/zig/AstGen.zig",
+        triggers: &[
+            "extra capture in for loop",
+        ],
+        patterns: &[Pattern::ForIndex],
+        ..BASE
+    },
+    Card {
+        id: "mem-sort",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    var a = [_]u8{ 3, 1, 2 };
+    std.sort.sort(u8, &a, {}, std.sort.asc(u8));
+    std.debug.print("{any}\n", .{a});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() void {
+    var a = [_]u8{ 3, 1, 2 };
+    std.mem.sort(u8, &a, {}, std.sort.asc(u8));
+    std.debug.print("{any}\n", .{a});
+}
+"#,
+        explanation: "std.sort.sort saiu: use std.mem.sort (estável) ou std.mem.sortUnstable, com os mesmos argumentos; std.sort.asc e std.sort.desc continuam.",
+        source: "lib/std/mem.zig; lib/std/sort.zig",
+        triggers: &[
+            "struct 'sort' has no member named 'sort'",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "json-parse",
+        before: r#"const std = @import("std");
+const P = struct { x: u8 };
+pub fn main(init: std.process.Init) !void {
+    var stream = std.json.TokenStream.init("{\"x\":1}");
+    const p = try std.json.parse(P, &stream, .{ .allocator = init.gpa });
+    defer std.json.parseFree(P, p, .{ .allocator = init.gpa });
+    std.debug.print("{d}\n", .{p.x});
+}
+"#,
+        after: r#"const std = @import("std");
+const P = struct { x: u8 };
+pub fn main(init: std.process.Init) !void {
+    const p = try std.json.parseFromSlice(P, init.gpa, "{\"x\":1}", .{});
+    defer p.deinit();
+    std.debug.print("{d}\n", .{p.value.x});
+}
+"#,
+        explanation: "std.json.parse/parseFree/TokenStream saíram: use std.json.parseFromSlice(T, gpa, texto, .{}), que devolve um Parsed(T); o valor fica em .value e deinit() libera tudo.",
+        source: "lib/std/json/static.zig",
+        triggers: &[
+            "struct 'json' has no member named 'parse'",
+            "struct 'json' has no member named 'parseFree'",
+            "struct 'json' has no member named 'TokenStream'",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "process-exit",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    std.os.exit(0);
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() void {
+    std.process.exit(0);
+}
+"#,
+        explanation: "std.os.exit mudou para std.process.exit.",
+        source: "lib/std/process.zig",
+        triggers: &[
+            "struct 'os' has no member named 'exit'",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "ascii-nomes",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    std.debug.print("{} {}\n", .{ std.ascii.isAlNum('a'), std.ascii.isSpace(' ') });
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() void {
+    std.debug.print("{} {}\n", .{ std.ascii.isAlphanumeric('a'), std.ascii.isWhitespace(' ') });
+}
+"#,
+        explanation: "Funções de std.ascii com o nome por extenso: isAlNum -> isAlphanumeric, isAlpha -> isAlphabetic, isSpace -> isWhitespace, isCntrl -> isControl, isPunct -> isPunctuation, isGraph -> isGraphical.",
+        source: "lib/std/ascii.zig",
+        triggers: &[
+            "struct 'ascii' has no member named 'isAlNum'",
+            "struct 'ascii' has no member named 'isAlpha'",
+            "struct 'ascii' has no member named 'isSpace'",
+            "struct 'ascii' has no member named 'isCntrl'",
+            "struct 'ascii' has no member named 'isPunct'",
+            "struct 'ascii' has no member named 'isGraph'",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "math-abs",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    const x: i8 = -5;
+    std.debug.print("{d}\n", .{std.math.absCast(x)});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() void {
+    const x: i8 = -5;
+    std.debug.print("{d}\n", .{@abs(x)});
+}
+"#,
+        explanation: "std.math.absCast, absInt e fabs deram lugar ao builtin @abs, que para inteiro com sinal devolve o tipo sem sinal de mesmo tamanho.",
+        source: "lib/std/math.zig; lib/std/zig/BuiltinFn.zig",
+        triggers: &[
+            "struct 'math' has no member named 'absCast'",
+            "struct 'math' has no member named 'absInt'",
+            "struct 'math' has no member named 'fabs'",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "atomic-value",
+        before: r#"const std = @import("std");
+pub fn main() void {
+    var n = std.atomic.Atomic(u32).init(0);
+    _ = n.fetchAdd(1, .monotonic);
+    std.debug.print("{d}\n", .{n.load(.monotonic)});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() void {
+    var n: std.atomic.Value(u32) = .init(0);
+    _ = n.fetchAdd(1, .monotonic);
+    std.debug.print("{d}\n", .{n.load(.monotonic)});
+}
+"#,
+        explanation: "std.atomic.Atomic(T) agora se chama std.atomic.Value(T); as ordens de memória são minúsculas (.monotonic, .acquire, .seq_cst).",
+        source: "lib/std/atomic.zig",
+        triggers: &[
+            "struct 'atomic' has no member named 'Atomic'",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "usingnamespace",
+        before: r#"const std = @import("std");
+const A = struct {
+    pub const x = 1;
+};
+usingnamespace A;
+pub fn main() void {
+    std.debug.print("{d}\n", .{x});
+}
+"#,
+        after: r#"const std = @import("std");
+const A = struct {
+    pub const x = 1;
+};
+const x = A.x;
+pub fn main() void {
+    std.debug.print("{d}\n", .{x});
+}
+"#,
+        explanation: "usingnamespace foi removido da linguagem: declare explicitamente cada nome usado (pub const x = A.x;) ou acesse pelo namespace (A.x). O erro do compilador é genérico (expected ',' after field).",
+        source: "notas oficiais 0.15.1",
+        patterns: &[Pattern::Keyword("usingnamespace")],
+        ..BASE
+    },
 ];
 
-/// Fichas cujos triggers casam alguma mensagem de diagnóstico.
-/// Mantém a ordem de `CARDS` e devolve cada ficha no máximo uma vez.
+/// Funções da std que passaram a receber `io` ou o alocador: arquivo da
+/// declaração (na nota do compilador) e a ficha que explica a mudança.
+const CHANGED_ARGUMENTS: &[(&str, &str)] = &[
+    ("/lib/std/array_list.zig", "arraylist"),
+    ("/lib/std/Io/Dir.zig", "fs-cwd"),
+    ("/lib/std/Io/File.zig", "fs-cwd"),
+];
+
+/// Fichas de um erro que nenhum trigger reconhece: pelo nome extinto da std,
+/// pela função da std chamada sem um argumento novo ou pela sintaxe antiga na
+/// linha apontada (a mesma que o `scan` acusa).
+fn cards_by_context(d: &crate::diagnostics::Diagnostic) -> Vec<&'static str> {
+    let declared_in = |part: &str| d.notes.iter().any(|n| n.file.contains(part));
+    if let Some((owner, name)) = d.message.split_once("' has no member named '") {
+        let owner = owner.rsplit('\'').next().unwrap_or_default();
+        // Só tipos da própria std: o projeto pode ter um `net.zig` dele.
+        if declared_in("/lib/std/") {
+            let owner = owner.strip_prefix("std").unwrap_or(owner);
+            let dot = if owner.is_empty() { "" } else { "." };
+            let path = format!("std{dot}{owner}.{}", name.trim_end_matches('\''));
+            return crate::search::extinct_card(&path).map(|c| c.id).into_iter().collect();
+        }
+    }
+    if let Some((expected, found)) = d
+        .message
+        .strip_prefix("member function expected ")
+        .and_then(|rest| rest.split_once(" argument(s), found "))
+    {
+        // Argumento sobrando não é falta do `io` ou do alocador.
+        let missing = matches!((expected.parse::<u32>(), found.parse::<u32>()), (Ok(e), Ok(f)) if f < e);
+        if !missing {
+            return Vec::new();
+        }
+        let found = CHANGED_ARGUMENTS.iter().find(|(file, _)| declared_in(file));
+        return found.map(|(_, id)| *id).into_iter().collect();
+    }
+    crate::scan::cards_at_line(Path::new(&d.file), d.line)
+}
+
+/// Fichas cujos triggers casam alguma mensagem de diagnóstico; para as
+/// mensagens sem trigger, as de [`cards_by_context`]. Mantém a ordem de
+/// `CARDS` e devolve cada ficha no máximo uma vez.
 pub fn matching_cards(diags: &[crate::diagnostics::Diagnostic]) -> Vec<&'static Card> {
+    let triggered =
+        |card: &Card, d: &crate::diagnostics::Diagnostic| card.triggers.iter().any(|t| d.message.contains(t));
+    let by_context: Vec<&str> = diags
+        .iter()
+        .filter(|d| !CARDS.iter().any(|c| triggered(c, d)))
+        .flat_map(cards_by_context)
+        .collect();
     CARDS
         .iter()
-        .filter(|card| {
-            diags
-                .iter()
-                .any(|d| card.triggers.iter().any(|t| d.message.contains(t)))
-        })
+        .filter(|card| by_context.contains(&card.id) || diags.iter().any(|d| triggered(card, d)))
         .collect()
 }
 
@@ -2178,6 +2448,14 @@ mod tests {
             ("no field named 'Struct' in union 'lang.Type'", "type-info"),
             ("root source file struct 'fmt' has no member named 'fmtIntSizeBin'", "fmt-tamanho-duracao"),
             ("type 'void' does not support array initialization syntax", "void"),
+            ("invalid builtin function: '@intToEnum'", "builtins-renomeados"),
+            ("extra capture in for loop", "for-indice"),
+            ("root source file struct 'sort' has no member named 'sort'", "mem-sort"),
+            ("root source file struct 'json' has no member named 'parse'", "json-parse"),
+            ("root source file struct 'os' has no member named 'exit'", "process-exit"),
+            ("root source file struct 'ascii' has no member named 'isAlNum'", "ascii-nomes"),
+            ("root source file struct 'math' has no member named 'absCast'", "math-abs"),
+            ("root source file struct 'atomic' has no member named 'Atomic'", "atomic-value"),
         ];
         let com_trigger = CARDS.iter().filter(|c| !c.triggers.is_empty()).count();
         assert_eq!(casos.len(), com_trigger);
@@ -2226,6 +2504,42 @@ mod tests {
         assert!(matching_cards(&[diag("use of undeclared identifier 'foo'")]).is_empty());
         // Erro genérico de sintaxe (caso do usingnamespace, fora das fichas).
         assert!(matching_cards(&[diag("expected ',' after field")]).is_empty());
+    }
+
+    #[test]
+    fn erro_sem_trigger_acha_a_ficha_pelo_contexto() {
+        let ids = |d: crate::diagnostics::Diagnostic| -> Vec<&str> {
+            matching_cards(&[d]).iter().map(|c| c.id).collect()
+        };
+        let com_nota = |msg: &str, nota: &str| {
+            let mut d = diag(msg);
+            d.notes.push(crate::diagnostics::Note {
+                file: nota.into(), line: 1, column: 1, message: "declared here".into(),
+            });
+            d
+        };
+        let msg = "root source file struct 'fs' has no member named 'File'";
+        assert_eq!(ids(com_nota(msg, "/tc/lib/std/fs.zig")), ["fs-file-read"]);
+        // `fs.zig` do próprio projeto não é a std.
+        assert!(ids(com_nota(msg, "/proj/src/fs.zig")).is_empty());
+
+        let msg = "member function expected 2 argument(s), found 1";
+        assert_eq!(ids(com_nota(msg, "/tc/lib/std/array_list.zig")), ["arraylist"]);
+        assert!(ids(com_nota(msg, "/proj/src/lista.zig")).is_empty());
+        let msg = "member function expected 2 argument(s), found 3";
+        assert!(ids(com_nota(msg, "/tc/lib/std/array_list.zig")).is_empty());
+
+        // Erro genérico de sintaxe: vale a linha apontada, só ela.
+        let file = std::env::temp_dir().join(format!("anvil-ctx-{}.zig", std::process::id()));
+        std::fs::write(&file, "const A = struct {};\nusingnamespace A;\nfn f() void\n").unwrap();
+        let na_linha = |line: u32| {
+            let mut d = diag("expected ',' after field");
+            (d.file, d.line) = (file.display().to_string(), line);
+            ids(d)
+        };
+        assert_eq!(na_linha(2), ["usingnamespace"]);
+        assert!(na_linha(3).is_empty());
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

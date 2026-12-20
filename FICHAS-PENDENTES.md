@@ -40,18 +40,3 @@ não há quebra para documentar com uma ficha "antes -> agora".
 - Motivo da exclusão: alias ainda compila; sem erro, sem ficha. A renomeação
   que de fato quebra (`std.ascii.indexOfIgnoreCase` removido) está na ficha
   `ascii-find`.
-
-## Reprovada por trigger inseguro
-
-### usingnamespace
-
-- Antes: `const B = struct { usingnamespace A; };` — falha, como esperado
-  (`usingnamespace` foi removido).
-- Depois: `const B = struct { pub const x = A.x; };` — compila.
-- Erro observado: `expected ',' after field`.
-- Motivo da exclusão: a mensagem é genérica demais — qualquer erro de sintaxe
-  em struct produziria o mesmo texto, e a ficha seria anexada a diagnósticos
-  sem relação com `usingnamespace`. Um trigger seguro exigiria contexto do
-  arquivo/linha que o casamento por subcadeia não oferece. Fica pendente até
-  haver um mecanismo de trigger mais preciso (ex.: casar também o trecho da
-  linha apontada pelo diagnóstico).

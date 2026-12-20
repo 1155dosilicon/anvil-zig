@@ -182,7 +182,7 @@ artefato é deixado ao lado dos fontes.
   aparece uma vez só em `cards`; builtins que o Zig instalado não tem, como
   `@intToEnum`, e tags antigas em `switch (@typeInfo(T))` também são achados;
   `suggestions` só aparece quando não há
-  ficha, com até 3 nomes parecidos do trecho válido). Em pastas, percorre
+  ficha (ou com o nome novo de um builtin renomeado), com até 3 nomes parecidos do trecho válido). Em pastas, percorre
   todos os `.zig` sem seguir links simbólicos e sem entrar em pastas
   iniciadas por ponto, `zig-out` e `zig-pkg`. Sai com 0 sem achados, 1 com
   achados (ou erro), 2 se o caminho não existe e 37 sem o ZLS.
@@ -203,7 +203,7 @@ artefato é deixado ao lado dos fontes.
   ficaram de fora; nada encontrado imprime aviso e sai com 0. `before` é o
   trecho antigo que não compila mais, `after` o equivalente que compila no
   Zig 0.17.1 e `source` a origem (notas oficiais ou arquivo da `lib/std`).
-  São **64 fichas verificadas**, cobrindo Writergate (`std.Io`),
+  São **73 fichas verificadas**, cobrindo Writergate (`std.Io`),
   `std.fs` → `std.Io.Dir`, argumentos de processo, alocadores e
   `std.mem.page_size` (`heap-page-size`), threads,
   `Child`, `ArrayList`, `PriorityQueue`, listas intrusivas, `BitSet`/`EnumSet`,
@@ -344,7 +344,7 @@ Detalhes das fichas de migração (`zig_cards`, `cards` e o anexo em
   oficiais ou arquivo da `lib/std`). Os dois lados são compilados de
   verdade nos testes com o Zig instalado: o `before` precisa falhar e o
   `after` compilar; ficha reprovada vai para `FICHAS-PENDENTES.md`.
-- São **64 fichas verificadas**; os testes compilam os dois lados de todas em
+- São **73 fichas verificadas**; os testes compilam os dois lados de todas em
   paralelo (no máximo 4 compilações simultâneas, com `-fno-emit-bin` nas
   fichas de arquivo único e fila compartilhada entre as threads).
 - No MCP, `zig_cards` sem `term` devolve o índice compacto em texto (uma
