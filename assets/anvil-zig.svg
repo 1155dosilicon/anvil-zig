@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="anvil-zig">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1e2430"/>
+      <stop offset="100%" stop-color="#12161f"/>
+    </linearGradient>
+    <linearGradient id="zig" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f7a41d"/>
+      <stop offset="100%" stop-color="#ec7c13"/>
+    </linearGradient>
+    <linearGradient id="metal" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#d7dee9"/>
+      <stop offset="100%" stop-color="#8d99ae"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#bg)" stroke="#2f394c" stroke-width="2"/>
+  <!-- Zig lightning accent -->
+  <path d="M52 24h34l-14 16h12L58 64l6-16H50z" fill="url(#zig)"/>
+  <!-- Anvil silhouette -->
+  <path d="M22 68h84l-6 14c-8 2-15 6-18 12h10l6 10H30l6-10h10c-3-6-10-10-18-12z" fill="url(#metal)"/>
+  <path d="M16 68h18l4 10c-9 0-17-3-22-10z" fill="#b4bfd0"/>
+  <rect x="44" y="64" width="40" height="5" rx="2" fill="#e6ecf5"/>
+  <!-- Subtle highlight -->
+  <rect x="26" y="102" width="76" height="4" rx="2" fill="#3a4559"/>
+</svg>

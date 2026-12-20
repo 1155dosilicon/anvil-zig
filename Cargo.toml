@@ -3,7 +3,9 @@ name = "anvil-zig"
 version = "0.1.0"
 edition = "2021"
 description = "Ferramenta de apoio ao desenvolvimento Zig (Linux)"
-license = "MIT"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/1155dosilicon/anvil-zig"
+readme = "README.md"
 
 [[bin]]
 name = "anvil-zig"
