@@ -1,9 +1,10 @@
 //! Comando `mcp`: servidor MCP por stdio (JSON-RPC 2.0, uma mensagem por linha).
 //!
 //! Ferramentas expostas: `zig_doctor`, `zig_build`, `zig_test`, `zig_fmt`,
-//! `zig_run`, `zig_search` e `zig_langref`, reaproveitando `doctor::inspect`,
-//! `runner::{execute, fmt, run_exe}`, `search::search_std`, `langref::search`
-//! e `Toolchain`.
+//! `zig_run`, `zig_search`, `zig_members`, `zig_langref`, `zig_cards`,
+//! `zig_notes` e `zig_hover`, reaproveitando `doctor::inspect`,
+//! `runner::{execute, fmt, run_exe}`, `search::search`, `lsp::{hover, members}`,
+//! `langref::search` e `Toolchain`.
 //! O stdout é reservado ao protocolo; nada mais é impresso lá.
 
 use std::io::{self, BufRead, Write};
@@ -115,7 +116,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "zig_search",
-            "description": "Procura uma declaração pub pelo nome exato na biblioteca padrão do Zig instalado (lib/std). Devolve JSON {\"matches\": [{\"file\", \"line\", \"signature\", \"doc\"}], \"truncated\", \"cards\", \"suggestions\"}: até 50 ocorrências; doc é o comentário /// acima da declaração ou null. Se o nome não existe mais (extinto), 'cards' traz a ficha de migração antes->agora; sem ficha, 'suggestions' traz até 10 nomes parecidos da lib/std.",
+            "description": "Procura uma declaração pub pelo nome exato na biblioteca padrão do Zig instalado (lib/std). Devolve JSON {\"matches\": [{\"file\", \"line\", \"signature\", \"doc\"}], \"truncated\", \"cards\", \"suggestions\"}: até 50 ocorrências; doc é o comentário /// acima da declaração ou null. Se o nome não existe mais (extinto), 'cards' traz a ficha de migração antes->agora; sem ficha, 'suggestions' traz até 10 nomes parecidos da lib/std. Para nomes qualificados (com ponto), use zig_members.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -125,6 +126,25 @@ fn tool_definitions() -> Value {
                     }
                 },
                 "required": ["name"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "zig_members",
+            "description": "Lista campos, funções e tipos/constantes de um tipo ou namespace da biblioteca padrão (ex.: std.process.Init, std.Io.Dir, std.ArrayList(u8)) usando o ZLS. Saída em texto puro compacta (uma linha por membro); com 'filter' que deixa 5 membros ou menos, mostra a documentação inteira deles. Para tipo inexistente, informa até onde o caminho existe, nomes parecidos e ficha de migração.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "type": {
+                        "type": "string",
+                        "description": "Tipo ou namespace começando com 'std' (ex.: std.process.Init, std.Io.Dir, std.ArrayList(u8))."
+                    },
+                    "filter": {
+                        "type": "string",
+                        "description": "Filtro opcional aplicado ao nome do membro (sem diferenciar maiúsculas)."
+                    }
+                },
+                "required": ["type"],
                 "additionalProperties": false
             }
         },
@@ -234,16 +254,19 @@ fn doctor_tool() -> Value {
 /// 2500 caracteres, conferido em teste.
 pub const INSTRUCTIONS: &str = concat!(
     "anvil-zig: apoio a Zig 0.17.1 para quem vem de Zig antigo (0.14/0.15).\n\n",
-    "O que mais derruba código antigo:\n",
-    "- I/O reescrito (Writergate): std.io.getStdOut/bufferedWriter/bufferedReader/fixedBufferStream sumiram. Escreva com std.Io.File.stdout().writeStreamingAll(io,...) ou writer(io,&buf).interface; leia com file.reader(io,&buf).interface. O io vem de main(init: std.process.Init).\n",
+    "Mudanças críticas:\n",
+    "- I/O reescrito (Writergate): std.io.getStdOut/bufferedWriter/bufferedReader/fixedBufferStream sumiram. Escreva via std.Io.File.stdout().writeStreamingAll(io,...) ou writer(io,&buf).interface; leia via file.reader(io,&buf).interface (io vem de main(init: std.process.Init)).\n",
     "- std.fs.cwd() -> std.Io.Dir.cwd(); openFile/createFile/deleteFile/rename/stat exigem io; readFileAlloc/readToEndAlloc exigem io+limite. makePath -> createDirPath.\n",
-    "- GeneralPurposeAllocator -> DebugAllocator com const init = .{} (var gpa: ... = .init).\n",
-    "- argsAlloc: args via init.args; getenv -> init.environ.get. Thread.sleep -> std.Io.sleep(io,.fromSeconds(n),.awake); Mutex/Condition/Pool -> std.Io.*. Child.run -> std.process.run(gpa,io,...).\n",
+    "- GeneralPurposeAllocator -> DebugAllocator (var gpa: ... = .init).\n",
+    "- argsAlloc -> init.minimal.args.toSlice(init.arena.allocator()); getenv -> init.environ_map.get. Thread.sleep -> std.Io.sleep(io,.fromSeconds(n),.awake); Mutex/Condition/Pool -> std.Io.*. Child.run -> std.process.run(gpa,io,...).\n",
     "- ArrayList é unmanaged: .empty + append(gpa,x). time.Timer/timestamp -> std.Io.Timestamp.now(io,.awake). meta.Int -> @Int; @Type -> @Struct/@Enum/@Union/@Fn.\n",
     "- json.stringifyAlloc -> std.json.Stringify.valueAlloc; net.Address/tcpConnectToHost -> std.Io.net.IpAddress/connect.\n",
     "- build.zig: addExecutable sem root_source_file; use b.createModule(.{.root_source_file=...}) e .root_module. build.zig.zon exige .name (enum literal) e .fingerprint.\n\n",
-    "Ferramentas: zig_build/zig_test('file', timeout_ms máx 600000, padrão 120000 cache pronto/600000 1ª vez) aceitam .zig, build.zig ou a pasta do projeto: havendo build.zig na pasta ou acima, usam zig build/test/run e devolvem {'project','diagnostics'} (+ 'cards' quando o erro casa API extinta; aplique o 'after'). 'single':true força arquivo solto (array de diagnósticos). zig_run('file', timeout_ms 7300 na execução; compilação 120000/600000) acrescenta 'project' no modo projeto. zig_search('name') procura pub na lib/std (extinto->ficha, senão sugestões). zig_cards lista as fichas (com source). zig_notes('term') busca nas notas 0.15.1-0.17.0. zig_langref('term') busca na referência. zig_hover('file','line','column' base 0) dá o hover do ZLS. zig_fmt formata no lugar. zig_doctor confere a toolchain (avisa se Zig/ZLS diferem).\n\n",
-    "Cache em $XDG_CACHE_HOME/anvil-zig (ou ~/.cache/anvil-zig, ou ANVIL_ZIG_CACHE_DIR); nada na pasta do projeto. Marcador por versão/modo no global decide o padrão (120000 pronto/600000 1ª vez); timeout_ms informado sempre vale. Usa a maior zig-X.Y.Z/zls-X.Y.Z instalada; ANVIL_ZIG_VERSION fixa outra. Fluxo: zig_build -> aplicar 'cards' -> zig_build; confirme com zig_search/zig_notes.",
+    "Ferramentas:\n",
+    "- zig_members('type','filter'?): PRIMEIRO lugar a olhar quando não souber o nome de um campo ou função de um tipo/namespace da std (ex.: std.process.Init, std.Io.Dir, std.ArrayList(u8)).\n",
+    "- zig_build/zig_test('file','single'?,'timeout_ms'? máx 600000): aceitam .zig/build.zig/pasta; em projeto devolvem {'project','diagnostics'} (+'cards' se API extinta; aplique 'after'); 'single':true força solto (array). zig_run('file','single'?,'timeout_ms'? padrão 7300) adiciona 'project' em projeto.\n",
+    "- zig_search('name') busca pub solto na lib/std (extinto->ficha, senão sugestões). zig_cards lista fichas. zig_notes('term') busca notas 0.15.1-0.17.0. zig_langref('term') busca referência. zig_hover('file','line','column' base 0) dá hover do ZLS. zig_fmt formata no lugar. zig_doctor confere toolchain.\n\n",
+    "Cache em $XDG_CACHE_HOME/anvil-zig (~/.cache/anvil-zig ou ANVIL_ZIG_CACHE_DIR); nada no projeto. Compilação: 120000 ms (cache pronto) ou 600000 ms (1ª vez); timeout_ms informado sempre vale. Usa maior zig/zls (ANVIL_ZIG_VERSION fixa outra). Fluxo: zig_members -> zig_build -> aplicar 'cards' -> zig_build; confirme com zig_search/zig_notes.",
 );
 
 /// Extrai o parâmetro obrigatório `file` dos argumentos da ferramenta.
@@ -253,13 +276,39 @@ fn file_arg(args: &Value) -> Result<&str, String> {
         .ok_or_else(|| "Parâmetro 'file' ausente ou inválido.".to_string())
 }
 
-/// Extrai e valida o parâmetro obrigatório `name` de `zig_search`
-/// (identificador Zig simples).
-fn name_arg(args: &Value) -> Result<&str, String> {
+/// Extrai o parâmetro obrigatório `type` de `zig_members`.
+fn type_arg(args: &Value) -> Result<&str, String> {
+    args.get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Parâmetro 'type' ausente ou inválido.".to_string())
+}
+
+/// Extrai o parâmetro opcional `filter` de `zig_members`.
+fn filter_arg(args: &Value) -> Result<Option<&str>, String> {
+    match args.get("filter") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| "Parâmetro 'filter' deve ser string.".to_string()),
+    }
+}
+
+/// Parâmetro `name` de `zig_search`: identificador Zig simples ou nome
+/// qualificado (com ponto), tratado como `isError` com dica pronta de `zig_members`.
+enum SearchName<'a> {
+    Simple(&'a str),
+    Qualified(&'a str),
+}
+
+fn search_name_arg(args: &Value) -> Result<SearchName<'_>, String> {
     let name = args
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| "Parâmetro 'name' ausente ou inválido.".to_string())?;
+    if name.contains('.') {
+        return Ok(SearchName::Qualified(name));
+    }
     let mut chars = name.chars();
     let valid = match chars.next() {
         Some(c) if c.is_ascii_alphabetic() || c == '_' => {
@@ -270,7 +319,7 @@ fn name_arg(args: &Value) -> Result<&str, String> {
     if !valid {
         return Err(format!("Parâmetro 'name' deve ser um identificador Zig simples: {name:?}"));
     }
-    Ok(name)
+    Ok(SearchName::Simple(name))
 }
 
 /// Extrai e valida o parâmetro obrigatório `term` de `zig_langref`
@@ -506,6 +555,21 @@ fn notes_tool(term: &str) -> Value {
     tool_result(notes::format_excerpts(term, &outcome), false)
 }
 
+/// Ferramenta `zig_members`: membros de um tipo/namespace da std via ZLS.
+fn members_tool(type_name: &str, filter: Option<&str>) -> Value {
+    if let Err(e) = lsp::validate_type(type_name) {
+        return tool_result(e.to_string(), true);
+    }
+    let tc = Toolchain::from_env();
+    if let Some(msg) = tc.missing_report() {
+        return tool_result(msg, true);
+    }
+    match lsp::members(&tc, type_name, filter) {
+        Ok(text) => tool_result(text, false),
+        Err(e) => tool_result(e.to_string(), true),
+    }
+}
+
 /// Ferramenta `zig_hover`: texto do hover do ZLS na posição dada.
 fn hover_tool(file: &str, line: u32, column: u32) -> Value {
     let tc = Toolchain::from_env();
@@ -541,7 +605,21 @@ fn call_tool(params: &Value) -> Result<Value, String> {
             let ms = timeout_ms_arg(&args, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)?;
             Ok(run_exe_tool(file, Duration::from_millis(ms), single))
         }
-        "zig_search" => Ok(search_tool(name_arg(&args)?)),
+        "zig_search" => match search_name_arg(&args)? {
+            SearchName::Simple(name) => Ok(search_tool(name)),
+            SearchName::Qualified(raw) => {
+                let msg = search::qualified_search_hint(raw, true).unwrap_or_else(|| {
+                    "zig_search aceita apenas nome simples (sem ponto). Para ver membros de um tipo, use zig_members com type=\"std....\"."
+                        .into()
+                });
+                Ok(tool_result(msg, true))
+            }
+        },
+        "zig_members" => {
+            let ty = type_arg(&args)?;
+            let filter = filter_arg(&args)?;
+            Ok(members_tool(ty, filter))
+        }
         "zig_langref" => Ok(langref_tool(term_arg(&args)?)),
         "zig_cards" => Ok(cards_tool()),
         "zig_notes" => Ok(notes_tool(term_arg(&args)?)),
@@ -658,14 +736,14 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_exposes_ten_tools_with_schemas() {
+    fn tools_list_exposes_eleven_tools_with_schemas() {
         let req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
         let resp = handle(req).unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
-            vec!["zig_doctor", "zig_build", "zig_test", "zig_fmt", "zig_run", "zig_search", "zig_langref", "zig_cards", "zig_notes", "zig_hover"]
+            vec!["zig_doctor", "zig_build", "zig_test", "zig_fmt", "zig_run", "zig_search", "zig_members", "zig_langref", "zig_cards", "zig_notes", "zig_hover"]
         );
         for t in tools {
             assert_eq!(t["inputSchema"]["type"], "object");
@@ -680,7 +758,11 @@ mod tests {
         let search = &tools[5]["inputSchema"];
         assert_eq!(search["required"], json!(["name"]));
         assert_eq!(search["properties"]["name"]["type"], "string");
-        let langref = &tools[6]["inputSchema"];
+        let members = &tools[6]["inputSchema"];
+        assert_eq!(members["required"], json!(["type"]));
+        assert_eq!(members["properties"]["type"]["type"], "string");
+        assert_eq!(members["properties"]["filter"]["type"], "string");
+        let langref = &tools[7]["inputSchema"];
         assert_eq!(langref["required"], json!(["term"]));
         assert_eq!(langref["properties"]["term"]["type"], "string");
     }
@@ -789,15 +871,19 @@ mod tests {
         assert!(len > 500, "guia curto demais: {len}");
         for tool in [
             "zig_doctor", "zig_build", "zig_test", "zig_fmt", "zig_run",
-            "zig_search", "zig_langref", "zig_cards", "zig_notes", "zig_hover",
+            "zig_search", "zig_members", "zig_langref", "zig_cards", "zig_notes", "zig_hover",
         ] {
             assert!(INSTRUCTIONS.contains(tool), "falta citar {tool}");
         }
-        // Os tropeços centrais da migração estão no guia.
+        // Os tropeços centrais da migração estão no guia, com os campos corretos do 0.17.1.
         assert!(INSTRUCTIONS.contains("Writergate"));
         assert!(INSTRUCTIONS.contains("DebugAllocator"));
         assert!(INSTRUCTIONS.contains("fingerprint"));
         assert!(INSTRUCTIONS.contains("@Type"));
+        assert!(INSTRUCTIONS.contains("init.minimal.args"));
+        assert!(INSTRUCTIONS.contains("init.environ_map"));
+        assert!(!INSTRUCTIONS.contains("init.args"));
+        assert!(!INSTRUCTIONS.contains("init.environ."));
         // O initialize devolve exatamente o guia.
         let req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
         let resp = handle(req).unwrap();
@@ -806,7 +892,7 @@ mod tests {
 
     #[test]
     fn tools_call_zig_search_sem_name_ou_invalido_retorna_32602() {
-        for args in [json!({}), json!({"name": ""}), json!({"name": "a.b"}), json!({"name": "1x"}), json!({"name": 42})] {
+        for args in [json!({}), json!({"name": ""}), json!({"name": "1x"}), json!({"name": 42})] {
             let req = json!({
                 "jsonrpc": "2.0", "id": 8, "method": "tools/call",
                 "params": {"name": "zig_search", "arguments": args}
@@ -818,11 +904,39 @@ mod tests {
     }
 
     #[test]
-    fn name_arg_aceita_identificadores_validos() {
-        assert_eq!(name_arg(&json!({"name": "ArrayList"})).unwrap(), "ArrayList");
-        assert_eq!(name_arg(&json!({"name": "_foo9"})).unwrap(), "_foo9");
-        assert!(name_arg(&json!({"name": "a-b"})).is_err());
-        assert!(name_arg(&json!({})).is_err());
+    fn tools_call_zig_search_qualificado_vira_is_error_com_chamada_zig_members() {
+        let req = json!({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": {"name": "zig_search", "arguments": {"name": "std.Io.Dir.openFile"}}
+        });
+        let resp = handle(&req.to_string()).unwrap();
+        assert!(resp.get("error").is_none(), "não deveria ser erro de protocolo: {resp}");
+        assert_eq!(resp["result"]["isError"], true);
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("zig_members"), "{text}");
+        assert!(text.contains("type=\"std.Io.Dir\""), "{text}");
+        assert!(text.contains("filter=\"openFile\""), "{text}");
+    }
+
+    #[test]
+    fn search_name_arg_aceita_identificadores_e_qualificados() {
+        assert!(matches!(search_name_arg(&json!({"name": "ArrayList"})), Ok(SearchName::Simple("ArrayList"))));
+        assert!(matches!(search_name_arg(&json!({"name": "_foo9"})), Ok(SearchName::Simple("_foo9"))));
+        assert!(matches!(search_name_arg(&json!({"name": "std.Io.Dir"})), Ok(SearchName::Qualified("std.Io.Dir"))));
+        assert!(search_name_arg(&json!({"name": "a-b"})).is_err());
+        assert!(search_name_arg(&json!({})).is_err());
+    }
+
+    #[test]
+    fn tools_call_zig_members_parametros_invalidos_retornam_32602() {
+        for args in [json!({}), json!({"type": 42}), json!({"type": "std.Io.Dir", "filter": 7})] {
+            let req = json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": {"name": "zig_members", "arguments": args}
+            });
+            let resp = handle(&req.to_string()).unwrap();
+            assert_eq!(resp["error"]["code"], -32602, "args={args}");
+        }
     }
 
     #[test]

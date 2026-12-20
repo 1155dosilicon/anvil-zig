@@ -272,6 +272,12 @@ pub fn extinct_card(name: &str) -> Option<&'static Card> {
         let qualified: &[(&str, &str)] = &[
             ("std.fs.cwd", "fs-cwd"),
             ("fs.cwd", "fs-cwd"),
+            ("std.fs.Dir", "fs-cwd"),
+            ("fs.Dir", "fs-cwd"),
+            ("std.fs.File", "fs-file-read"),
+            ("fs.File", "fs-file-read"),
+            ("std.io", "stdout-print"),
+            ("std.net", "net-connect"),
             ("std.Thread.sleep", "thread-sleep"),
             ("Thread.sleep", "thread-sleep"),
             ("std.process.Child.run", "child-run"),
@@ -389,10 +395,110 @@ pub fn search(tc: &Toolchain, name: &str) -> Result<SearchOutcome, SearchError> 
     Ok(outcome)
 }
 
+/// Verifica se um segmento é identificador Zig simples (sem contar `(...)` final).
+fn is_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+            chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        _ => false,
+    }
+}
+
+/// Para um nome qualificado (com ponto) passado a `search`/`zig_search`,
+/// devolve `(type, filter)` prontos para `members`/`zig_members`.
+/// Devolve `None` se não for um nome qualificado bem formado.
+pub fn qualified_member_call(raw: &str) -> Option<(String, Option<String>)> {
+    let s = raw.trim();
+    if !s.contains('.') || s.contains('\n') || s.contains('\r') || s.contains(';') {
+        return None;
+    }
+    let mut depth: i32 = 0;
+    for c in s.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let raw_segs = crate::lsp::split_type_segments(s);
+    if raw_segs.len() < 2 {
+        return None;
+    }
+    for seg in &raw_segs {
+        let base = seg.split_once('(').map(|(b, _)| b).unwrap_or(seg);
+        if !is_ident(base) {
+            return None;
+        }
+    }
+    let mut segs: Vec<&str> = Vec::with_capacity(raw_segs.len() + 1);
+    if raw_segs[0] != "std" {
+        segs.push("std");
+    }
+    segs.extend(raw_segs);
+    let last = *segs.last()?;
+    let split_filter = segs.len() >= 3
+        && !last.contains('(')
+        && last
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '_');
+    if split_filter {
+        let ty = segs[..segs.len() - 1].join(".");
+        Some((ty, Some(last.to_string())))
+    } else {
+        Some((segs.join("."), None))
+    }
+}
+
+/// Mensagem com a chamada pronta de `zig_members` (MCP) ou `members` (CLI)
+/// para quando alguém passa um nome qualificado (com ponto) a `search`.
+pub fn qualified_search_hint(raw: &str, for_mcp: bool) -> Option<String> {
+    let (ty, filter) = qualified_member_call(raw)?;
+    Some(if for_mcp {
+        match filter {
+            Some(f) => format!(
+                "zig_search aceita apenas nome simples (sem ponto). Para ver {raw}, use zig_members com type=\"{ty}\" e filter=\"{f}\"."
+            ),
+            None => format!(
+                "zig_search aceita apenas nome simples (sem ponto). Para ver {raw}, use zig_members com type=\"{ty}\"."
+            ),
+        }
+    } else {
+        match filter {
+            Some(f) => format!(
+                "search aceita apenas nome simples (sem ponto). Para ver {raw}, use: anvil-zig members {ty} --grep {f}"
+            ),
+            None => format!(
+                "search aceita apenas nome simples (sem ponto). Para ver {raw}, use: anvil-zig members {ty}"
+            ),
+        }
+    })
+}
+
 /// Ponto de entrada do comando `search` no CLI: imprime o JSON
 /// `{"matches", "truncated", "cards", "suggestions"}` em stdout;
 /// lista vazia também é sucesso.
 pub fn run(name: &str) -> ExitCode {
+    if let Some(hint) = qualified_search_hint(name, false) {
+        eprintln!("{hint}");
+        return ExitCode::from(2);
+    }
+    if name.contains('.') {
+        eprintln!(
+            "search aceita apenas nome simples (sem ponto). Para ver membros de um tipo, use: anvil-zig members <tipo> [--grep <termo>]"
+        );
+        return ExitCode::from(2);
+    }
     let tc = match Toolchain::require() {
         Ok(tc) => tc,
         Err(code) => return code,
@@ -558,6 +664,8 @@ mod tests {
         assert_eq!(extinct_card("std.process.argsAlloc").unwrap().id, "process-args");
         assert_eq!(extinct_card("std.Thread.Mutex").unwrap().id, "thread-mutex");
         assert_eq!(extinct_card("std.fs.cwd").unwrap().id, "fs-cwd");
+        assert_eq!(extinct_card("std.fs.Dir").unwrap().id, "fs-cwd");
+        assert_eq!(extinct_card("std.fs.File").unwrap().id, "fs-file-read");
         assert_eq!(extinct_card("@Type").unwrap().id, "type-reify");
         // Nomes vivos não têm ficha.
         assert!(extinct_card("ArrayList").is_none());
@@ -600,5 +708,30 @@ mod tests {
         assert_eq!(edit_distance(b"abc", b"abd"), 1);
         assert_eq!(edit_distance(b"arraylst", b"arraylist"), 1);
         assert_eq!(edit_distance(b"", b"abc"), 3);
+    }
+
+    #[test]
+    fn qualified_search_hint_monta_chamada_pronta_mcp_e_cli() {
+        let mcp = qualified_search_hint("std.Io.Dir.openFile", true).unwrap();
+        assert!(mcp.contains("zig_members"), "{mcp}");
+        assert!(mcp.contains("type=\"std.Io.Dir\""), "{mcp}");
+        assert!(mcp.contains("filter=\"openFile\""), "{mcp}");
+
+        let cli = qualified_search_hint("std.Io.Dir.openFile", false).unwrap();
+        assert!(cli.contains("anvil-zig members std.Io.Dir --grep openFile"), "{cli}");
+
+        let tipo = qualified_search_hint("std.process.Init", true).unwrap();
+        assert!(tipo.contains("type=\"std.process.Init\""), "{tipo}");
+        assert!(!tipo.contains("filter="), "{tipo}");
+
+        let cli_tipo = qualified_search_hint("std.process.Init", false).unwrap();
+        assert!(cli_tipo.contains("anvil-zig members std.process.Init"), "{cli_tipo}");
+
+        let gen = qualified_search_hint("std.ArrayList(u8).append", true).unwrap();
+        assert!(gen.contains("type=\"std.ArrayList(u8)\""), "{gen}");
+        assert!(gen.contains("filter=\"append\""), "{gen}");
+
+        assert!(qualified_search_hint("ArrayList", true).is_none());
+        assert!(qualified_search_hint("std.Io.", true).is_none());
     }
 }

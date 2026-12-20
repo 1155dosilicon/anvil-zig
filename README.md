@@ -1,11 +1,12 @@
 # anvil-zig
 
 Ferramenta de apoio ao desenvolvimento [Zig](https://ziglang.org) em Linux:
-compila, testa, formata, executa, consulta a biblioteca padrão, a
-referência da linguagem e as notas de versão oficiais, mostra fichas de
-migração "antes -> agora" das APIs que mudaram no Zig 0.17.1, sugere
-substitutos para nomes extintos, verifica atualizações do Zig e faz hover
-via ZLS — pela linha de comando ou como servidor MCP.
+compila, testa, formata, executa, consulta a biblioteca padrão, lista
+membros de tipos/namespaces da `std` via ZLS, consulta a referência da
+linguagem e as notas de versão oficiais, mostra fichas de migração
+"antes -> agora" das APIs que mudaram no Zig 0.17.1, sugere substitutos
+para nomes extintos, verifica atualizações do Zig e faz hover via ZLS —
+pela linha de comando ou como servidor MCP.
 
 - Linguagem: Rust (edition 2021). Dependências: apenas `serde` e `serde_json`.
 - Toolchain: Zig e ZLS resolvidos em `toolchain/` — por padrão a maior versão
@@ -84,7 +85,8 @@ anvil-zig <comando>
 | `doctor` | Verifica a toolchain e mostra versão e caminho do Zig e do ZLS. |
 | `build <alvo> [--single] [--timeout-ms N]` | Compila. `<alvo>` é um `.zig`, um `build.zig` ou a pasta de um projeto: havendo `build.zig` na pasta ou acima, usa `zig build`; senão `zig build-exe`. |
 | `test <alvo> [--single] [--timeout-ms N]` | Testa. Com projeto usa `zig build test`; senão `zig test`. |
-| `search <nome>` | Procura declarações `pub` pelo nome exato na biblioteca padrão (`lib/std`). Nome extinto devolve a ficha de migração correspondente; sem ficha, sugere nomes parecidos. |
+| `search <nome>` | Procura declarações `pub` pelo nome exato na biblioteca padrão (`lib/std`). Nome extinto devolve a ficha de migração correspondente; sem ficha, sugere nomes parecidos. Nomes qualificados (com ponto) saem com 2 sugerindo `members`. |
+| `members <tipo> [--grep <termo>]` | Lista campos, funções e tipos/constantes de um tipo ou namespace da `std` (ex.: `std.process.Init`, `std.Io.Dir`, `std.ArrayList(u8)`) via autocompletar do ZLS em documento em memória. |
 | `fmt <arquivo.zig>` | Formata o arquivo no lugar com `zig fmt`. |
 | `langref <termo>` | Procura um termo na referência da linguagem (`doc/langref.html`) e mostra os trechos em texto puro. |
 | `cards` | Lista as fichas de migração "antes -> agora" do Zig 0.17.1 como JSON (não precisa da toolchain). |
@@ -127,7 +129,19 @@ artefato é deixado ao lado dos fontes.
   comentário `///` acima da declaração ou `null`. Quando o nome é uma API
   extinta com ficha de migração, `cards` traz a ficha; sem ficha,
   `suggestions` traz até 10 nomes parecidos da `lib/std` (distância de
-  edição ou substring). Lista vazia também é sucesso (exit 0).
+  edição ou substring). Lista vazia também é sucesso (exit 0). Nome
+  qualificado (com ponto, ex.: `std.Io.Dir.openFile`) sai com código 2
+  indicando o comando `members` pronto.
+- `members`: stdout é texto puro compacto, uma linha por membro, agrupado
+  em `campos:`, `funções:` e `tipos e constantes:` (seções vazias não
+  aparecem), com a primeira frase da documentação em até 120 caracteres.
+  Exige que `<tipo>` comece com `std` (aceita argumentos de tipo como
+  `std.ArrayList(u8)` e `std.StringHashMap(usize)`). `--grep <termo>`
+  filtra o nome sem diferenciar maiúsculas; quando deixa 5 membros ou
+  menos, mostra a documentação inteira deles indentada embaixo; sem
+  casamento, avisa quantos membros o tipo tem (exit 0). Tipo inexistente
+  sai com código 1 dizendo até onde o caminho existe, com até 5 nomes
+  parecidos do último trecho válido e a ficha de migração, se houver.
 - `fmt`: stdout é `{"changed", "diagnostics"}`. Erro de sintaxe sai com
   código 1, mantém o arquivo intacto e traz diagnósticos localizados.
 - `langref`: stdout é texto puro com os trechos das seções que contêm o
@@ -161,7 +175,7 @@ Códigos de saída:
 | Código | Significado |
 |---|---|
 | 0 | Sucesso. |
-| 1 | Falha de compilação/teste/formatação, erro de I/O ou falha do `update` (rede, índice, sha256). |
+| 1 | Falha de compilação/teste/formatação, tipo inexistente em `members`, erro de I/O ou falha do `update` (rede, índice, sha256). |
 | 2 | Uso incorreto (argumentos faltando/sobrando, arquivo inexistente, comando desconhecido). |
 | 37 | Toolchain não encontrada. |
 
@@ -202,7 +216,8 @@ Exemplo de configuração em um cliente MCP:
 | `zig_test` | `file`, `single`, `timeout_ms` (opcionais) | Como `zig_build`, incluindo falhas de teste como diagnósticos. |
 | `zig_fmt` | `file` | `{"changed", "diagnostics"}`; formata no lugar. |
 | `zig_run` | `file`, `timeout_ms`, `single` (opcionais) | `{"exit_code", "timed_out", "stdout", "stderr", "diagnostics"}`; no modo projeto acrescenta `"project"`. |
-| `zig_search` | `name` | `{"matches", "truncated", "cards", "suggestions"}` com declarações `pub` da `lib/std`; nome extinto traz a ficha, sem ficha traz sugestões. |
+| `zig_search` | `name` | `{"matches", "truncated", "cards", "suggestions"}` com declarações `pub` da `lib/std`; nome extinto traz a ficha, sem ficha traz sugestões. Nome qualificado (com ponto) devolve `isError` com a chamada pronta de `zig_members`. |
+| `zig_members` | `type`, `filter` (opcional) | Campos, funções e tipos/constantes de um tipo/namespace da `std` em texto puro compacto via ZLS; com `filter` deixando até 5 membros, mostra a documentação inteira. Tipo inexistente devolve `isError` com prefixo válido, até 5 nomes parecidos e ficha de migração. |
 | `zig_langref` | `term` | Trechos da referência da linguagem em texto puro (título, âncora e corpo). |
 | `zig_cards` | — | Array JSON com as 38 fichas de migração "antes -> agora" (`id`, `before`, `after`, `explanation`, `source`). |
 | `zig_notes` | `term` | Trechos das notas de versão oficiais (0.15.1 a 0.17.0) em texto puro, com a versão em cada cabeçalho. |
@@ -250,15 +265,20 @@ Detalhes das fichas de migração (`zig_cards`, `cards` e o anexo em
 - `zig_cards`, `anvil-zig cards`, `zig_notes` e `anvil-zig notes` são
   dados estáticos: funcionam mesmo sem a toolchain.
 
-Detalhes do `zig_hover`:
+Detalhes do `zig_hover` e do `zig_members`:
 
-- Abre o ZLS instalado (`toolchain/zls-0.17.1/zls`) por stdio e faz o
-  handshake LSP completo (initialize → initialized → didOpen → hover →
-  shutdown → exit), apontando o Zig da toolchain via `zig_exe_path`.
-- `line` e `column` são base 0; a coluna é em unidades UTF-16, como no LSP.
-- Devolve o texto do hover (assinatura + comentário `///`); posição sem
-  símbolo devolve "Sem hover para esta posição.". Orçamento total da
+- Ambos compartilham a mesma sessão LSP sobre stdio com o ZLS instalado
+  (`toolchain/zls-0.17.1/zls`), apontando o Zig da toolchain via
+  `zig_exe_path` e pedindo documentação em `plaintext`. Orçamento total da
   sessão: 60 segundos.
+- `zig_hover`: abre o arquivo do disco (`didOpen`) e devolve o texto do
+  hover na posição (`line` e `column` base 0, coluna em UTF-16); posição
+  sem símbolo devolve "Sem hover para esta posição.".
+- `zig_members` / `anvil-zig members`: usa documentos apenas em memória
+  (`didOpen`, nada gravado no disco) na mesma sessão ZLS para consultar
+  estáticos/namespace, campos/métodos de instância e, em caso de tipo
+  inexistente, o último trecho existente do caminho. Funções presentes nas
+  duas consultas aparecem uma vez só, mantendo a assinatura com `self`.
 
 ## Licença
 

@@ -712,3 +712,129 @@ fn doctor_avisa_quando_versoes_de_zig_e_zls_diferem() {
     assert!(stdout.contains("0.17.1") && stdout.contains("0.16.0"));
     let _ = fs::remove_dir_all(&home);
 }
+
+// ---------- members (ZLS) e search qualificado ----------
+
+fn real_zls_available() -> bool {
+    real_toolchain_available() && real_toolchain().join("zls-0.17.1/zls").is_file()
+}
+
+#[test]
+fn members_std_process_init_mostra_seis_campos_e_minimal() {
+    if !real_zls_available() {
+        return;
+    }
+    let out = run_bin(&["members", "std.process.Init"], Some(&real_toolchain()));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.starts_with("std.process.Init\n"), "stdout: {stdout}");
+    assert!(stdout.contains("campos:\n"), "stdout: {stdout}");
+    for campo in ["minimal:", "arena:", "gpa:", "io:", "environ_map:", "preopens:"] {
+        assert!(stdout.contains(&format!("  {campo}")), "falta {campo} em:\n{stdout}");
+    }
+    assert!(stdout.contains("tipos e constantes:\n"), "stdout: {stdout}");
+    assert!(stdout.contains("  Minimal: type"), "stdout: {stdout}");
+    assert!(!stdout.contains("funções:\n"), "seção vazia não deve aparecer:\n{stdout}");
+}
+
+#[test]
+fn members_std_io_dir_com_grep_openfile_mostra_doc_inteira() {
+    if !real_zls_available() {
+        return;
+    }
+    let out = run_bin(&["members", "std.Io.Dir", "--grep", "openFile"], Some(&real_toolchain()));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("funções:\n"), "stdout: {stdout}");
+    assert!(stdout.contains("  fn openFile(dir: Dir"), "stdout: {stdout}");
+    // <= 5 membros filtrados: documentação completa indentada embaixo.
+    assert!(stdout.contains("    Opens a file"), "stdout: {stdout}");
+    assert!(stdout.contains("    To create a new file"), "stdout: {stdout}");
+    assert!(!stdout.contains("campos:\n"), "stdout: {stdout}");
+}
+
+#[test]
+fn members_std_arraylist_u8_traz_items_e_append_sem_duplicar() {
+    if !real_zls_available() {
+        return;
+    }
+    let out = run_bin(&["members", "std.ArrayList(u8)"], Some(&real_toolchain()));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("campos:\n"), "stdout: {stdout}");
+    assert!(stdout.contains("  items: []u8"), "stdout: {stdout}");
+    assert!(stdout.contains("funções:\n"), "stdout: {stdout}");
+    assert!(stdout.contains("  fn append("), "stdout: {stdout}");
+    let append_count = stdout.lines().filter(|l| l.starts_with("  fn append(")).count();
+    assert_eq!(append_count, 1, "append duplicado:\n{stdout}");
+}
+
+#[test]
+fn members_filtro_sem_resultado_nao_e_erro_e_informa_total() {
+    if !real_zls_available() {
+        return;
+    }
+    let out = run_bin(
+        &["members", "std.process.Init", "--grep", "naoExisteAnvil"],
+        Some(&real_toolchain()),
+    );
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Nenhum membro encontrado com 'naoExisteAnvil'"), "stdout: {stdout}");
+    assert!(stdout.contains("7 membros"), "stdout: {stdout}");
+}
+
+#[test]
+fn members_tipo_inexistente_sai_1_com_prefixo_sugestoes_e_ficha() {
+    if !real_zls_available() {
+        return;
+    }
+    let out = run_bin(&["members", "std.process.Initt"], Some(&real_toolchain()));
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("std.process existe, mas não tem 'Initt'"), "stderr: {stderr}");
+    assert!(stderr.contains("Init"), "stderr: {stderr}");
+
+    let out = run_bin(&["members", "std.fs.Dir"], Some(&real_toolchain()));
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("std.fs existe, mas não tem 'Dir'"), "stderr: {stderr}");
+    assert!(stderr.contains("Ficha de migração (fs-cwd)"), "stderr: {stderr}");
+}
+
+#[test]
+fn members_tipo_sem_std_ou_invalido_sai_2() {
+    for bad in ["process.Init", "Init", "std.process.Init;", "std.process.Init\nconst x = 1"] {
+        let out = run_bin(&["members", bad], Some(&real_toolchain()));
+        assert_eq!(out.status.code(), Some(2), "tipo={bad:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.is_empty(), "stderr vazio para {bad:?}");
+    }
+    let out = run_bin(&["members", "process.Init"], None);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("std.process.Init"));
+}
+
+#[test]
+fn members_sem_zls_sai_com_37() {
+    let home = fake_toolchain("members-nozls");
+    fs::remove_file(home.join("zls-0.17.1/zls")).unwrap();
+    let out = run_bin(&["members", "std.process.Init"], Some(&home));
+    assert_eq!(out.status.code(), Some(37));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Toolchain não encontrada"), "stderr: {stderr}");
+    assert!(stderr.contains("zls"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn search_nome_qualificado_sai_2_com_chamada_members() {
+    let out = run_bin(&["search", "std.Io.Dir.openFile"], None);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("anvil-zig members std.Io.Dir --grep openFile"), "stderr: {stderr}");
+
+    let out = run_bin(&["search", "std.process.Init"], None);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("anvil-zig members std.process.Init"), "stderr: {stderr}");
+}

@@ -27,6 +27,8 @@ fn usage() {
     eprintln!("  test <arquivo.zig|pasta|build.zig> [--single] [--timeout-ms N]");
     eprintln!("                       Roda os testes (zig test solto, ou zig build test em projeto)");
     eprintln!("  search <nome>        Procura declarações pub pelo nome exato na biblioteca padrão");
+    eprintln!("  members <tipo> [--grep <termo>]");
+    eprintln!("                       Lista campos, funções e tipos de um tipo/namespace da std via ZLS");
     eprintln!("  fmt <arquivo.zig>    Formata o arquivo no lugar com zig fmt");
     eprintln!("  langref <termo>      Procura um termo na referência da linguagem e mostra os trechos");
     eprintln!("  cards                Lista as fichas de migração 'antes -> agora' do Zig 0.17.1");
@@ -34,7 +36,8 @@ fn usage() {
     eprintln!("  update [--apply]     Compara com a estável mais nova do Zig; --apply baixa, confere");
     eprintln!("                       o sha256, instala ao lado da atual e lista as fichas vencidas");
     eprintln!("  mcp                Servidor MCP por stdio (JSON-RPC): zig_doctor, zig_build, zig_test,");
-    eprintln!("                     zig_fmt, zig_run, zig_search, zig_langref, zig_cards, zig_notes, zig_hover");
+    eprintln!("                     zig_fmt, zig_run, zig_search, zig_members, zig_langref, zig_cards,");
+    eprintln!("                     zig_notes, zig_hover");
 }
 
 /// Interpreta os argumentos de build/test: um caminho (arquivo, pasta ou
@@ -79,6 +82,36 @@ fn parse_build_args(args: &[String]) -> Result<(String, runner::Options), String
     ))
 }
 
+/// Interpreta os argumentos de `members`: `<tipo>` e a opção opcional `--grep <termo>`.
+fn parse_members_args(args: &[String]) -> Result<(String, Option<String>), String> {
+    let mut ty: Option<String> = None;
+    let mut grep: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--grep" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "Falta o termo de --grep.".to_string())?;
+                grep = Some(val.clone());
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("Opção desconhecida: {other}"));
+            }
+            other => {
+                if ty.is_some() {
+                    return Err("Esperava apenas um tipo.".to_string());
+                }
+                ty = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let ty = ty.ok_or_else(|| "Uso: anvil-zig members <tipo> [--grep <termo>]".to_string())?;
+    Ok((ty, grep))
+}
+
 /// Valida um tempo limite em ms: inteiro em 1..=600000.
 fn parse_timeout(val: &str) -> Result<u64, String> {
     let ms: u64 = val
@@ -115,6 +148,13 @@ fn main() -> ExitCode {
             }
             search::run(&args[1])
         }
+        Some("members") => match parse_members_args(&args[1..]) {
+            Ok((ty, grep)) => lsp::run_members(&ty, grep.as_deref()),
+            Err(msg) => {
+                eprintln!("{msg}");
+                ExitCode::from(2)
+            }
+        },
         Some("fmt") => {
             if args.len() != 2 {
                 eprintln!("Uso: anvil-zig fmt <arquivo.zig>");

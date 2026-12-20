@@ -167,7 +167,7 @@ fn sessao_completa_initialize_list_e_calls() {
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["zig_doctor", "zig_build", "zig_test", "zig_fmt", "zig_run", "zig_search", "zig_langref", "zig_cards", "zig_notes", "zig_hover"]
+        vec!["zig_doctor", "zig_build", "zig_test", "zig_fmt", "zig_run", "zig_search", "zig_members", "zig_langref", "zig_cards", "zig_notes", "zig_hover"]
     );
 
     // zig_doctor
@@ -227,19 +227,20 @@ fn sem_toolchain_calls_reportam_erro_mas_servidor_continua() {
         call_msg(2, "zig_doctor", json!({})),
         call_msg(3, "zig_build", json!({"file": "x.zig"})),
         call_msg(4, "zig_search", json!({"name": "ArrayList"})),
-        call_msg(5, "zig_langref", json!({"term": "comptime"})),
-        call_msg(6, "zig_hover", json!({"file": "x.zig", "line": 0, "column": 0})),
-        json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}),
+        call_msg(5, "zig_members", json!({"type": "std.process.Init"})),
+        call_msg(6, "zig_langref", json!({"term": "comptime"})),
+        call_msg(7, "zig_hover", json!({"file": "x.zig", "line": 0, "column": 0})),
+        json!({"jsonrpc": "2.0", "id": 8, "method": "ping"}),
     ];
     let responses = mcp_session(&messages, &home);
-    assert_eq!(responses.len(), 7);
+    assert_eq!(responses.len(), 8);
     assert!(responses[0]["result"]["serverInfo"].is_object());
-    for resp in &responses[1..6] {
+    for resp in &responses[1..7] {
         assert_eq!(resp["result"]["isError"], true, "resposta: {resp}");
         assert!(tool_text(resp).contains("Toolchain não encontrada"), "resposta: {resp}");
     }
     // O servidor não morre com a falha: continua respondendo.
-    assert_eq!(responses[6]["result"], json!({}));
+    assert_eq!(responses[7]["result"], json!({}));
 }
 
 #[test]
@@ -704,9 +705,12 @@ fn initialize_traz_instructions_com_guia_curto() {
         .unwrap_or_else(|| panic!("instructions ausente: {}", responses[0]));
     let len = instructions.chars().count();
     assert!(len <= 2500, "instructions com {len} caracteres");
+    assert!(instructions.contains("zig_members"));
     assert!(instructions.contains("zig_build"));
     assert!(instructions.contains("zig_cards"));
     assert!(instructions.contains("Writergate"));
+    assert!(instructions.contains("init.minimal.args"));
+    assert!(instructions.contains("init.environ_map"));
 }
 
 #[test]
@@ -1016,4 +1020,128 @@ fn mcp_timeout_ms_fora_da_faixa_vira_32602() {
     assert_eq!(responses.len(), 3);
     assert_eq!(responses[1]["error"]["code"], -32602);
     assert_eq!(responses[2]["error"]["code"], -32602);
+}
+
+// ---------------------------------------------------------------------------
+// zig_members (ZLS) e zig_search com nome qualificado
+// ---------------------------------------------------------------------------
+
+fn zls_available() -> bool {
+    toolchain_available() && toolchain_home().join("zls-0.17.1/zls").is_file()
+}
+
+#[test]
+fn zig_members_consulta_init_dir_arraylist_e_filtro_vazio() {
+    if !zls_available() {
+        return;
+    }
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_members", json!({"type": "std.process.Init"})),
+        call_msg(3, "zig_members", json!({"type": "std.Io.Dir", "filter": "openFile"})),
+        call_msg(4, "zig_members", json!({"type": "std.ArrayList(u8)"})),
+        call_msg(5, "zig_members", json!({"type": "std.process.Init", "filter": "naoExisteAnvil"})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 5);
+
+    // std.process.Init: os 6 campos e Minimal.
+    let init = &responses[1];
+    assert_eq!(init["result"]["isError"], false, "resposta: {init}");
+    let text = tool_text(init);
+    assert!(text.starts_with("std.process.Init\n"), "{text}");
+    assert!(text.contains("campos:\n"), "{text}");
+    for campo in ["minimal:", "arena:", "gpa:", "io:", "environ_map:", "preopens:"] {
+        assert!(text.contains(&format!("  {campo}")), "falta {campo} em:\n{text}");
+    }
+    assert!(text.contains("  Minimal: type"), "{text}");
+
+    // std.Io.Dir com filtro "openFile": doc inteira indentada embaixo.
+    let dir = &responses[2];
+    assert_eq!(dir["result"]["isError"], false, "resposta: {dir}");
+    let text = tool_text(dir);
+    assert!(text.contains("  fn openFile(dir: Dir"), "{text}");
+    assert!(text.contains("    Opens a file"), "{text}");
+    assert!(text.contains("    To create a new file"), "{text}");
+
+    // std.ArrayList(u8): items e append (uma vez só).
+    let list = &responses[3];
+    assert_eq!(list["result"]["isError"], false, "resposta: {list}");
+    let text = tool_text(list);
+    assert!(text.contains("  items: []u8"), "{text}");
+    assert!(text.contains("  fn append("), "{text}");
+    assert_eq!(text.lines().filter(|l| l.starts_with("  fn append(")).count(), 1, "{text}");
+
+    // Filtro sem resultado não é erro e informa o total de membros.
+    let empty = &responses[4];
+    assert_eq!(empty["result"]["isError"], false, "resposta: {empty}");
+    let text = tool_text(empty);
+    assert!(text.contains("Nenhum membro encontrado com 'naoExisteAnvil'"), "{text}");
+    assert!(text.contains("7 membros"), "{text}");
+}
+
+#[test]
+fn zig_members_tipo_inexistente_e_tipo_sem_std_viram_is_error() {
+    if !zls_available() {
+        return;
+    }
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_members", json!({"type": "std.process.Initt"})),
+        call_msg(3, "zig_members", json!({"type": "std.fs.Dir"})),
+        call_msg(4, "zig_members", json!({"type": "process.Init"})),
+        call_msg(5, "zig_members", json!({"type": "Init"})),
+        call_msg(6, "zig_members", json!({"type": "std.process.Init;"})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 6);
+
+    let initt = &responses[1];
+    assert_eq!(initt["result"]["isError"], true, "resposta: {initt}");
+    let text = tool_text(initt);
+    assert!(text.contains("std.process existe, mas não tem 'Initt'"), "{text}");
+    assert!(text.contains("Init"), "{text}");
+
+    let fs_dir = &responses[2];
+    assert_eq!(fs_dir["result"]["isError"], true, "resposta: {fs_dir}");
+    let text = tool_text(fs_dir);
+    assert!(text.contains("std.fs existe, mas não tem 'Dir'"), "{text}");
+    assert!(text.contains("Ficha de migração (fs-cwd)"), "{text}");
+
+    let sem_std = &responses[3];
+    assert_eq!(sem_std["result"]["isError"], true, "resposta: {sem_std}");
+    assert!(tool_text(sem_std).contains("std.process.Init"), "resposta: {sem_std}");
+
+    let so_init = &responses[4];
+    assert_eq!(so_init["result"]["isError"], true, "resposta: {so_init}");
+    assert!(tool_text(so_init).contains("std"), "resposta: {so_init}");
+
+    let com_pv = &responses[5];
+    assert_eq!(com_pv["result"]["isError"], true, "resposta: {com_pv}");
+}
+
+#[test]
+fn zig_search_qualificado_devolve_is_error_com_chamada_zig_members() {
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_search", json!({"name": "std.Io.Dir.openFile"})),
+        call_msg(3, "zig_search", json!({"name": "std.process.Init"})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 3);
+
+    let r1 = &responses[1];
+    assert!(r1.get("error").is_none(), "não deve ser erro de protocolo: {r1}");
+    assert_eq!(r1["result"]["isError"], true, "resposta: {r1}");
+    let t1 = tool_text(r1);
+    assert!(t1.contains("zig_members"), "{t1}");
+    assert!(t1.contains("type=\"std.Io.Dir\""), "{t1}");
+    assert!(t1.contains("filter=\"openFile\""), "{t1}");
+
+    let r2 = &responses[2];
+    assert!(r2.get("error").is_none(), "não deve ser erro de protocolo: {r2}");
+    assert_eq!(r2["result"]["isError"], true, "resposta: {r2}");
+    let t2 = tool_text(r2);
+    assert!(t2.contains("zig_members"), "{t2}");
+    assert!(t2.contains("type=\"std.process.Init\""), "{t2}");
 }

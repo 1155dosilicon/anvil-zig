@@ -162,14 +162,59 @@ fn join_detail(lines: &[&str], extra: &str) -> Option<String> {
     clean_detail(&parts.join("\n"))
 }
 
+/// Pasta pai de um caminho, descartando raiz `/` ou vazio.
+fn parent_root(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(0) | None => "",
+        Some(i) => &trimmed[..i],
+    }
+}
+
 /// Contexto e operações comuns aos dois modos (arquivo solto e projeto).
 struct TestCtx<'a> {
     fallback: &'a str,
     source: &'a str,
     tc_root: &'a str,
+    proj_root: &'a str,
 }
 
 impl TestCtx<'_> {
+    /// Se a raiz da toolchain ou a pasta do projeto aparece no meio de uma
+    /// linha de frame (texto impresso sem quebra colado no primeiro frame),
+    /// separa `(texto antes, frame a partir da raiz)`.
+    fn split_glued_frame<'a>(&self, line: &'a str) -> Option<(&'a str, &'a str)> {
+        let trimmed = line.trim();
+        let idx = trimmed.find(": 0x")?;
+        if !trimmed[idx..].contains(" in ") {
+            return None;
+        }
+        let (file, _, _) = split_location(&trimmed[..idx])?;
+        let roots = [self.tc_root, self.proj_root];
+        for r in roots {
+            let r = r.trim_end_matches('/');
+            if !r.is_empty() && file.starts_with(r) && file.as_bytes().get(r.len()) == Some(&b'/') {
+                return None;
+            }
+        }
+        let mut best: Option<usize> = None;
+        for r in roots {
+            let r = r.trim_end_matches('/');
+            if r.is_empty() {
+                continue;
+            }
+            let needle = format!("{r}/");
+            if let Some(pos) = file.rfind(&needle) {
+                if pos > 0 {
+                    best = Some(best.map_or(pos, |b| b.max(pos)));
+                }
+            }
+        }
+        let pos = best?;
+        let lead = line.len() - line.trim_start().len();
+        Some((&line[..lead + pos], &trimmed[pos..]))
+    }
+
     /// Monta diagnóstico com o primeiro frame fora da toolchain; sem ele, tenta
     /// `test "<rótulo>"` no fonte (modo solto), primeiro frame ou `fallback:1:1`.
     fn diag_from_parts(
@@ -194,6 +239,14 @@ impl TestCtx<'_> {
     /// texto antes do primeiro frame vira `detail`, frames definem a posição.
     fn diag_from_lines(&self, name: &str, msg: String, lines: &[&str], extra: &str) -> Diagnostic {
         let ff = lines.iter().position(|l| is_frame_line(l)).unwrap_or(lines.len());
+        if let Some((before, frame)) = lines.get(ff).and_then(|l| self.split_glued_frame(l)) {
+            let mut pre = lines[..ff].to_vec();
+            pre.push(before);
+            let mut frames = Vec::with_capacity(lines.len() - ff);
+            frames.push(frame);
+            frames.extend_from_slice(&lines[ff + 1..]);
+            return self.diag_from_parts(name, msg, join_detail(&pre, extra), &frames);
+        }
         self.diag_from_parts(name, msg, join_detail(&lines[..ff], extra), &lines[ff..])
     }
 
@@ -333,7 +386,12 @@ pub fn parse_test_failures(
     source_text: &str,
     toolchain_root: &str,
 ) -> Vec<Diagnostic> {
-    let ctx = TestCtx { fallback: source_file, source: source_text, tc_root: toolchain_root };
+    let ctx = TestCtx {
+        fallback: source_file,
+        source: source_text,
+        tc_root: toolchain_root,
+        proj_root: parent_root(source_file),
+    };
     let mut blocks: Vec<(usize, usize, &str, Vec<&str>)> = Vec::new();
     let mut expected: Option<(usize, usize)> = None;
     let (mut in_footer, mut saw_summary) = (false, false);
@@ -435,7 +493,12 @@ pub fn parse_build_test_failures(
     fallback_file: &str,
     toolchain_root: &str,
 ) -> Vec<Diagnostic> {
-    let ctx = TestCtx { fallback: fallback_file, source: "", tc_root: toolchain_root };
+    let ctx = TestCtx {
+        fallback: fallback_file,
+        source: "",
+        tc_root: toolchain_root,
+        proj_root: parent_root(fallback_file),
+    };
     let mut blocks: Vec<(&str, BuildBlockKind, Vec<&str>)> = Vec::new();
     let mut active = false;
     for line in stderr.lines() {
@@ -1177,5 +1240,44 @@ FAIL (TestExpectedEqual)
             diags[0].detail.as_deref(),
             Some("expected 1, found 2\n99/99 outro...FAIL (Falso4)")
         );
+    }
+
+    #[test]
+    fn projeto_texto_colado_no_frame_da_toolchain_vira_detail_e_localiza_usuario() {
+        let tc = "/home/eli/ia/anvil-zig/toolchain";
+        let stderr = "\
+error: 'main.test.sem quebra' failed:
+       a...b/home/eli/ia/anvil-zig/toolchain/zig-0.17.1/lib/std/testing.zig:584:14: 0x12514d9 in expect (std.zig)
+           if (!ok) return error.TestUnexpectedResult;
+                    ^
+       /proj/src/main.zig:7:5: 0x1251500 in test.sem quebra (main.zig)
+           try std.testing.expect(false);
+           ^
+failed command: /tmp/test
+";
+        let diags = parse_build_test_failures(stderr, "/proj/build.zig", tc);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].file, "/proj/src/main.zig");
+        assert_eq!(diags[0].line, 7);
+        assert_eq!(diags[0].column, 5);
+        assert_eq!(diags[0].detail.as_deref(), Some("a...b"));
+    }
+
+    #[test]
+    fn projeto_texto_colado_no_frame_do_projeto_vira_detail_e_mantem_frame() {
+        let stderr = "\
+error: 'main.test.erro direto' failed:
+       linha anterior
+       a...b/proj/src/main.zig:9:12: 0x1251555 in test.erro direto (main.zig)
+           return error.Explodiu;
+                  ^
+failed command: /tmp/test
+";
+        let diags = parse_build_test_failures(stderr, "/proj/build.zig", TC_ROOT);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].file, "/proj/src/main.zig");
+        assert_eq!(diags[0].line, 9);
+        assert_eq!(diags[0].column, 12);
+        assert_eq!(diags[0].detail.as_deref(), Some("linha anterior\na...b"));
     }
 }
