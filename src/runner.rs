@@ -205,6 +205,30 @@ pub struct RunOutcome {
     pub diagnostics_parsed: bool,
     pub timed_out: bool,
     pub output_limit: bool,
+    /// Ressalva de um sucesso (ver [`NOTHING_COMPILED`]).
+    pub warning: Option<&'static str>,
+}
+
+/// Ressalva do `build` de projeto que deu certo sem compilar nada.
+pub const NOTHING_COMPILED: &str = "nada foi compilado: o passo padrão do build.zig não inclui \
+    nenhum executável, biblioteca ou objeto, então o código não foi verificado. Rode os testes \
+    (test / zig_test) ou inclua o artefato no passo padrão (b.installArtifact).";
+
+/// Separa o resumo do `zig build --summary all` do resto da saída e diz se
+/// algum passo compilou código (`compile exe ...`, mesmo vindo do cache). Sem
+/// resumo não dá para saber: vale como compilado.
+fn split_build_summary(stderr: &str) -> (&str, bool) {
+    const HEADER: &str = "Build Summary:";
+    let start = match stderr.rfind(&format!("\n{HEADER}")) {
+        Some(i) => i + 1,
+        None if stderr.starts_with(HEADER) => 0,
+        None => return (stderr, true),
+    };
+    let (rest, summary) = stderr.split_at(start);
+    let compiled = summary
+        .lines()
+        .any(|l| l.trim_start_matches(|c: char| !c.is_alphanumeric()).starts_with("compile "));
+    (rest, compiled)
 }
 
 /// Resultado do `zig fmt` sobre um arquivo (formatação no lugar).
@@ -786,6 +810,7 @@ fn outcome_from_output(
             diagnostics_parsed: true,
             timed_out: true,
             output_limit: false,
+            warning: None,
         };
     }
     if zr.output_limit {
@@ -804,17 +829,25 @@ fn outcome_from_output(
             diagnostics_parsed: true,
             timed_out: false,
             output_limit: true,
+            warning: None,
         };
     }
     if zr.status.map(|s| s.success()).unwrap_or(false) {
+        let (mut stderr, mut warning) = (zr.stderr, None);
+        if mode == Mode::Build && project.is_some() {
+            let (rest, compiled) = split_build_summary(&stderr);
+            warning = (!compiled).then_some(NOTHING_COMPILED);
+            stderr = rest.to_string();
+        }
         return RunOutcome {
             success: true,
             diagnostics: Vec::new(),
-            stderr: zr.stderr,
+            stderr,
             project,
             diagnostics_parsed: true,
             timed_out: false,
             output_limit: false,
+            warning,
         };
     }
 
@@ -894,6 +927,7 @@ fn outcome_from_output(
         diagnostics_parsed,
         timed_out: false,
         output_limit: false,
+        warning: None,
     }
 }
 
@@ -955,6 +989,10 @@ fn execute_inner(
                 let ms = per_test_timeout_ms(timeout.as_millis() as u64);
                 cmd.arg("--test-timeout").arg(format!("{ms}ms"));
             }
+            if mode == Mode::Build {
+                // Lista os passos: mostra se algo foi mesmo compilado.
+                cmd.args(["--summary", "all"]);
+            }
             cmd.args(["--color", "off"])
                 .arg("--prefix")
                 .arg(work.join("out"))
@@ -971,8 +1009,9 @@ fn execute_inner(
     let zr = run_zig_captured(&mut cmd, work, timeout)?;
     let outcome = outcome_from_output(zr, mode, tc, &base, &fallback, project, timeout, ready);
     // Compilação com sucesso: marca o cache global como pronto para este
-    // modo/versão, para as próximas usarem o limite padrão menor.
-    if outcome.success {
+    // modo/versão, para as próximas usarem o limite padrão menor. Se nada foi
+    // compilado, o cache continua como estava.
+    if outcome.success && outcome.warning.is_none() {
         cache::mark_ready(&global, &version, kind);
     }
     Ok(outcome)
@@ -1309,11 +1348,18 @@ pub fn run(mode: Mode, arg: &str, opts: Options) -> ExitCode {
         // stdout fica reservado ao JSON.
         eprint!("{}", outcome.stderr);
         if let Some(proj) = &outcome.project {
-            print_json(&serde_json::json!({ "project": proj, "diagnostics": [] }));
+            let mut payload = serde_json::json!({ "project": proj, "diagnostics": [] });
+            if let Some(warning) = outcome.warning {
+                payload["warning"] = warning.into();
+            }
+            print_json(&payload);
         } else {
             println!("[]");
         }
-        eprintln!("{}", mode.success_message());
+        match outcome.warning {
+            Some(warning) => eprintln!("Aviso: {warning}"),
+            None => eprintln!("{}", mode.success_message()),
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -1559,6 +1605,20 @@ mod tests {
         assert_eq!(out.diagnostics.len(), 1);
         assert_eq!(out.diagnostics[0].file, "/proj/t.zig");
         assert!(out.diagnostics[0].message.contains("zig saiu com"));
+    }
+
+    #[test]
+    fn resumo_do_build_diz_se_algo_foi_compilado() {
+        let vazio = "Build Summary: 1/1 steps succeeded\ninstall success\n\n";
+        assert_eq!(split_build_summary(vazio), ("", false));
+        let copia = "oi\nBuild Summary: 2/2 steps succeeded\ninstall success\n\
+            +- install generated to compile a.txt success\n";
+        assert_eq!(split_build_summary(copia), ("oi\n", false));
+        let cache = "Build Summary: 3/3 steps succeeded\ninstall success\n\
+            +- install x cached\n   +- compile exe x debug native cached 7ms\n";
+        assert_eq!(split_build_summary(cache), ("", true));
+        // Sem resumo não há como saber: não avisa.
+        assert_eq!(split_build_summary("qualquer coisa\n"), ("qualquer coisa\n", true));
     }
 
     #[test]

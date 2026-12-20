@@ -800,3 +800,43 @@ fn teste_travado_em_projeto_e_nomeado() {
     assert_project_clean(&dir);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Passo padrão vazio: o Zig sai com 0 sem olhar o código. O `build` avisa, e
+/// o `test` mostra o erro.
+#[test]
+fn build_de_projeto_que_nao_compila_nada_avisa() {
+    if !toolchain_available() {
+        return;
+    }
+    let dir = make_project("so-teste", "usingnamespace A;\n");
+    let build_zig = r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const m = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = b.graph.host });
+    b.step("test", "t").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
+}
+"#;
+    fs::write(dir.join("build.zig"), build_zig).unwrap();
+    let alvo = dir.to_str().unwrap();
+    let out = run_bin(&["build", alvo], &toolchain_home());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let aviso = stdout_json(&out)["warning"].as_str().expect("sem warning").to_string();
+    assert!(aviso.starts_with("nada foi compilado"), "{aviso}");
+    assert!(stderr.contains("Aviso: nada foi compilado"), "{stderr}");
+    assert!(!stderr.contains("Compilação concluída") && !stderr.contains("Build Summary"), "{stderr}");
+
+    let out = run_bin(&["test", alvo], &toolchain_home());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!stdout_json(&out)["diagnostics"].as_array().unwrap().is_empty());
+    assert_project_clean(&dir);
+    let _ = fs::remove_dir_all(&dir);
+
+    // Com executável no passo padrão, nada de aviso nem de resumo do Zig.
+    let dir = make_project("com-exe", "pub fn main() void {}\n");
+    let out = run_bin(&["build", dir.to_str().unwrap()], &toolchain_home());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(stdout_json(&out).get("warning").is_none());
+    assert!(stderr.contains("Compilação concluída") && !stderr.contains("Build Summary"), "{stderr}");
+    let _ = fs::remove_dir_all(&dir);
+}

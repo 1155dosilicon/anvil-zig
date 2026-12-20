@@ -79,7 +79,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "zig_build",
-            "description": "Compila um arquivo .zig ou projeto (pasta/build.zig) e devolve diagnósticos JSON. Em projeto usa zig build e o JSON é um objeto {\"project\": pasta absoluta, \"diagnostics\": [...]} (vazio no sucesso); em arquivo solto é um array. Quando a falha casa uma API que mudou no Zig 0.17.1, acrescenta \"cards\" com fichas 'antes -> agora'. 'single' força arquivo solto; timeout_ms limita a compilação (padrão adaptativo: 120000 com cache pronto, 600000 na primeira vez).",
+            "description": "Compila um arquivo .zig ou projeto (pasta/build.zig) e devolve diagnósticos JSON. Em projeto usa zig build e o JSON é um objeto {\"project\": pasta absoluta, \"diagnostics\": [...]} (vazio no sucesso; \"warning\" avisa quando o passo padrão não compila nada e o código não foi verificado); em arquivo solto é um array. Quando a falha casa uma API que mudou no Zig 0.17.1, acrescenta \"cards\" com fichas 'antes -> agora'. 'single' força arquivo solto; timeout_ms limita a compilação (padrão adaptativo: 120000 com cache pronto, 600000 na primeira vez).",
             "inputSchema": build_test_schema
         },
         {
@@ -523,6 +523,9 @@ fn attach_compile_outcome(payload: &mut Value, outcome: &runner::RunOutcome) {
     payload["diagnostics"] = json!(outcome.diagnostics);
     if let Some(proj) = &outcome.project {
         payload["project"] = json!(proj);
+    }
+    if let Some(warning) = outcome.warning {
+        payload["warning"] = json!(warning);
     }
     if !outcome.success {
         let matched = cards::matching_cards(&outcome.diagnostics);

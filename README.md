@@ -138,6 +138,9 @@ artefato é deixado ao lado dos fontes.
   stdout + stderr da compilação/teste passarem de 16 MiB em disco, a árvore
   também é encerrada com diagnóstico de limite de saída. O progresso do Zig vai
   para stderr.
+- `build` em projeto cujo passo padrão não compila nada (comum em biblioteca
+  que só tem o passo `test`) sai com 0, como o Zig, mas traz `"warning"` no
+  objeto: o código não foi verificado; use `test`.
 - `run`: compila (reaproveitando o mesmo fluxo de projeto/escolha de executável
   do `zig_run`) e executa o programa no terminal herdando stdin, stdout e
   stderr, sem limite de tempo nem de saída. Argumentos do programa vão após
