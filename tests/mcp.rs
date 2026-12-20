@@ -167,7 +167,7 @@ fn sessao_completa_initialize_list_e_calls() {
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["zig_doctor", "zig_build", "zig_test", "zig_fmt", "zig_run", "zig_search", "zig_members", "zig_langref", "zig_cards", "zig_notes", "zig_hover"]
+        vec!["zig_doctor", "zig_build", "zig_test", "zig_fmt", "zig_run", "zig_search", "zig_members", "zig_scan", "zig_langref", "zig_cards", "zig_notes", "zig_hover"]
     );
 
     // zig_doctor
@@ -705,6 +705,7 @@ fn initialize_traz_instructions_com_guia_curto() {
         .unwrap_or_else(|| panic!("instructions ausente: {}", responses[0]));
     let len = instructions.chars().count();
     assert!(len <= 2500, "instructions com {len} caracteres");
+    assert!(instructions.contains("zig_scan"));
     assert!(instructions.contains("zig_members"));
     assert!(instructions.contains("zig_build"));
     assert!(instructions.contains("zig_cards"));
@@ -1144,4 +1145,80 @@ fn zig_search_qualificado_devolve_is_error_com_chamada_zig_members() {
     let t2 = tool_text(r2);
     assert!(t2.contains("zig_members"), "{t2}");
     assert!(t2.contains("type=\"std.process.Init\""), "{t2}");
+}
+
+#[test]
+fn zig_scan_mcp_de_ponta_a_ponta_e_members_de_funcao() {
+    if !zls_available() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("anvil-mcp-scan-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    let limpo = dir.join("ok.zig");
+    fs::write(&limpo, "const std = @import(\"std\");\npub fn main() void { _ = std.Io.Dir.cwd(); }\n").unwrap();
+    fs::write(dir.join("sub/antigo.zig"), concat!(
+        "const std = @import(\"std\");\n",
+        "// std.fs.cwd() @Type\n",
+        "const msg = \"@cImport void{}\";\n",
+        "const mem = std.mem;\n",
+        "fn redef(mem: u8) void { _ = mem.split; }\n",
+        "pub fn main() !void {\n",
+        "    _ = msg;\n",
+        "    _ = std.Thread.Condition;\n",
+        "    _ = std.io.getStdIn();\n",
+        "    const a = [_]u8{1} ** 3;\n",
+        "    _ = a;\n",
+        "}\n",
+    )).unwrap();
+
+    let messages = vec![
+        initialize_msg(),
+        call_msg(2, "zig_scan", json!({"file": dir.to_str().unwrap()})),
+        call_msg(3, "zig_scan", json!({"file": limpo.to_str().unwrap()})),
+        call_msg(4, "zig_scan", json!({"file": "/nao-existe-anvil-mcp-scan"})),
+        call_msg(5, "zig_scan", json!({})),
+        call_msg(6, "zig_members", json!({"type": "std.Io.Dir.openFile"})),
+    ];
+    let responses = mcp_session(&messages, &toolchain_home());
+    assert_eq!(responses.len(), 6);
+
+    // Pasta com achados: NÃO é isError no MCP.
+    let r_dir = &responses[1];
+    assert_eq!(r_dir["result"]["isError"], false, "resposta: {r_dir}");
+    let text = tool_text(r_dir);
+    assert_eq!(text.lines().count(), 1, "JSON deveria ser compacto: {text}");
+    let payload: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(payload["files"], 2);
+    assert_eq!(payload["truncated"], false);
+    let findings = payload["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 3, "payload: {payload}");
+    let ids: Vec<&str> = payload["cards"].as_array().unwrap()
+        .iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["thread-condition", "stdin-read", "array-mult"]);
+
+    // Arquivo limpo: sem achados, isError false.
+    let r_ok = &responses[2];
+    assert_eq!(r_ok["result"]["isError"], false, "resposta: {r_ok}");
+    let ok_payload: Value = serde_json::from_str(tool_text(r_ok)).unwrap();
+    assert_eq!(ok_payload["files"], 1);
+    assert_eq!(ok_payload["findings"], json!([]));
+
+    // Arquivo inexistente: isError true.
+    let r_missing = &responses[3];
+    assert_eq!(r_missing["result"]["isError"], true, "resposta: {r_missing}");
+    assert!(tool_text(r_missing).contains("não encontrado"));
+
+    // Parâmetro faltando: erro JSON-RPC -32602.
+    assert_eq!(responses[4]["error"]["code"], -32602);
+
+    // members em função comum (Parte C.1): sem dica "(u8)", mostra assinatura.
+    let r_fn = &responses[5];
+    assert_eq!(r_fn["result"]["isError"], true, "resposta: {r_fn}");
+    let t_fn = tool_text(r_fn);
+    assert!(t_fn.contains("é uma função"), "{t_fn}");
+    assert!(t_fn.contains("fn openFile("), "{t_fn}");
+    assert!(!t_fn.contains("(u8)"), "{t_fn}");
+
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -29,6 +29,30 @@ pub enum Kind {
     Build,
 }
 
+/// Padrão simbólico da Camada 2 do `scan` (comparado token a token, nunca
+/// por subcadeia de texto). Não aparece no JSON público.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pattern {
+    /// Sequência exata de tokens (ex.: `&["@cImport"]`, `&["errdefer", "|"]`).
+    Seq(&'static [&'static str]),
+    /// `**` entre valores (não ponteiro `**T`).
+    ArrayMult,
+    /// `void{}` como expressão (não retorno `fn ...() void {}`).
+    VoidLiteral,
+    /// Palavra-chave removida (`async`, `await`, `usingnamespace`).
+    Keyword(&'static str),
+    /// `@typeInfo(...).Tag` com tag maiúscula antiga de `std.lang.Type`.
+    TypeInfoOldTag,
+    /// Chamada `.nome()` sem argumentos (ignorada se o arquivo define `fn nome`).
+    EmptyMethod(&'static str),
+    /// Só em arquivo com `fn build(X: *std.Build`: acesso `X.<campo>`.
+    BuildParamField(&'static str),
+    /// Só em arquivo com `fn build(X: *std.Build`: chamada `.nome(` (ignorada se o arquivo define `fn nome`).
+    BuildMethod(&'static str),
+    /// Só em arquivo com `fn build(X: *std.Build`: acesso `.<campo>`.
+    BuildField(&'static str),
+}
+
 /// Uma ficha de migração: o que falha, o que funciona, por quê e de onde.
 #[derive(Debug, Clone, Serialize)]
 pub struct Card {
@@ -45,6 +69,10 @@ pub struct Card {
     /// Não aparecem no JSON público.
     #[serde(skip)]
     pub triggers: &'static [&'static str],
+    /// Padrões simbólicos para a varredura estática (Camada 2).
+    /// Não aparecem no JSON público.
+    #[serde(skip)]
+    pub patterns: &'static [Pattern],
     /// Forma de verificação (não aparece no JSON público).
     #[serde(skip)]
     pub kind: Kind,
@@ -64,12 +92,13 @@ const BASE: Card = Card {
     explanation: "",
     source: "",
     triggers: &[],
+    patterns: &[],
     kind: Kind::Exe,
     extra_before: &[],
     extra_after: &[],
 };
 
-/// Fichas das APIs migradas no Zig 0.17.1 (38 no total).
+/// Fichas das APIs migradas no Zig 0.17.1 (62 no total).
 pub const CARDS: &[Card] = &[
     Card {
         id: "fs-cwd",
@@ -119,6 +148,7 @@ std.process.Args.Iterator (sem alocação manual no Linux).",
         triggers: &[
             "has no member named 'argsAlloc'",
             "has no member named 'argsFree'",
+            "struct 'process' has no member named 'args'",
         ],
         ..BASE
     },
@@ -165,7 +195,10 @@ pub fn main(init: std.process.Init) !void {
 Io — std.Io.sleep(io, duração, relógio), com duração em std.Io.Duration \
 (.fromMilliseconds) e relógio .awake (monotônico) ou .real.",
         source: "notas oficiais 0.16.0 (I/O as an Interface); lib/std/Io.zig",
-        triggers: &["struct 'Thread' has no member named 'sleep'"],
+        triggers: &[
+            "struct 'Thread' has no member named 'sleep'",
+            "struct 'time' has no member named 'sleep'",
+        ],
         ..BASE
     },
     Card {
@@ -233,6 +266,7 @@ pub fn main(init: std.process.Init) !void {
         explanation: "A sintaxe de multiplicação de arrays (a ** b) foi removida em favor de @splat; para repetir um elemento, use @splat ou liste os elementos explicitamente.",
         source: "notas oficiais 0.17.0 (Array Multiplication Syntax Removed)",
         triggers: &["binary operator '*' has whitespace on one side, but not the other"],
+        patterns: &[Pattern::ArrayMult],
         ..BASE
     },
     Card {
@@ -339,7 +373,10 @@ pub fn main(init: std.process.Init) !void {
 "#,
         explanation: "std.process.Child.init/spawn/wait sem io saíram: use std.process.spawn(io, .{ .argv = ... }) e child.wait(io)/kill(io).",
         source: "notas oficiais 0.16.0; lib/std/process.zig",
-        triggers: &["struct 'process.Child' has no member named 'init'"],
+        triggers: &[
+            "struct 'process.Child' has no member named 'init'",
+            "has no member named 'ChildProcess'",
+        ],
         ..BASE
     },
     Card {
@@ -536,7 +573,10 @@ pub fn main(init: std.process.Init) !void {
 "#,
         explanation: "std.json.stringifyAlloc foi removido (Writergate): use std.json.Stringify.valueAlloc(gpa, valor, opções) ou std.json.fmt com {f} para imprimir.",
         source: "notas oficiais 0.15.1 (Writergate); lib/std/json/Stringify.zig",
-        triggers: &["has no member named 'stringifyAlloc'"],
+        triggers: &[
+            "has no member named 'stringifyAlloc'",
+            "struct 'json' has no member named 'stringify'",
+        ],
         ..BASE
     },
     Card {
@@ -618,7 +658,11 @@ pub fn main(init: std.process.Init) !void {
 "#,
         explanation: "std.process.getEnvVarOwned saiu: com o main 'juicy' (std.process.Init), o ambiente já vem em init.environ_map — use .get(\"VAR\").",
         source: "notas oficiais 0.16.0 (Juicy Main); lib/std/process.zig",
-        triggers: &["has no member named 'getEnvVarOwned'"],
+        triggers: &[
+            "has no member named 'getEnvVarOwned'",
+            "has no member named 'getenv'",
+            "struct 'process' has no member named 'getEnvMap'",
+        ],
         ..BASE
     },
     Card {
@@ -748,7 +792,11 @@ pub fn main(init: std.process.Init) !void {
 "#,
         explanation: "std.time.timestamp/milliTimestamp viraram std.Io.Timestamp.now(io, .real), com campos .nanoseconds/.seconds.",
         source: "notas oficiais 0.16.0; lib/std/Io.zig",
-        triggers: &["struct 'time' has no member named 'timestamp'", "has no member named 'milliTimestamp'"],
+        triggers: &[
+            "struct 'time' has no member named 'timestamp'",
+            "has no member named 'milliTimestamp'",
+            "has no member named 'nanoTimestamp'",
+        ],
         ..BASE
     },
     Card {
@@ -789,6 +837,7 @@ pub fn main() void {
         explanation: "@Type foi dividido em builtins específicos: @Int, @Struct, @Enum, @Union, @Pointer, @Fn, @Tuple, @EnumLiteral.",
         source: "notas oficiais 0.16.0 (@Type dividido em builtins)",
         triggers: &["invalid builtin function: '@Type'"],
+        patterns: &[Pattern::Seq(&["@Type"])],
         ..BASE
     },
     Card {
@@ -992,6 +1041,699 @@ pub fn build(b: *std.Build) void {
 "#)],
         ..BASE
     },
+    Card {
+        id: "build-addlibrary",
+        before: r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const exe = b.addExecutable(.{ .name = "x", .root_module = b.createModule(.{ .root_source_file = b.path("main.zig"), .target = target, .optimize = optimize }) });
+    b.installArtifact(exe);
+    const l = b.addStaticLibrary(.{ .name = "l", .root_source_file = b.path("main.zig"), .target = target, .optimize = optimize });
+    b.installArtifact(l);
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const exe = b.addExecutable(.{ .name = "x", .root_module = b.createModule(.{ .root_source_file = b.path("main.zig"), .target = target, .optimize = optimize }) });
+    b.installArtifact(exe);
+    const l = b.addLibrary(.{ .name = "l", .linkage = .static, .root_module = b.createModule(.{ .root_source_file = b.path("main.zig"), .target = target, .optimize = optimize }) });
+    b.installArtifact(l);
+}
+"#,
+        explanation: "b.addStaticLibrary e b.addSharedLibrary foram unificados em b.addLibrary(.{ .name, .linkage = .static/.dynamic, .root_module = b.createModule(...) }).",
+        source: "lib/std/Build.zig (addLibrary)",
+        triggers: &[
+            "named 'addStaticLibrary'",
+            "named 'addSharedLibrary'",
+        ],
+        patterns: &[
+            Pattern::BuildMethod("addStaticLibrary"),
+            Pattern::BuildMethod("addSharedLibrary"),
+        ],
+        kind: Kind::Build,
+        extra_before: &[("main.zig", "pub fn main() void {}\n")],
+        extra_after: &[("main.zig", "pub fn main() void {}\n")],
+        ..BASE
+    },
+    Card {
+        id: "async",
+        before: r#"const std = @import("std");
+fn dobro(x: u32) u32 {
+    return x * 2;
+}
+pub fn main() void {
+    var fr = async dobro(4);
+    std.debug.print("{d}\n", .{await fr});
+}
+"#,
+        after: r#"const std = @import("std");
+fn dobro(x: u32) u32 {
+    return x * 2;
+}
+pub fn main(init: std.process.Init) !void {
+    var fut = init.io.async(dobro, .{4});
+    std.debug.print("{d}\n", .{fut.await(init.io)});
+}
+"#,
+        explanation: "As palavras-chave async e await foram removidas da linguagem: use init.io.async(fn, args) e fut.await(init.io) da interface std.Io.",
+        source: "notas oficiais 0.15.1 (async and await keywords removed) e 0.16.0 (Future); lib/std/Io.zig",
+        triggers: &[],
+        patterns: &[Pattern::Keyword("async"), Pattern::Keyword("await")],
+        ..BASE
+    },
+    Card {
+        id: "build-args",
+        before: r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const exe = b.addExecutable(.{ .name = "x", .root_module = b.createModule(.{ .root_source_file = b.path("main.zig"), .target = target, .optimize = optimize }) });
+    b.installArtifact(exe);
+    const r = b.addRunArtifact(exe);
+    if (b.args) |args| r.addArgs(args);
+    b.step("run", "Roda").dependOn(&r.step);
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const exe = b.addExecutable(.{ .name = "x", .root_module = b.createModule(.{ .root_source_file = b.path("main.zig"), .target = target, .optimize = optimize }) });
+    b.installArtifact(exe);
+    const r = b.addRunArtifact(exe);
+    r.addPassthruArgs();
+    b.step("run", "Roda").dependOn(&r.step);
+}
+"#,
+        explanation: "b.args foi removido de std.Build: para repassar argumentos ao passo de execução, chame r.addPassthruArgs() no Build.Step.Run.",
+        source: "notas oficiais 0.17.0 (Run Step: Passthru Args); lib/std/Build/Step/Run.zig",
+        triggers: &["no field named 'args' in struct 'Build'"],
+        patterns: &[Pattern::BuildParamField("args")],
+        kind: Kind::Build,
+        extra_before: &[("main.zig", "pub fn main() void {}\n")],
+        extra_after: &[("main.zig", "pub fn main() void {}\n")],
+        ..BASE
+    },
+    Card {
+        id: "bitset",
+        before: r#"const std = @import("std");
+const E = enum { a, b };
+pub fn main() !void {
+    var b = std.StaticBitSet(8).initEmpty();
+    b.set(1);
+    var s = std.EnumSet(E).initEmpty();
+    s.insert(.a);
+    std.debug.print("{d} {d}\n", .{ b.count(), s.count() });
+}
+"#,
+        after: r#"const std = @import("std");
+const E = enum { a, b };
+pub fn main() !void {
+    var b: std.StaticBitSet(8) = .empty;
+    b.set(1);
+    var s: std.EnumSet(E) = .empty;
+    s.insert(.a);
+    std.debug.print("{d} {d}\n", .{ b.count(), s.count() });
+}
+"#,
+        explanation: "initEmpty() e initFull() foram removidos de StaticBitSet/bit_set e EnumSet: inicialize com os literais de declaração .empty e .full.",
+        source: "notas oficiais 0.16.0 e 0.17.0 (Deprecations); lib/std/bit_set.zig; lib/std/enums.zig",
+        triggers: &[
+            "has no member named 'initEmpty'",
+            "has no member named 'initFull'",
+        ],
+        patterns: &[
+            Pattern::EmptyMethod("initEmpty"),
+            Pattern::EmptyMethod("initFull"),
+        ],
+        ..BASE
+    },
+    Card {
+        id: "cast",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    const x: u64 = 5;
+    const y = @intCast(u8, x);
+    std.debug.print("{d}\n", .{y});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() !void {
+    const x: u64 = 5;
+    const y: u8 = @intCast(x);
+    const z = @as(u16, @intCast(x));
+    std.debug.print("{d} {d}\n", .{ y, z });
+}
+"#,
+        explanation: "Builtins de conversão como @intCast/@floatCast/@ptrCast recebem só o valor (1 argumento): o tipo de destino vem da anotação da variável ou de @as(T, @intCast(x)).",
+        source: "lib/std/zig/BuiltinFn.zig (@intCast com 1 parâmetro)",
+        triggers: &["expected 1 argument, found 2"],
+        ..BASE
+    },
+    Card {
+        id: "cimport",
+        before: r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const exe = b.addExecutable(.{ .name = "x", .root_module = b.createModule(.{ .root_source_file = b.path("main.zig"), .target = target, .optimize = optimize }) });
+    b.installArtifact(exe);
+    exe.root_module.link_libc = true;
+    exe.root_module.addIncludePath(b.path("."));
+    exe.root_module.addCSourceFile(.{ .file = b.path("a.c") });
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const exe = b.addExecutable(.{ .name = "x", .root_module = b.createModule(.{ .root_source_file = b.path("main.zig"), .target = target, .optimize = optimize }) });
+    b.installArtifact(exe);
+    const t = b.addTranslateC(.{ .root_source_file = b.path("a.h"), .target = target, .optimize = optimize });
+    exe.root_module.addImport("c", t.createModule());
+    exe.root_module.addCSourceFile(.{ .file = b.path("a.c") });
+    exe.root_module.link_libc = true;
+}
+"#,
+        explanation: "@cImport/@cInclude foram removidos: traduza cabeçalhos C no build.zig com b.addTranslateC(.{ .root_source_file, .target, .optimize }), exponha com exe.root_module.addImport(\"c\", t.createModule()) e importe via @import(\"c\").",
+        source: "notas oficiais 0.16.0 (@cImport Moving to Build System) e 0.17.0 (C Translation Moving to External Package); lib/std/Build/Step/TranslateC.zig",
+        triggers: &["invalid builtin function: '@cImport'"],
+        patterns: &[Pattern::Seq(&["@cImport"])],
+        kind: Kind::Build,
+        extra_before: &[
+            ("a.c", "int q(void) {\n    return 1;\n}\n"),
+            ("a.h", "int q(void);\n"),
+            ("main.zig", "const c = @cImport(@cInclude(\"a.h\"));\npub fn main() void {\n    _ = c.q();\n}\n"),
+        ],
+        extra_after: &[
+            ("a.c", "int q(void) {\n    return 1;\n}\n"),
+            ("a.h", "int q(void);\n"),
+            ("main.zig", "const c = @import(\"c\");\npub fn main() void {\n    _ = c.q();\n}\n"),
+        ],
+        ..BASE
+    },
+    Card {
+        id: "thread-condition",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    var c: std.Thread.Condition = .{};
+    c.signal();
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    var mu: std.Io.Mutex = .init;
+    var c: std.Io.Condition = .init;
+    try mu.lock(init.io);
+    mu.unlock(init.io);
+    c.signal(init.io);
+}
+"#,
+        explanation: "std.Thread.Condition foi removido: use std.Io.Condition, inicializado com .init, passando init.io para wait/signal/broadcast junto de std.Io.Mutex.",
+        source: "notas oficiais 0.16.0 (Sync Primitives); lib/std/Io.zig",
+        triggers: &["struct 'Thread' has no member named 'Condition'"],
+        ..BASE
+    },
+    Card {
+        id: "build-environ",
+        before: r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const exe = b.addExecutable(.{ .name = "x", .root_module = b.createModule(.{ .root_source_file = b.path("main.zig"), .target = target, .optimize = optimize }) });
+    b.installArtifact(exe);
+    if (b.graph.env_map.get("HOME")) |h| std.log.info("{s}", .{h});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const exe = b.addExecutable(.{ .name = "x", .root_module = b.createModule(.{ .root_source_file = b.path("main.zig"), .target = target, .optimize = optimize }) });
+    b.installArtifact(exe);
+    if (b.graph.environ_map.get("HOME")) |h| std.log.info("{s}", .{h});
+}
+"#,
+        explanation: "b.graph.env_map foi renomeado para b.graph.environ_map em std.Build.Graph.",
+        source: "lib/std/Build.zig (Graph.environ_map)",
+        triggers: &["no field named 'env_map' in struct 'Build.Graph'"],
+        patterns: &[Pattern::BuildField("env_map")],
+        kind: Kind::Build,
+        extra_before: &[("main.zig", "pub fn main() void {}\n")],
+        extra_after: &[("main.zig", "pub fn main() void {}\n")],
+        ..BASE
+    },
+    Card {
+        id: "errdefer",
+        before: r#"const std = @import("std");
+fn f() !void {
+    errdefer |err| std.debug.print("limpando {t}\n", .{err});
+    return error.A;
+}
+pub fn main() void {
+    f() catch {};
+}
+"#,
+        after: r#"const std = @import("std");
+fn f() !void {
+    errdefer std.debug.print("limpando\n", .{});
+    return error.A;
+}
+pub fn main() void {
+    f() catch |err| std.debug.print("{t}\n", .{err});
+}
+"#,
+        explanation: "A captura de erro em errdefer (errdefer |err|) foi removida da linguagem: use errdefer sem captura e trate o erro no catch do chamador.",
+        source: "notas oficiais 0.17.0 (errdefer Capture Removed)",
+        triggers: &["expected block or expression, found '|'"],
+        patterns: &[Pattern::Seq(&["errdefer", "|"])],
+        ..BASE
+    },
+    Card {
+        id: "fmt-nomes",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    const gpa = std.heap.page_allocator;
+    const z = try std.fmt.allocPrintZ(gpa, "a{d}", .{1});
+    defer gpa.free(z);
+    var b: [8]u8 = undefined;
+    const n = std.fmt.formatIntBuf(&b, 10, 10, .lower, .{});
+    std.debug.print("{s} {s} {s}\n", .{ z, b[0..n], std.fmt.fmtSliceHexLower("ab") });
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    const z = try std.fmt.allocPrintSentinel(init.gpa, "a{d}", .{1}, 0);
+    defer init.gpa.free(z);
+    var b: [8]u8 = undefined;
+    const n = std.fmt.printInt(&b, 10, 10, .lower, .{});
+    std.debug.print("{s} {s} {x}\n", .{ z, b[0..n], "ab" });
+}
+"#,
+        explanation: "std.fmt.allocPrintZ virou allocPrintSentinel(..., 0), formatIntBuf virou printInt, e fmtSliceHexLower/Upper foram removidos em favor dos especificadores {x}/{X}.",
+        source: "notas oficiais 0.15.1 (Deletions and Deprecations) e 0.16.0; lib/std/fmt.zig",
+        triggers: &[
+            "has no member named 'allocPrintZ'",
+            "has no member named 'formatIntBuf'",
+            "has no member named 'fmtSliceHexLower'",
+            "has no member named 'fmtSliceHexUpper'",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "format",
+        before: r#"const std = @import("std");
+const P = struct {
+    x: u8,
+    pub fn format(self: P, comptime fmt: []const u8, options: std.fmt.FormatOptions, w: anytype) !void {
+        _ = fmt;
+        _ = options;
+        try w.print("<{d}>", .{self.x});
+    }
+};
+pub fn main() void {
+    std.debug.print("{f}\n", .{P{ .x = 1 }});
+}
+"#,
+        after: r#"const std = @import("std");
+const P = struct {
+    x: u8,
+    pub fn format(self: P, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("<{d}>", .{self.x});
+    }
+};
+pub fn main() void {
+    std.debug.print("{f}\n", .{P{ .x = 1 }});
+}
+"#,
+        explanation: "std.fmt.FormatOptions saiu e a assinatura de format mudou (Writergate): agora é pub fn format(self: T, w: *std.Io.Writer) std.Io.Writer.Error!void, sem fmt nem options, chamada com {f}.",
+        source: "notas oficiais 0.15.1 (Format Methods No Longer Have Format Strings or Options) e 0.16.0; lib/std/fmt.zig",
+        triggers: &["has no member named 'FormatOptions'"],
+        ..BASE
+    },
+    Card {
+        id: "fs-absolute",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    const f = try std.fs.openFileAbsolute("/etc/hosts", .{});
+    defer f.close();
+    var b: [std.fs.max_path_bytes]u8 = undefined;
+    std.debug.print("{s}\n", .{try std.fs.selfExePath(&b)});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    const f = try std.Io.Dir.openFileAbsolute(init.io, "/etc/hosts", .{});
+    defer f.close(init.io);
+    var b: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try std.process.executablePath(init.io, &b);
+    std.debug.print("{s}\n", .{b[0..n]});
+}
+"#,
+        explanation: "std.fs.openFileAbsolute virou std.Io.Dir.openFileAbsolute(io, ...), std.fs.selfExePath virou std.process.executablePath(io, &buf) e max_path_bytes passou para std.Io.Dir.max_path_bytes.",
+        source: "notas oficiais 0.16.0 (File System); lib/std/Io/Dir.zig; lib/std/process.zig",
+        triggers: &[
+            "struct 'fs' has no member named 'openFileAbsolute'",
+            "has no member named 'selfExePath'",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "build-link",
+        before: r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const exe = b.addExecutable(.{ .name = "x", .root_module = b.createModule(.{ .root_source_file = b.path("main.zig"), .target = target, .optimize = optimize }) });
+    b.installArtifact(exe);
+    exe.linkLibC();
+    exe.linkSystemLibrary("m");
+    exe.addIncludePath(b.path("."));
+    exe.addCSourceFile(.{ .file = b.path("a.c"), .flags = &.{} });
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const exe = b.addExecutable(.{ .name = "x", .root_module = b.createModule(.{ .root_source_file = b.path("main.zig"), .target = target, .optimize = optimize }) });
+    b.installArtifact(exe);
+    exe.root_module.link_libc = true;
+    exe.root_module.linkSystemLibrary("m", .{});
+    exe.root_module.addIncludePath(b.path("."));
+    exe.root_module.addCSourceFile(.{ .file = b.path("a.c"), .flags = &.{} });
+}
+"#,
+        explanation: "linkLibC, linkSystemLibrary, addIncludePath, addCSourceFile e addObjectFile saíram de Build.Step.Compile (exe) e foram para exe.root_module (exe.root_module.link_libc = true, linkSystemLibrary(nome, .{}), etc.).",
+        source: "lib/std/Build/Module.zig; lib/std/Build/Step/Compile.zig",
+        triggers: &[
+            "no field or member function named 'linkLibC' in 'Build.Step.Compile'",
+            "no field or member function named 'linkSystemLibrary' in 'Build.Step.Compile'",
+            "no field or member function named 'addIncludePath' in 'Build.Step.Compile'",
+            "no field or member function named 'addCSourceFile' in 'Build.Step.Compile'",
+            "no field or member function named 'addObjectFile' in 'Build.Step.Compile'",
+        ],
+        patterns: &[Pattern::BuildMethod("linkLibC")],
+        kind: Kind::Build,
+        extra_before: &[
+            ("a.c", "int q(void) {\n    return 1;\n}\n"),
+            ("a.h", "int q(void);\n"),
+            ("main.zig", "extern fn q() c_int;\npub fn main() void {\n    _ = q();\n}\n"),
+        ],
+        extra_after: &[
+            ("a.c", "int q(void) {\n    return 1;\n}\n"),
+            ("a.h", "int q(void);\n"),
+            ("main.zig", "extern fn q() c_int;\npub fn main() void {\n    _ = q();\n}\n"),
+        ],
+        ..BASE
+    },
+    Card {
+        id: "linkedlist",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    var l = std.SinglyLinkedList(u8){};
+    var x = std.SinglyLinkedList(u8).Node{ .data = 7 };
+    l.prepend(&x);
+    std.debug.print("{d}\n", .{l.popFirst().?.data});
+}
+"#,
+        after: r#"const std = @import("std");
+const Item = struct { valor: u8, node: std.SinglyLinkedList.Node = .{} };
+pub fn main() !void {
+    var l: std.SinglyLinkedList = .{};
+    var x: Item = .{ .valor = 7 };
+    l.prepend(&x.node);
+    const n = l.popFirst().?;
+    const it: *Item = @fieldParentPtr("node", n);
+    std.debug.print("{d}\n", .{it.valor});
+}
+"#,
+        explanation: "std.SinglyLinkedList e std.DoublyLinkedList deixaram de ser genéricos (SinglyLinkedList(T)): agora são listas intrusivas — embuta .Node na struct e recupere o item com @fieldParentPtr.",
+        source: "notas oficiais 0.15.1 (De-Genericify Linked Lists); lib/std/SinglyLinkedList.zig; lib/std/DoublyLinkedList.zig",
+        triggers: &[],
+        patterns: &[
+            Pattern::Seq(&["std", ".", "SinglyLinkedList", "("]),
+            Pattern::Seq(&["std", ".", "DoublyLinkedList", "("]),
+        ],
+        ..BASE
+    },
+    Card {
+        id: "mem-copy",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    var b: [2]u8 = undefined;
+    std.mem.copy(u8, &b, "ab");
+    std.debug.print("{s}\n", .{&b});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() !void {
+    var b: [2]u8 = undefined;
+    @memcpy(&b, "ab");
+    std.debug.print("{s}\n", .{&b});
+}
+"#,
+        explanation: "std.mem.copy foi removido: use o builtin @memcpy(dest, src) (ou std.mem.copyForwards/copyBackwards quando houver sobreposição).",
+        source: "lib/std/mem.zig (copyForwards/copyBackwards)",
+        triggers: &["struct 'mem' has no member named 'copy'"],
+        ..BASE
+    },
+    Card {
+        id: "mem-split",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    var it = std.mem.split(u8, "a b", " ");
+    var tk = std.mem.tokenize(u8, "a  b", " \t");
+    std.debug.print("{s} {s}\n", .{ it.next().?, tk.next().? });
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() !void {
+    var it = std.mem.splitScalar(u8, "a b", ' ');
+    var tk = std.mem.tokenizeAny(u8, "a  b", " \t");
+    std.debug.print("{s} {s}\n", .{ it.next().?, tk.next().? });
+}
+"#,
+        explanation: "std.mem.split e std.mem.tokenize foram removidos: escolha a variante explícita splitScalar/splitSequence/splitAny ou tokenizeScalar/tokenizeSequence/tokenizeAny.",
+        source: "lib/std/mem.zig (splitScalar/tokenizeAny)",
+        triggers: &[
+            "struct 'mem' has no member named 'split'",
+            "struct 'mem' has no member named 'tokenize'",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "mem-trim",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    std.debug.print("{s}{s}\n", .{ std.mem.trimLeft(u8, "  a", " "), std.mem.trimRight(u8, "b  ", " ") });
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() !void {
+    std.debug.print("{s}{s}\n", .{ std.mem.trimStart(u8, "  a", " "), std.mem.trimEnd(u8, "b  ", " ") });
+}
+"#,
+        explanation: "std.mem.trimLeft e std.mem.trimRight foram renomeados para std.mem.trimStart e std.mem.trimEnd.",
+        source: "lib/std/mem.zig (trimStart/trimEnd)",
+        triggers: &[
+            "has no member named 'trimLeft'",
+            "has no member named 'trimRight'",
+        ],
+        ..BASE
+    },
+    Card {
+        id: "minusculas",
+        before: r#"const std = @import("std");
+export fn f() callconv(.C) void {}
+pub fn main() void {
+    var a = std.atomic.Value(u32).init(0);
+    _ = a.fetchAdd(1, .Monotonic);
+}
+"#,
+        after: r#"const std = @import("std");
+export fn f() callconv(.c) void {}
+pub fn main() void {
+    var a = std.atomic.Value(u32).init(0);
+    _ = a.fetchAdd(1, .monotonic);
+}
+"#,
+        explanation: "Tags de CallingConvention e AtomicOrder passaram para minúsculas: callconv(.C) virou callconv(.c), e .Monotonic/.SeqCst/.Acquire/.Release/.AcqRel viraram .monotonic/.seq_cst/.acquire/.release/.acq_rel.",
+        source: "lib/std/lang.zig (CallingConvention e AtomicOrder)",
+        triggers: &[
+            "union 'lang.CallingConvention' has no member named 'C'",
+            "enum 'lang.AtomicOrder' has no member named 'Monotonic'",
+            "enum 'lang.AtomicOrder' has no member named 'SeqCst'",
+            "enum 'lang.AtomicOrder' has no member named 'Acquire'",
+            "enum 'lang.AtomicOrder' has no member named 'Release'",
+            "enum 'lang.AtomicOrder' has no member named 'AcqRel'",
+        ],
+        patterns: &[
+            Pattern::Seq(&["callconv", "(", ".", "C", ")"]),
+            Pattern::Seq(&[".", "Monotonic"]),
+            Pattern::Seq(&[".", "SeqCst"]),
+            Pattern::Seq(&[".", "Acquire"]),
+            Pattern::Seq(&[".", "Release"]),
+            Pattern::Seq(&[".", "AcqRel"]),
+        ],
+        ..BASE
+    },
+    Card {
+        id: "packed-union",
+        before: r#"const std = @import("std");
+const U = packed union { a: u8, b: u4 };
+pub fn main() void {
+    const u: U = .{ .a = 1 };
+    std.debug.print("{d}\n", .{u.b});
+}
+"#,
+        after: r#"const std = @import("std");
+const U = packed union(u8) { a: u8, b: packed struct(u8) { v: u4, _: u4 = 0 } };
+pub fn main() void {
+    const u: U = .{ .a = 1 };
+    std.debug.print("{d}\n", .{u.b.v});
+}
+"#,
+        explanation: "Campos de packed union não podem mais ter tamanhos em bits diferentes: todos os campos precisam ter o mesmo @bitSizeOf (use packed union(T) e preencha os bits restantes com packed struct).",
+        source: "notas oficiais 0.16.0 (Forbid Unused Bits in Packed Unions e Allow Explicit Backing Integers on Packed Unions)",
+        triggers: &["field bit width does not match earlier field"],
+        ..BASE
+    },
+    Card {
+        id: "pqueue",
+        before: r#"const std = @import("std");
+fn lt(_: void, a: u8, b: u8) std.math.Order {
+    return std.math.order(a, b);
+}
+pub fn main() !void {
+    var q = std.PriorityQueue(u8, void, lt).init(std.heap.page_allocator, {});
+    defer q.deinit();
+    try q.add(2);
+    std.debug.print("{d}\n", .{q.remove()});
+}
+"#,
+        after: r#"const std = @import("std");
+fn lt(_: void, a: u8, b: u8) std.math.Order {
+    return std.math.order(a, b);
+}
+pub fn main(init: std.process.Init) !void {
+    var q: std.PriorityQueue(u8, void, lt) = .empty;
+    defer q.deinit(init.gpa);
+    try q.push(init.gpa, 2);
+    std.debug.print("{d}\n", .{q.pop().?});
+}
+"#,
+        explanation: "std.PriorityQueue virou unmanaged: inicialize com .empty, passe o alocador em push(gpa, x)/deinit(gpa) e use pop() no lugar de init/add/remove.",
+        source: "notas oficiais 0.16.0 (PriorityQueue); lib/std/priority_queue.zig",
+        triggers: &["priority_queue.PriorityQueue"],
+        ..BASE
+    },
+    Card {
+        id: "rand",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    var p = std.rand.DefaultPrng.init(42);
+    std.debug.print("{d}\n", .{p.random().int(u8)});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() !void {
+    var p = std.Random.DefaultPrng.init(42);
+    std.debug.print("{d}\n", .{p.random().int(u8)});
+}
+"#,
+        explanation: "std.rand foi renomeado para std.Random (ex.: std.Random.DefaultPrng.init(42)).",
+        source: "lib/std/Random.zig",
+        triggers: &["struct 'std' has no member named 'rand'"],
+        ..BASE
+    },
+    Card {
+        id: "random-io",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    var chave: [16]u8 = undefined;
+    std.crypto.random.bytes(&chave);
+    std.debug.print("{d}\n", .{std.crypto.random.intRangeLessThan(u8, 0, 10)});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    var chave: [16]u8 = undefined;
+    init.io.random(&chave);
+    const src: std.Random.IoSource = .{ .io = init.io };
+    const r = src.interface();
+    std.debug.print("{d}\n", .{r.intRangeLessThan(u8, 0, 10)});
+}
+"#,
+        explanation: "std.crypto.random saiu com a interface de I/O: use init.io.random(&buf) para bytes aleatórios ou std.Random.IoSource{ .io = init.io } para obter uma interface std.Random.",
+        source: "notas oficiais 0.16.0 (Entropy); lib/std/Io.zig; lib/std/Random.zig",
+        triggers: &["struct 'crypto' has no member named 'random'"],
+        ..BASE
+    },
+    Card {
+        id: "type-info",
+        before: r#"const std = @import("std");
+const P = struct { a: u8, b: bool };
+pub fn main() void {
+    inline for (@typeInfo(P).Struct.fields) |f| {
+        std.debug.print("{s}: {s}\n", .{ f.name, @typeName(f.type) });
+    }
+}
+"#,
+        after: r#"const std = @import("std");
+const P = struct { a: u8, b: bool };
+pub fn main() void {
+    const info = @typeInfo(P).@"struct";
+    inline for (info.field_names, info.field_types) |nome, T| {
+        std.debug.print("{s}: {s}\n", .{ nome, @typeName(T) });
+    }
+}
+"#,
+        explanation: "As tags de @typeInfo (std.lang.Type) passaram para minúsculas (ex.: .Struct -> .@\"struct\", .Enum -> .@\"enum\") e os campos de struct agora usam formato SoA (info.field_names, info.field_types).",
+        source: "notas oficiais 0.17.0 (Struct-Of-Arrays Style for std.lang.Type); lib/std/lang.zig",
+        triggers: &[
+            "no field named 'Struct' in union 'lang.Type'",
+            "no field named 'Enum' in union 'lang.Type'",
+            "no field named 'Union' in union 'lang.Type'",
+            "no field named 'Int' in union 'lang.Type'",
+            "no field named 'Float' in union 'lang.Type'",
+            "no field named 'Pointer' in union 'lang.Type'",
+            "no field named 'Array' in union 'lang.Type'",
+            "no field named 'Optional' in union 'lang.Type'",
+            "no field named 'ErrorUnion' in union 'lang.Type'",
+            "no field named 'ErrorSet' in union 'lang.Type'",
+            "no field named 'Fn' in union 'lang.Type'",
+            "no field named 'Vector' in union 'lang.Type'",
+            "no field named 'Opaque' in union 'lang.Type'",
+        ],
+        patterns: &[Pattern::TypeInfoOldTag],
+        ..BASE
+    },
+    Card {
+        id: "void",
+        before: r#"const std = @import("std");
+pub fn main() !void {
+    var m = std.AutoHashMap(u32, void).init(std.heap.page_allocator);
+    defer m.deinit();
+    try m.put(1, void{});
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn main() !void {
+    var m = std.AutoHashMap(u32, void).init(std.heap.page_allocator);
+    defer m.deinit();
+    try m.put(1, {});
+}
+"#,
+        explanation: "A sintaxe void{} foi removida da linguagem: use o valor vazio {} no lugar.",
+        source: "notas oficiais 0.17.0 (void{} Syntax Removed)",
+        triggers: &["type 'void' does not support array initialization syntax"],
+        patterns: &[Pattern::VoidLiteral],
+        ..BASE
+    },
 ];
 
 /// Fichas cujos triggers casam alguma mensagem de diagnóstico.
@@ -1108,7 +1850,7 @@ fn verify_sides(
                         "off".to_string(),
                         "--cache-dir".to_string(),
                         dir.join(format!("cache-{side}")).to_string_lossy().into_owned(),
-                        format!("-femit-bin={}", dir.join(format!("bin-{side}")).display()),
+                        "-fno-emit-bin".to_string(),
                     ],
                     dir,
                     global_cache,
@@ -1141,10 +1883,8 @@ fn verify_sides(
     let (after_ok, after_stderr) = sides.remove(0);
     Ok(CardCheck {
         before_failed: !before_ok,
-        trigger_matched: card
-            .triggers
-            .iter()
-            .any(|t| before_stderr.contains(t)),
+        trigger_matched: card.triggers.is_empty()
+            || card.triggers.iter().any(|t| before_stderr.contains(t)),
         after_compiled: after_ok,
         before_stderr,
         after_stderr,
@@ -1191,7 +1931,11 @@ mod tests {
             assert!(!card.before.trim().is_empty(), "{}: before vazio", card.id);
             assert!(!card.after.trim().is_empty(), "{}: after vazio", card.id);
             assert!(!card.explanation.trim().is_empty(), "{}: explicação vazia", card.id);
-            assert!(!card.triggers.is_empty(), "{}: sem triggers", card.id);
+            assert!(
+                !card.triggers.is_empty() || !card.patterns.is_empty(),
+                "{}: sem triggers nem patterns",
+                card.id
+            );
             // R6: origem nas notas oficiais ou na lib/std.
             assert!(
                 card.source.contains("notas") || card.source.contains("lib/std"),
@@ -1272,13 +2016,64 @@ mod tests {
             ("no field named 'root_source_file' in struct 'Build.ExecutableOptions'", "build-root-module"),
             ("missing top-level 'fingerprint' field; suggested value: 0xd642dfa086deb48d", "build-zon-fingerprint"),
             ("expected enum literal", "build-zon-name"),
+            ("no field or member function named 'addStaticLibrary' in 'Build'", "build-addlibrary"),
+            ("no field named 'args' in struct 'Build'", "build-args"),
+            ("struct 'bit_set.Integer(8)' has no member named 'initEmpty'", "bitset"),
+            ("expected 1 argument, found 2", "cast"),
+            ("invalid builtin function: '@cImport'", "cimport"),
+            ("root source file struct 'Thread' has no member named 'Condition'", "thread-condition"),
+            ("no field named 'env_map' in struct 'Build.Graph'", "build-environ"),
+            ("expected block or expression, found '|'", "errdefer"),
+            ("root source file struct 'fmt' has no member named 'allocPrintZ'", "fmt-nomes"),
+            ("root source file struct 'fmt' has no member named 'FormatOptions'", "format"),
+            ("root source file struct 'fs' has no member named 'openFileAbsolute'", "fs-absolute"),
+            ("no field or member function named 'linkLibC' in 'Build.Step.Compile'", "build-link"),
+            ("root source file struct 'mem' has no member named 'copy'", "mem-copy"),
+            ("root source file struct 'mem' has no member named 'split'", "mem-split"),
+            ("root source file struct 'mem' has no member named 'trimLeft'", "mem-trim"),
+            ("union 'lang.CallingConvention' has no member named 'C'", "minusculas"),
+            ("field bit width does not match earlier field", "packed-union"),
+            ("struct 'priority_queue.PriorityQueue(u8,void,(function 'lt'))' has no member named 'init'", "pqueue"),
+            ("root source file struct 'std' has no member named 'rand'", "rand"),
+            ("root source file struct 'crypto' has no member named 'random'", "random-io"),
+            ("no field named 'Struct' in union 'lang.Type'", "type-info"),
+            ("type 'void' does not support array initialization syntax", "void"),
         ];
-        assert_eq!(casos.len(), CARDS.len());
+        let com_trigger = CARDS.iter().filter(|c| !c.triggers.is_empty()).count();
+        assert_eq!(casos.len(), com_trigger);
         for (msg, id) in casos {
             let cards = matching_cards(&[diag(msg)]);
             assert!(
                 cards.iter().any(|c| c.id == id),
                 "mensagem não casa a ficha {id}: {msg}"
+            );
+        }
+        // Triggers irmãos das fichas existentes e novas.
+        for (msg, id) in [
+            ("root source file struct 'time' has no member named 'sleep'", "thread-sleep"),
+            ("root source file struct 'time' has no member named 'nanoTimestamp'", "time-timestamp"),
+            ("root source file struct 'posix' has no member named 'getenv'", "process-env"),
+            ("root source file struct 'process' has no member named 'getEnvMap'", "process-env"),
+            ("root source file struct 'process' has no member named 'args'", "process-args"),
+            ("root source file struct 'std' has no member named 'ChildProcess'", "child-spawn"),
+            ("root source file struct 'json' has no member named 'stringify'", "json-stringify"),
+            ("no field or member function named 'addSharedLibrary' in 'Build'", "build-addlibrary"),
+            ("no field or member function named 'linkSystemLibrary' in 'Build.Step.Compile'", "build-link"),
+            ("no field or member function named 'addIncludePath' in 'Build.Step.Compile'", "build-link"),
+            ("no field or member function named 'addCSourceFile' in 'Build.Step.Compile'", "build-link"),
+            ("no field or member function named 'addObjectFile' in 'Build.Step.Compile'", "build-link"),
+            ("root source file struct 'mem' has no member named 'tokenize'", "mem-split"),
+            ("root source file struct 'mem' has no member named 'trimRight'", "mem-trim"),
+            ("root source file struct 'fmt' has no member named 'formatIntBuf'", "fmt-nomes"),
+            ("root source file struct 'fmt' has no member named 'fmtSliceHexLower'", "fmt-nomes"),
+            ("root source file struct 'fs' has no member named 'selfExePath'", "fs-absolute"),
+            ("struct 'bit_set.Integer(8)' has no member named 'initFull'", "bitset"),
+            ("enum 'lang.AtomicOrder' has no member named 'Monotonic'", "minusculas"),
+        ] {
+            let cards = matching_cards(&[diag(msg)]);
+            assert!(
+                cards.iter().any(|c| c.id == id),
+                "trigger irmão não casa {id}: {msg}"
             );
         }
     }
@@ -1321,31 +2116,36 @@ mod tests {
             zig,
             zls: root.join("zls-0.17.1/zls"),
         };
-        let gcache = std::env::temp_dir().join(format!("anvil-cards-gcache-{}", std::process::id()));
+        let gcache = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("anvil-cards-cache");
         std::fs::create_dir_all(&gcache).unwrap();
         let problems = std::sync::Mutex::new(Vec::<String>::new());
         let cards: &'static [Card] = CARDS;
-        let chunk = (cards.len() + 3) / 4;
+        let next = std::sync::atomic::AtomicUsize::new(0);
         let tc = &tc;
         let gcache = &gcache;
         let problems_ref = &problems;
+        let next_ref = &next;
         std::thread::scope(|s| {
-            for group in cards.chunks(chunk) {
-                s.spawn(move || {
-                    for card in group {
-                        match check_card(tc, card, gcache) {
-                            Ok(check) => {
-                                for p in check.problems() {
-                                    problems_ref.lock().unwrap().push(format!("{}: {p}", card.id));
-                                }
+            for _ in 0..4 {
+                s.spawn(move || loop {
+                    let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= cards.len() {
+                        break;
+                    }
+                    let card = &cards[i];
+                    match check_card(tc, card, gcache) {
+                        Ok(check) => {
+                            for p in check.problems() {
+                                problems_ref.lock().unwrap().push(format!("{}: {p}", card.id));
                             }
-                            Err(e) => problems_ref.lock().unwrap().push(format!("{}: {e}", card.id)),
                         }
+                        Err(e) => problems_ref.lock().unwrap().push(format!("{}: {e}", card.id)),
                     }
                 });
             }
         });
-        let _ = std::fs::remove_dir_all(&gcache);
         let problems = problems.into_inner().unwrap();
         assert!(
             problems.is_empty(),

@@ -1,0 +1,1011 @@
+//! Varredura estática (`scan` e `zig_scan`): encontra APIs removidas e
+//! sintaxes antigas do Zig sem compilar (Camada 1 via ZLS + Camada 2 simbólica).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use serde::Serialize;
+
+use crate::cards::{self, Card, Pattern};
+use crate::lsp::{self, CompletionItem, LspError, LspSession};
+use crate::search;
+use crate::toolchain::Toolchain;
+
+pub const MAX_FINDINGS: usize = 200;
+const MAX_SUGGESTIONS: usize = 3;
+const MAX_TYPE_ARGS_CHARS: usize = 200;
+const EXTRA_PATTERNS: &[Pattern] = &[Pattern::Seq(&["@fence"]), Pattern::Keyword("usingnamespace")];
+const OLD_TYPE_TAGS: &[&str] = &[
+    "Type", "Void", "Bool", "NoReturn", "Int", "Float", "Pointer", "Array", "Struct",
+    "ComptimeFloat", "ComptimeInt", "Undefined", "Null", "Optional", "ErrorUnion", "ErrorSet",
+    "Enum", "Union", "Fn", "Opaque", "Frame", "AnyFrame", "Vector", "EnumLiteral",
+];
+const NON_VAL_KW: &[&str] = &["return", "try", "else", "const", "var", "pub", "comptime", "fn"];
+const PTR_QUALS: &[&str] = &[
+    "const", "volatile", "allowzero", "align", "addrspace", "anyopaque", "callconv",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Finding {
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+    pub name: String,
+    pub card: Option<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScanReport {
+    pub files: usize,
+    pub findings: Vec<Finding>,
+    pub cards: Vec<&'static Card>,
+    pub truncated: bool,
+}
+
+#[derive(Debug)]
+pub enum ScanError { NotFound(String), Io(String), Lsp(LspError) }
+
+impl std::fmt::Display for ScanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ScanError::NotFound(p) => write!(f, "Arquivo ou pasta não encontrado: {p}"),
+            ScanError::Io(m) => f.write_str(m),
+            ScanError::Lsp(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokKind { Ident, Builtin, QIdent, Number, Str, Punct }
+
+#[derive(Debug, Clone, Copy)]
+struct Tok<'a> { kind: TokKind, text: &'a str, offset: usize }
+
+/// Passo num caminho estático: `.campo` ou argumentos `(T, ...)` de função que devolve `type`.
+enum Step<'a> { Field(&'a str), Call { args: &'a str, open_idx: usize } }
+
+/// Resultado de caminhar por um caminho `std...` consultando o ZLS.
+enum Walk<'a> {
+    Done { path: String, completed: bool },
+    Missing { failing: String, full: String, seg: &'a str, names: Vec<String> },
+}
+
+/// Sessão ZLS com cache de consultas estáticas (A) por expressão `std...`.
+struct ZlsCache { sess: LspSession, memo: HashMap<String, Vec<CompletionItem>> }
+
+impl ZlsCache {
+    /// Consulta estática (A) no ZLS com cache por expressão.
+    fn members(&mut self, expr: &str) -> Result<&[CompletionItem], LspError> {
+        if !self.memo.contains_key(expr) {
+            let items = self.sess.complete_static(expr)?;
+            self.memo.insert(expr.to_string(), items.into_iter().filter(lsp::is_member_item).collect());
+        }
+        Ok(self.memo[expr].as_slice())
+    }
+
+    /// Verdadeiro se `path` aponta para uma função que devolve `type`.
+    fn is_type_fn(&mut self, path: &str) -> Result<bool, LspError> {
+        let segs = lsp::split_type_segments(path);
+        let Some((&last, rest)) = segs.split_last() else { return Ok(false) };
+        if rest.is_empty() || last.contains('(') { return Ok(false); }
+        let items = self.members(&rest.join("."))?;
+        Ok(items.iter().find(|it| it.label == last).is_some_and(lsp::is_type_fn_item))
+    }
+
+    /// Caminha por `steps` a partir de `path`, seguindo funções que devolvem `type`.
+    fn walk<'a>(&mut self, mut path: String, steps: &[Step<'a>]) -> Result<Walk<'a>, LspError> {
+        for (idx, step) in steps.iter().enumerate() {
+            match *step {
+                Step::Call { args, .. } => {
+                    if !self.is_type_fn(&path)? { return Ok(Walk::Done { path, completed: false }); }
+                    path.push_str(args);
+                }
+                Step::Field(seg) => {
+                    let items = self.members(&path)?;
+                    if items.is_empty() { return Ok(Walk::Done { path, completed: false }); }
+                    let Some(found) = items.iter().find(|it| it.label == seg) else {
+                        let failing = format!("{path}.{seg}");
+                        let full = append_fields(&failing, &steps[idx + 1..]);
+                        let names = items.iter().map(|it| it.label.clone()).collect();
+                        return Ok(Walk::Missing { failing, full, seg, names });
+                    };
+                    let next_call = matches!(steps.get(idx + 1), Some(Step::Call { .. }));
+                    let stop = lsp::is_fn_item(found) && !(lsp::is_type_fn_item(found) && next_call);
+                    path.push_str(&format!(".{seg}"));
+                    if stop { return Ok(Walk::Done { path, completed: idx + 1 == steps.len() }); }
+                }
+            }
+        }
+        Ok(Walk::Done { path, completed: true })
+    }
+}
+
+/// Anexa a `base` os `.campo` consecutivos no início de `steps`.
+fn append_fields(base: &str, steps: &[Step<'_>]) -> String {
+    let mut out = base.to_string();
+    for f in steps.iter().map_while(|s| match s { Step::Field(f) => Some(*f), _ => None }) {
+        out.push_str(&format!(".{f}"));
+    }
+    out
+}
+
+/// Avança até a aspa de fechamento de literal ou identificador citado, tratando escapes.
+fn scan_quoted(bytes: &[u8], mut i: usize, quote: u8) -> usize {
+    while i < bytes.len() && bytes[i] != quote && bytes[i] != b'\n' {
+        i += if bytes[i] == b'\\' && i + 1 < bytes.len() { 2 } else { 1 };
+    }
+    i + usize::from(bytes.get(i) == Some(&quote))
+}
+
+fn advance(bytes: &[u8], mut i: usize, pred: fn(u8) -> bool) -> usize {
+    while i < bytes.len() && pred(bytes[i]) { i += 1; }
+    i
+}
+
+/// Tokeniza Zig ignorando comentários e mantendo literais como `Str`, com offsets exatos.
+fn tokenize(src: &str) -> Vec<Tok<'_>> {
+    let bytes = src.as_bytes();
+    let is_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
+    let is_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        let c = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if c == b'/' && next == Some(b'/') {
+            i = advance(bytes, i + 2, |b| b != b'\n');
+        } else {
+            let (end, kind) = match c {
+                b'\\' if next == Some(b'\\') => (advance(bytes, i + 2, |b| b != b'\n'), TokKind::Str),
+                b'"' | b'\'' => (scan_quoted(bytes, i + 1, c), TokKind::Str),
+                b'@' if next == Some(b'"') => (scan_quoted(bytes, i + 2, b'"'), TokKind::QIdent),
+                b'@' if next.is_some_and(is_start) => (advance(bytes, i + 2, is_cont), TokKind::Builtin),
+                x if is_start(x) => (advance(bytes, i + 1, is_cont), TokKind::Ident),
+                x if x.is_ascii_digit() => (advance(bytes, i + 1, is_cont), TokKind::Number),
+                b'*' => (advance(bytes, i + 1, |b| b == b'*'), TokKind::Punct),
+                b'=' if next == Some(b'>') => (i + 2, TokKind::Punct),
+                _ => (i + src[i..].chars().next().map_or(1, char::len_utf8), TokKind::Punct),
+            };
+            out.push(Tok { kind, text: &src[i..end], offset: i });
+            i = end;
+        }
+    }
+    out
+}
+
+/// Índices de início de cada linha para converter byte offset em `(linha, coluna)` 1-based.
+fn line_starts(src: &str) -> Vec<usize> {
+    let lines = src.bytes().enumerate().filter(|&(_, b)| b == b'\n').map(|(i, _)| i + 1);
+    std::iter::once(0).chain(lines).collect()
+}
+
+fn line_col(src: &str, starts: &[usize], offset: usize) -> (u32, u32) {
+    let idx = starts.partition_point(|&s| s <= offset).saturating_sub(1);
+    ((idx + 1) as u32, (src[starts[idx]..offset].chars().count() + 1) as u32)
+}
+
+fn tok_at<'a>(tokens: &[Tok<'a>], i: usize) -> Option<&'a str> {
+    tokens.get(i).filter(|t| t.kind != TokKind::Str).map(|t| t.text)
+}
+
+fn ident_at<'a>(tokens: &[Tok<'a>], i: usize) -> Option<&'a str> {
+    tokens.get(i).filter(|t| t.kind == TokKind::Ident).map(|t| t.text)
+}
+
+/// Compara uma sequência de tokens exata, nunca casando literais `Str`.
+fn tok_eq(tokens: &[Tok<'_>], i: usize, seq: &[&str]) -> bool {
+    seq.iter().enumerate().all(|(k, &exp)| tok_at(tokens, i + k) == Some(exp))
+}
+
+/// Verdadeiro para `@import("std")` (ou `"std.zig"` / `".../std.zig"` na própria std).
+fn is_std_import_at(tokens: &[Tok<'_>], i: usize) -> bool {
+    let ok = tok_eq(tokens, i, &["@import", "("]) && tok_at(tokens, i + 3) == Some(")");
+    ok && tokens.get(i + 2).is_some_and(|lit| {
+        let s = lit.text.trim_matches('"');
+        lit.kind == TokKind::Str && (s == "std" || s == "std.zig" || s.ends_with("/std.zig"))
+    })
+}
+
+/// Acha o delimitador par de `tokens[start]` andando para frente (`fwd`) ou para trás.
+fn match_delim(tokens: &[Tok<'_>], start: usize, open: &str, close: &str, fwd: bool) -> Option<usize> {
+    let (push, pop) = if fwd { (open, close) } else { (close, open) };
+    if tok_at(tokens, start) != Some(push) { return None; }
+    let mut depth = 0usize;
+    let mut cur = Some(start);
+    while let Some(k) = cur {
+        depth = depth + usize::from(tokens[k].text == push) - usize::from(tokens[k].text == pop);
+        if depth == 0 { return Some(k); }
+        cur = if fwd { (k + 1 < tokens.len()).then_some(k + 1) } else { k.checked_sub(1) };
+    }
+    None
+}
+
+/// Lê uma cadeia consecutiva de `.campo` e `(args)` (até 200 chars sem quebra nem `;`).
+fn parse_chain<'a>(src: &'a str, tokens: &[Tok<'a>], start: usize) -> (usize, Vec<Step<'a>>) {
+    let mut j = start;
+    let mut steps = Vec::new();
+    while j < tokens.len() {
+        if tok_at(tokens, j) == Some(".") {
+            let Some(field) = ident_at(tokens, j + 1) else { break };
+            steps.push(Step::Field(field));
+            j += 2;
+        } else if let Some(close) = match_delim(tokens, j, "(", ")", true) {
+            let args = &src[tokens[j].offset..tokens[close].offset + 1];
+            if args.contains(['\n', '\r', ';']) || args.chars().count() > MAX_TYPE_ARGS_CHARS { break; }
+            steps.push(Step::Call { args, open_idx: j });
+            j = close + 1;
+        } else {
+            break;
+        }
+    }
+    (j, steps)
+}
+
+/// Resolve o alvo `std...` de `const X = ...;` (`@import("std")`, apelidos ou `T(args)`).
+fn alias_target(
+    src: &str, tokens: &[Tok<'_>], i: usize, aliases: &HashMap<&str, String>, zls: &mut ZlsCache,
+) -> Result<Option<String>, LspError> {
+    if !tok_eq(tokens, i, &["const"]) || tok_at(tokens, i + 2) != Some("=") { return Ok(None); }
+    let (base, chain_start) = if is_std_import_at(tokens, i + 3) {
+        ("std".to_string(), i + 7)
+    } else if let Some(b) = ident_at(tokens, i + 3).and_then(|n| aliases.get(n)) {
+        (b.clone(), i + 4)
+    } else {
+        return Ok(None);
+    };
+    let (end, steps) = parse_chain(src, tokens, chain_start);
+    if tok_at(tokens, end) != Some(";") { return Ok(None); }
+    if !steps.iter().any(|s| matches!(s, Step::Call { .. })) {
+        return Ok(Some(append_fields(&base, &steps)));
+    }
+    match zls.walk(base, &steps)? {
+        Walk::Done { path, completed: true } => Ok(Some(path)),
+        _ => Ok(None),
+    }
+}
+
+/// Verifica se `|` em `i` abre captura `|a, *b|` (só nomes, `*` e `,` até o próximo `|`).
+fn capture_end(tokens: &[Tok<'_>], i: usize) -> Option<usize> {
+    let end = (i + 1..tokens.len()).find(|&k| tok_at(tokens, k) == Some("|"))?;
+    let inner = &tokens[i + 1..end];
+    let only_ok = inner.iter().all(|t| t.kind == TokKind::Ident || matches!(t.text, "*" | ","));
+    let has_ident = inner.iter().any(|t| t.kind == TokKind::Ident);
+    (only_ok && has_ident).then_some(end)
+}
+
+/// Extrai apelidos da `std` e o conjunto de apelidos redefinidos no arquivo.
+fn extract_aliases<'a>(
+    src: &str, tokens: &[Tok<'a>], zls: &mut ZlsCache,
+) -> Result<(HashMap<&'a str, String>, HashSet<&'a str>), LspError> {
+    let mut aliases: HashMap<&str, String> = HashMap::new();
+    let mut alias_pos = HashSet::new();
+    for _ in 0..4 {
+        for i in 0..tokens.len() {
+            let Some(name) = ident_at(tokens, i + 1) else { continue };
+            let Some(target) = alias_target(src, tokens, i, &aliases, zls)? else { continue };
+            if *aliases.entry(name).or_insert_with(|| target.clone()) == target { alias_pos.insert(i); }
+        }
+    }
+    let mut redefined = HashSet::new();
+    let mut delims = Vec::new();
+    let mut mark = |name: Option<&'a str>| {
+        if let Some(n) = name.filter(|n| aliases.contains_key(n)) { redefined.insert(n); }
+    };
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = tokens[i];
+        match t.text {
+            "(" | "{" | "[" => delims.push(t.text),
+            ")" | "}" | "]" => { delims.pop(); }
+            "const" | "var" | "fn" if !alias_pos.contains(&i) => mark(ident_at(tokens, i + 1)),
+            "|" if i > 0 && matches!(tokens[i - 1].text, ")" | "catch" | "else" | "=>" | "errdefer") => {
+                if let Some(end) = capture_end(tokens, i) {
+                    for k in i + 1..end { mark(ident_at(tokens, k)); }
+                    i = end;
+                }
+            }
+            _ => {}
+        }
+        if delims.last() == Some(&"(") && matches!(t.text, "(" | ",") {
+            let mut j = i + 1;
+            while matches!(tok_at(tokens, j), Some("comptime" | "noalias")) { j += 1; }
+            if tok_at(tokens, j + 1) == Some(":") { mark(ident_at(tokens, j)); }
+        }
+        i += 1;
+    }
+    Ok((aliases, redefined))
+}
+
+/// Procura ficha pelo caminho inteiro escrito (sem argumentos de tipo) e depois pelo trecho falho.
+fn lookup_card(full_path: &str, failing_path: &str) -> Option<&'static Card> {
+    let stripped_full = lsp::strip_all_type_args(full_path);
+    let stripped_fail = lsp::strip_all_type_args(failing_path);
+    let segs: Vec<&str> = stripped_full.split('.').collect();
+    let min_len = stripped_fail.split('.').count();
+    (min_len..=segs.len()).rev().find_map(|len| search::extinct_card(&segs[..len].join(".")))
+}
+
+/// Camada 1: percorre caminhos da `std` (apelidos ou `@import("std")` direto) via ZLS.
+fn scan_layer1(
+    file: &str, src: &str, starts: &[usize], tokens: &[Tok<'_>],
+    zls: &mut ZlsCache, out: &mut Vec<Finding>,
+) -> Result<(), LspError> {
+    let (aliases, redefined) = extract_aliases(src, tokens, zls)?;
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = tokens[i];
+        let prev = i.checked_sub(1).and_then(|p| tok_at(tokens, p));
+        let (base, chain_start) = if is_std_import_at(tokens, i) {
+            ("std".to_string(), i + 4)
+        } else if t.kind == TokKind::Ident
+            && !matches!(prev, Some("." | "const" | "var" | "fn" | "error"))
+            && aliases.contains_key(t.text)
+            && !redefined.contains(t.text)
+        {
+            (aliases[t.text].clone(), i + 1)
+        } else {
+            i += 1;
+            continue;
+        };
+        let (end, steps) = parse_chain(src, tokens, chain_start);
+        if steps.is_empty() {
+            i = chain_start;
+            continue;
+        }
+        if let Walk::Missing { failing, full, seg, names } = zls.walk(base, &steps)? {
+            let card = lookup_card(&full, &failing);
+            let mut suggestions = card.map_or_else(|| search::suggest_names(&names, seg), |_| Vec::new());
+            suggestions.truncate(MAX_SUGGESTIONS);
+            let (line, column) = line_col(src, starts, t.offset);
+            let card_id = card.map(|c| c.id);
+            out.push(Finding { file: file.into(), line, column, name: failing, card: card_id, suggestions });
+        }
+        // Nunca pula o interior de `(...)`, pois argumentos podem conter caminhos da std.
+        i = steps
+            .iter()
+            .find_map(|s| if let Step::Call { open_idx, .. } = *s { Some(open_idx + 1) } else { None })
+            .unwrap_or(end);
+    }
+    Ok(())
+}
+
+/// Verdadeiro quando `tokens[j]` está na posição de tipo de retorno de uma assinatura `fn`.
+fn is_after_fn_header(tokens: &[Tok<'_>], mut j: usize) -> bool {
+    if j > 0 && tokens[j - 1].text == "!" {
+        j -= 1;
+        if j > 0 && tokens[j - 1].text == "}" {
+            let Some(o) = match_delim(tokens, j - 1, "{", "}", false) else { return false };
+            j = if o > 0 && tokens[o - 1].text == "error" { o - 1 } else { o };
+        } else {
+            while j > 0 && (tokens[j - 1].kind == TokKind::Ident || tokens[j - 1].text == ".") { j -= 1; }
+        }
+    }
+    while j > 0 && tokens[j - 1].text == ")" {
+        let Some(o) = match_delim(tokens, j - 1, "(", ")", false) else { return false };
+        if o > 0 && matches!(tokens[o - 1].text, "callconv" | "align" | "addrspace" | "linksection") {
+            j = o - 1;
+        } else {
+            let anon = o >= 1 && tokens[o - 1].text == "fn";
+            let named = o >= 2 && tokens[o - 1].kind == TokKind::Ident && tokens[o - 2].text == "fn";
+            return anon || named;
+        }
+    }
+    false
+}
+
+/// Avalia um padrão simbólico da Camada 2 na posição `i` dos tokens.
+fn match_pattern(
+    tokens: &[Tok<'_>], i: usize, pat: Pattern, fns: &HashSet<&str>, build_param: Option<&str>,
+) -> Option<String> {
+    let prev = i.checked_sub(1).map(|p| tokens[p]);
+    let next = tokens.get(i + 1).copied();
+    match pat {
+        Pattern::Seq(seq) if tok_eq(tokens, i, seq) =>
+            Some(seq.join(if seq[0] == "errdefer" { " " } else { "" })),
+        Pattern::ArrayMult if tokens[i].text == "**" => {
+            let (p, nx) = (prev?, next?);
+            let p_val = matches!(p.kind, TokKind::Str | TokKind::Number | TokKind::QIdent)
+                || (p.kind == TokKind::Ident && !NON_VAL_KW.contains(&p.text))
+                || matches!(p.text, "}" | "]")
+                || (p.text == ")" && !is_after_fn_header(tokens, i));
+            let n_val = matches!(nx.kind, TokKind::Number | TokKind::Str | TokKind::Builtin | TokKind::QIdent)
+                || (nx.kind == TokKind::Ident && !PTR_QUALS.contains(&nx.text))
+                || matches!(nx.text, "(" | "-" | "~" | ".");
+            (p_val && n_val).then(|| "**".into())
+        }
+        Pattern::VoidLiteral if tok_eq(tokens, i, &["void", "{", "}"]) =>
+            (!is_after_fn_header(tokens, i)).then(|| "void{}".into()),
+        Pattern::Keyword(kw) if tokens[i].kind == TokKind::Ident && tokens[i].text == kw => {
+            let bad_prev = matches!(prev.map(|t| t.text), Some("." | "fn" | "const" | "var" | "error"));
+            let ok_next = kw == "usingnamespace"
+                || matches!(next.map(|t| t.kind), Some(TokKind::Ident | TokKind::Builtin));
+            (!bad_prev && ok_next).then(|| kw.into())
+        }
+        Pattern::TypeInfoOldTag if tok_eq(tokens, i, &["@typeInfo", "("]) => {
+            let close = match_delim(tokens, i + 1, "(", ")", true)?;
+            let tag = ident_at(tokens, close + 2)?;
+            (tok_at(tokens, close + 1) == Some(".") && OLD_TYPE_TAGS.contains(&tag))
+                .then(|| format!("@typeInfo(...).{tag}"))
+        }
+        Pattern::EmptyMethod(m) if !fns.contains(m) && tok_eq(tokens, i, &[".", m, "(", ")"]) =>
+            Some(format!(".{m}()")),
+        Pattern::BuildParamField(f) if prev.map(|t| t.text) != Some(".") => {
+            let p = build_param?;
+            tok_eq(tokens, i, &[p, ".", f]).then(|| format!("{p}.{f}"))
+        }
+        Pattern::BuildMethod(m) if build_param.is_some() && !fns.contains(m) =>
+            tok_eq(tokens, i, &[".", m, "("]).then(|| format!(".{m}(")),
+        Pattern::BuildField(f) if build_param.is_some() && tok_eq(tokens, i, &[".", f]) =>
+            Some(format!(".{f}")),
+        _ => None,
+    }
+}
+
+/// Detecta o parâmetro de `fn build(X: *std.Build` (ou qualquer tipo em arquivo `build.zig`).
+fn find_build_param<'a>(file: &str, tokens: &[Tok<'a>]) -> Option<&'a str> {
+    let is_build_zig = Path::new(file).file_name().and_then(|n| n.to_str()) == Some("build.zig");
+    (0..tokens.len()).find_map(|i| {
+        if !tok_eq(tokens, i, &["fn", "build", "("]) { return None; }
+        let param = ident_at(tokens, i + 3)?;
+        let ok = (is_build_zig && tok_at(tokens, i + 4) == Some(":"))
+            || tok_eq(tokens, i + 4, &[":", "*", "std", ".", "Build"]);
+        ok.then_some(param)
+    })
+}
+
+/// Camada 2: aplica `Card.patterns` e padrões extras sobre os tokens de um arquivo.
+fn scan_layer2_tokens(file: &str, src: &str, starts: &[usize], tokens: &[Tok<'_>], out: &mut Vec<Finding>) {
+    let fns: HashSet<&str> = tokens.windows(2)
+        .filter_map(|w| (w[0].text == "fn" && w[1].kind == TokKind::Ident).then_some(w[1].text))
+        .collect();
+    let build_param = find_build_param(file, tokens);
+    let card_rules = cards::CARDS.iter().flat_map(|c| c.patterns.iter().map(move |&p| (Some(c.id), p)));
+    let rules: Vec<_> = card_rules.chain(EXTRA_PATTERNS.iter().map(|&p| (None, p))).collect();
+    for i in 0..tokens.len() {
+        if matches!(tokens[i].kind, TokKind::Str | TokKind::Number | TokKind::QIdent) { continue; }
+        for &(card, pat) in &rules {
+            if let Some(name) = match_pattern(tokens, i, pat, &fns, build_param) {
+                let (line, column) = line_col(src, starts, tokens[i].offset);
+                out.push(Finding { file: file.into(), line, column, name, card, suggestions: Vec::new() });
+            }
+        }
+    }
+}
+
+/// Coleta `.zig` em `dir` sem seguir links simbólicos e ignorando `.*`, `zig-out` e `zig-pkg`.
+fn collect_zig_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ScanError> {
+    let err = |e: std::io::Error| ScanError::Io(format!("Falha ao ler {}: {e}", dir.display()));
+    for entry in std::fs::read_dir(dir).map_err(err)? {
+        let entry = entry.map_err(err)?;
+        let ft = entry.file_type().map_err(err)?;
+        if ft.is_symlink() { continue; }
+        let path = entry.path();
+        if ft.is_dir() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if !s.starts_with('.') && s != "zig-out" && s != "zig-pkg" { collect_zig_dir(&path, out)?; }
+        } else if ft.is_file() && path.extension().is_some_and(|e| e == "zig") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Varre arquivo `.zig` ou pasta (Camada 1 + Camada 2) em uma única sessão ZLS.
+pub fn scan_path(tc: &Toolchain, target: &str) -> Result<ScanReport, ScanError> {
+    let path = Path::new(target);
+    let meta = std::fs::metadata(path).map_err(|_| ScanError::NotFound(target.into()))?;
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut files = Vec::new();
+    if meta.is_file() {
+        files.push(canon);
+    } else {
+        collect_zig_dir(&canon, &mut files)?;
+        files.sort();
+    }
+    let sess = LspSession::start(tc, &lsp::file_uri(&tc.root)).map_err(ScanError::Lsp)?;
+    let mut zls = ZlsCache { sess, memo: HashMap::new() };
+    let mut findings = Vec::new();
+    let mut truncated = false;
+    for p in &files {
+        let bytes = std::fs::read(p)
+            .map_err(|e| ScanError::Io(format!("Falha ao ler {}: {e}", p.display())))?;
+        let src = String::from_utf8_lossy(&bytes);
+        let file_str = p.display().to_string();
+        let starts = line_starts(&src);
+        let tokens = tokenize(&src);
+        let mut local = Vec::new();
+        scan_layer1(&file_str, &src, &starts, &tokens, &mut zls, &mut local).map_err(ScanError::Lsp)?;
+        scan_layer2_tokens(&file_str, &src, &starts, &tokens, &mut local);
+        local.sort_by(|a, b| (a.line, a.column, &a.name).cmp(&(b.line, b.column, &b.name)));
+        local.dedup_by(|a, b| (a.line, a.column, &a.name) == (b.line, b.column, &b.name));
+        let room = MAX_FINDINGS - findings.len();
+        truncated = local.len() > room;
+        findings.extend(local.into_iter().take(room));
+        if truncated { break; }
+    }
+    zls.sess.close();
+    let mut seen = HashSet::new();
+    let cited = findings.iter().filter_map(|f| f.card).filter(|id| seen.insert(*id))
+        .filter_map(|id| cards::CARDS.iter().find(|c| c.id == id))
+        .collect();
+    Ok(ScanReport { files: files.len(), findings, cards: cited, truncated })
+}
+
+/// CLI `scan`: JSON compacto; sai 0 sem achados, 1 com achados/erro, 2 ausente, 37 sem ZLS.
+pub fn run(target: &str) -> ExitCode {
+    if !Path::new(target).exists() {
+        eprintln!("Arquivo ou pasta não encontrado: {target}");
+        return ExitCode::from(2);
+    }
+    let tc = match Toolchain::require() { Ok(tc) => tc, Err(code) => return code };
+    let Ok(report) = scan_path(&tc, target).inspect_err(|e| eprintln!("{e}")) else {
+        return ExitCode::FAILURE;
+    };
+    let Ok(json) = serde_json::to_string(&report).inspect_err(|e| eprintln!("Erro JSON: {e}")) else {
+        return ExitCode::FAILURE;
+    };
+    println!("{json}");
+    if report.findings.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scan_layer2_source(file: &str, src: &str) -> Vec<Finding> {
+        let starts = line_starts(src);
+        let tokens = tokenize(src);
+        let mut out = Vec::new();
+        scan_layer2_tokens(file, src, &starts, &tokens, &mut out);
+        out
+    }
+
+    fn real_tc() -> Option<Toolchain> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("toolchain");
+        let tc = Toolchain::resolve(Some(&root), Path::new("/"));
+        (tc.zig.is_file() && tc.zls.is_file()).then_some(tc)
+    }
+
+    #[test]
+    fn camada_2_ignora_comentarios_textos_e_formas_validas() {
+        let src = r#"
+const std = @import("std");
+// @cImport @Type @fence usingnamespace void{} errdefer |e| ** async foo await bar
+const s1 = "@cImport @Type @fence usingnamespace void{} .Monotonic callconv(.C) std.SinglyLinkedList(";
+const s2 =
+    \\ errdefer |e| usingnamespace @fence
+;
+const ch = '\'';
+fn f() void {}
+fn g() !void {}
+fn h() callconv(.c) void {}
+fn ptr_ptr(x: **u8) **std.atomic.Value(u32) { _ = x; unreachable; }
+fn ok_async(init: std.process.Init) void {
+    var fut = init.io.async(f, .{});
+    fut.await(init.io);
+}
+pub fn main() void {
+    errdefer f();
+    const x: void = {};
+    _ = x;
+    _ = @typeInfo(u8).int;
+    _ = @TypeOf(x);
+}
+"#;
+        let found = scan_layer2_source("ok.zig", src);
+        assert!(found.is_empty(), "falsos positivos: {found:?}");
+    }
+
+    #[test]
+    fn camada_2_pega_todos_padroes_e_respeita_fn_local_e_build() {
+        let src = r#"
+const std = @import("std");
+usingnamespace std;
+fn f() !void {
+    errdefer |e| _ = e;
+    const a = [_]u8{1} ** 3;
+    const c = @cImport(@cInclude("a.h"));
+    const T = @Type(.{});
+    @fence(.seq_cst);
+    const v = void{};
+    var fr = async f();
+    _ = await fr;
+    _ = .Monotonic;
+    _ = .SeqCst;
+    _ = .Acquire;
+    _ = .Release;
+    _ = .AcqRel;
+    _ = @typeInfo(u8).Int;
+    _ = std.SinglyLinkedList(u8){};
+    _ = std.DoublyLinkedList(u8){};
+    _ = std.StaticBitSet(8).initEmpty();
+    _ = std.StaticBitSet(8).initFull();
+    _ = .{ a, c, T, v };
+}
+export fn cb() callconv(.C) void {}
+// Fora de build.zig: não deve acusar padrões de build.
+fn fora(b: anytype) void {
+    _ = b.args;
+    _ = b.graph.env_map;
+    b.linkLibC();
+    b.addStaticLibrary(.{});
+    b.addSharedLibrary(.{});
+}
+"#;
+        let found = scan_layer2_source("old.zig", src);
+        let names: Vec<&str> = found.iter().map(|f| f.name.as_str()).collect();
+        for expected in [
+            "usingnamespace",
+            "errdefer |",
+            "**",
+            "@cImport",
+            "@Type",
+            "@fence",
+            "void{}",
+            "async",
+            "await",
+            ".Monotonic",
+            ".SeqCst",
+            ".Acquire",
+            ".Release",
+            ".AcqRel",
+            "@typeInfo(...).Int",
+            "std.SinglyLinkedList(",
+            "std.DoublyLinkedList(",
+            ".initEmpty()",
+            ".initFull()",
+            "callconv(.C)",
+        ] {
+            assert!(names.contains(&expected), "faltou {expected} em {names:?}");
+        }
+        assert!(
+            !names.iter().any(|n| {
+                n.contains("args")
+                    || n.contains("env_map")
+                    || n.contains("linkLibC")
+                    || n.contains("Library")
+            }),
+            "padrão de build acusou fora de fn build: {names:?}"
+        );
+        assert_eq!(found.iter().find(|f| f.name == "@fence").unwrap().card, None);
+        assert_eq!(
+            found.iter().find(|f| f.name == "usingnamespace").unwrap().card,
+            None
+        );
+
+        // Padrão de método não acusa se o próprio arquivo define a função.
+        let local_fn =
+            "const X = struct { fn initEmpty() void {} fn go() void { X.initEmpty(); } };\n";
+        assert!(scan_layer2_source("local.zig", local_fn).is_empty());
+
+        // Em build.zig com tipo abreviado (*B ou *Build), aceita qualquer tipo no parâmetro.
+        let build_src = r#"
+const std = @import("std");
+const B = std.Build;
+pub fn build(builder: *B) void {
+    if (builder.args) |_| {}
+    _ = builder.graph.env_map;
+    exe.linkLibC();
+    _ = builder.addStaticLibrary(.{});
+    _ = builder.addSharedLibrary(.{});
+    exe.root_module.addIncludePath(builder.path("."));
+    exe.root_module.addCSourceFile(.{ .file = builder.path("a.c") });
+    exe.root_module.linkSystemLibrary("m", .{});
+}
+"#;
+        let bf = scan_layer2_source("/proj/build.zig", build_src);
+        let bnames: Vec<&str> = bf.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            bnames,
+            vec![
+                "builder.args",
+                ".env_map",
+                ".linkLibC(",
+                ".addStaticLibrary(",
+                ".addSharedLibrary("
+            ]
+        );
+        // Em arquivo que NÃO se chama build.zig, `fn build(x: *B)` não ativa padrões de build.
+        assert!(scan_layer2_source("/proj/outro.zig", build_src).is_empty());
+    }
+
+    #[test]
+    fn camada_2_sobre_lib_std_inteira() {
+        let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("toolchain/zig-0.17.1/lib/std");
+        if !std_dir.is_dir() {
+            return;
+        }
+        let mut files = Vec::new();
+        collect_zig_dir(&std_dir, &mut files).unwrap();
+        files.sort();
+        assert!(files.len() > 400, "poucos arquivos em lib/std: {}", files.len());
+        let mut hits = Vec::new();
+        for f in &files {
+            let src = std::fs::read_to_string(f).unwrap();
+            let rel = f.strip_prefix(&std_dir).unwrap().display().to_string();
+            for finding in scan_layer2_source(&rel, &src) {
+                hits.push(format!(
+                    "{}:{}:{} {} ({:?})",
+                    finding.file, finding.line, finding.column, finding.name, finding.card
+                ));
+            }
+        }
+        // A própria lib/std do Zig 0.17.1 tem 4 usos reais de `@typeInfo(...).Int`
+        // em código morto (`fn montgomeryReduce`, nunca chamada) em ml_dsa.zig e ml_kem.zig;
+        // nenhum outro arquivo/padrão pode acusar.
+        const CODIGO_MORTO_STD_0_17_1: &[&str] = &[
+            "crypto/ml_dsa.zig:3502:43 @typeInfo(...).Int (Some(\"type-info\"))",
+            "crypto/ml_dsa.zig:3503:41 @typeInfo(...).Int (Some(\"type-info\"))",
+            "crypto/ml_kem.zig:1901:43 @typeInfo(...).Int (Some(\"type-info\"))",
+            "crypto/ml_kem.zig:1902:41 @typeInfo(...).Int (Some(\"type-info\"))",
+        ];
+        assert_eq!(
+            hits,
+            CODIGO_MORTO_STD_0_17_1,
+            "Camada 2 acusou achados inesperados em lib/std:\n{}",
+            hits.join("\n")
+        );
+    }
+
+    #[test]
+    fn camada_1_sobre_process_dir_e_json_da_std() {
+        let Some(tc) = real_tc() else {
+            return;
+        };
+        let std_dir = tc.zig.parent().unwrap().join("lib/std");
+        for rel in ["process.zig", "Io/Dir.zig", "json.zig"] {
+            let target = std_dir.join(rel);
+            let report = scan_path(&tc, target.to_str().unwrap()).unwrap();
+            assert_eq!(report.files, 1);
+            assert!(
+                report.findings.is_empty(),
+                "achados em {rel}: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    /// Fichas cujo `before` não pode ser identificado estaticamente pelo `scan`.
+    const FICHAS_SEM_SCAN: &[(&str, &str)] = &[
+        ("fs-file-read", "file.read é método de variável local cujo tipo depende do compilador"),
+        ("fs-makepath", "makePath é método do retorno de std.fs.cwd() (o scan acusa fs-cwd)"),
+        ("fs-read-file-alloc", "readFileAlloc ainda existe com outra assinatura (o scan acusa fs-cwd)"),
+        ("http-client", "erro é campo .io faltando na literal de struct, sem API extinta no texto"),
+        ("build-root-module", ".root_source_file continua válido dentro de createModule"),
+        ("build-zon-fingerprint", "mudança está em build.zig.zon, não em arquivo .zig"),
+        ("build-zon-name", "mudança está em build.zig.zon, não em arquivo .zig"),
+        ("cast", "mudança é aridade de @intCast (1 vs 2 argumentos), não nome extinto"),
+        ("packed-union", "erro depende do @bitSizeOf dos campos da packed union"),
+    ];
+
+    #[test]
+    fn cada_ficha_com_padrao_ou_std_acha_before_e_nao_acha_after() {
+        let Some(tc) = real_tc() else {
+            return;
+        };
+        let base = std::env::temp_dir().join(format!("anvil-scan-cards-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let before_dir = base.join("before");
+        let after_dir = base.join("after");
+        for card in cards::CARDS {
+            for (root, main_src, extras) in [
+                (&before_dir, card.before, card.extra_before),
+                (&after_dir, card.after, card.extra_after),
+            ] {
+                let d = root.join(card.id);
+                std::fs::create_dir_all(&d).unwrap();
+                let main_name = if card.kind == cards::Kind::Build {
+                    "build.zig"
+                } else {
+                    "main.zig"
+                };
+                std::fs::write(d.join(main_name), main_src).unwrap();
+                for (name, content) in extras {
+                    if name.ends_with(".zig") {
+                        std::fs::write(d.join(name), content).unwrap();
+                    }
+                }
+            }
+        }
+        let rep_before = scan_path(&tc, before_dir.to_str().unwrap()).unwrap();
+        assert!(
+            !rep_before.truncated,
+            "before truncou em {} achados",
+            rep_before.findings.len()
+        );
+        for card in cards::CARDS {
+            let prefix = format!("{}/", before_dir.join(card.id).display());
+            let own = rep_before
+                .findings
+                .iter()
+                .any(|f| f.file.starts_with(&prefix) && f.card == Some(card.id));
+            if let Some((_, motivo)) = FICHAS_SEM_SCAN.iter().find(|(id, _)| *id == card.id) {
+                assert!(!motivo.is_empty());
+                assert!(!own, "ficha {} está em FICHAS_SEM_SCAN mas foi achada!", card.id);
+            } else {
+                assert!(
+                    own,
+                    "scan do before não achou a própria ficha {} (achados: {:?})",
+                    card.id,
+                    rep_before
+                        .findings
+                        .iter()
+                        .filter(|f| f.file.starts_with(&prefix))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        let rep_after = scan_path(&tc, after_dir.to_str().unwrap()).unwrap();
+        assert!(
+            rep_after.findings.is_empty(),
+            "scan do after acusou falso positivo: {:?}",
+            rep_after.findings
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn genericos_apelidos_import_direto_e_ou_bit_a_bit() {
+        let Some(tc) = real_tc() else {
+            return;
+        };
+        let file = std::env::temp_dir().join(format!("anvil-scan-gen-{}.zig", std::process::id()));
+        std::fs::write(
+            &file,
+            concat!(
+                "const std = @import(\"std\");\n",
+                "const ArrayList = std.ArrayList;\n",
+                "const Lista = std.ArrayList(u8);\n",
+                "const ws2_32 = std.os.windows.ws2_32;\n",
+                "pub fn main() !void {\n",
+                "    const gpa = std.heap.page_allocator;\n",
+                "    _ = std.ArrayList(Item).init(gpa);\n",
+                "    _ = ArrayList(u8).init(gpa);\n",
+                "    _ = Lista.init(gpa);\n",
+                "    _ = std.PriorityQueue(u8, void, menor).init(gpa, {});\n",
+                "    _ = std.PriorityDequeue(u8, void, menor).init(gpa, {});\n",
+                "    _ = std.Deque(T).naoExisteAnvil;\n",
+                "    _ = @import(\"std\").mem.split(u8, \"a b\", \" \");\n",
+                "    // Válidos: não podem ser acusados.\n",
+                "    _ = std.AutoHashMap(u32, void).init(gpa);\n",
+                "    _ = std.AutoHashMap(u32, []const u8).init(gpa);\n",
+                "    _ = std.heap.ArenaAllocator.init(gpa);\n",
+                "    // OU bit a bit após `)` não é captura: ws2_32 continua sendo seguido.\n",
+                "    const mask = (1) | ws2_32.POLL | ws2_32.IOCPARM_MASK;\n",
+                "    _ = mask;\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let rep = scan_path(&tc, file.to_str().unwrap()).unwrap();
+        let summary: Vec<(&str, Option<&str>)> = rep
+            .findings
+            .iter()
+            .map(|f| (f.name.as_str(), f.card))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("std.ArrayList(Item).init", Some("arraylist")),
+                ("std.ArrayList(u8).init", Some("arraylist")),
+                ("std.ArrayList(u8).init", Some("arraylist")),
+                ("std.PriorityQueue(u8, void, menor).init", Some("pqueue")),
+                ("std.PriorityDequeue(u8, void, menor).init", Some("pqueue")),
+                ("std.Deque(T).naoExisteAnvil", None),
+                ("std.mem.split", Some("mem-split")),
+                ("std.os.windows.ws2_32.POLL", None),
+                ("std.os.windows.ws2_32.IOCPARM_MASK", None),
+            ],
+            "achados: {summary:?}"
+        );
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn apelido_redefinido_subpastas_sugestoes_e_getstdin() {
+        let Some(tc) = real_tc() else {
+            return;
+        };
+        let base = std::env::temp_dir().join(format!("anvil-scan-misc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::create_dir_all(base.join(".oculta")).unwrap();
+        std::fs::create_dir_all(base.join("zig-out")).unwrap();
+        std::fs::create_dir_all(base.join("zig-pkg")).unwrap();
+        std::fs::write(base.join(".oculta/ign.zig"), "const x = @cImport(\"\");\n").unwrap();
+        std::fs::write(base.join("zig-out/ign.zig"), "const x = @cImport(\"\");\n").unwrap();
+        std::fs::write(base.join("zig-pkg/ign.zig"), "const x = @cImport(\"\");\n").unwrap();
+        let ext = std::env::temp_dir().join(format!("anvil-scan-sym-{}.zig", std::process::id()));
+        std::fs::write(&ext, "const x = @cImport(\"\");\n").unwrap();
+        std::os::unix::fs::symlink(&ext, base.join("link.zig")).unwrap();
+
+        std::fs::write(
+            base.join("a.zig"),
+            concat!(
+                "const std = @import(\"std\");\n",
+                "const fs = std.fs;\n",
+                "const mem = std.mem;\n",
+                "const time = std.time;\n",
+                "fn com_param(fs: anytype) void { _ = fs.cwd(); }\n",
+                "fn com_var() void { var mem: u8 = 0; _ = mem.split; }\n",
+                "fn com_cap(x: ?u8) void { if (x) |time| { _ = time.Timer; } }\n",
+                "pub fn main() !void {\n",
+                "    _ = std.io.getStdIn();\n",
+                "    _ = std.process.Initt;\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("sub/b.zig"),
+            "const std = @import(\"std\");\nconst m = std.mem;\nfn f() void { _ = m.trimLeft; }\n",
+        )
+        .unwrap();
+
+        let rep = scan_path(&tc, base.to_str().unwrap()).unwrap();
+        assert_eq!(rep.files, 2, "deveria contar só a.zig e sub/b.zig: {:?}", rep.findings);
+        assert_eq!(rep.findings.len(), 3, "achados: {:?}", rep.findings);
+        let f_in = rep.findings.iter().find(|f| f.name == "std.io").unwrap();
+        assert_eq!(f_in.card, Some("stdin-read"));
+        assert!(f_in.suggestions.is_empty());
+        assert_eq!(f_in.line, 9);
+        let f_typo = rep.findings.iter().find(|f| f.name == "std.process.Initt").unwrap();
+        assert_eq!(f_typo.card, None);
+        assert!(f_typo.suggestions.contains(&"Init".to_string()));
+        assert!(f_typo.suggestions.len() <= 3);
+        let f_trim = rep.findings.iter().find(|f| f.name == "std.mem.trimLeft").unwrap();
+        assert_eq!(f_trim.card, Some("mem-trim"));
+        assert!(f_trim.file.ends_with("sub/b.zig"));
+        assert!(matches!(
+            scan_path(&tc, "/nao-existe-anvil-scan"),
+            Err(ScanError::NotFound(_))
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_file(&ext);
+    }
+
+    #[test]
+    fn truncamento_em_200_achados_e_ficha_unica_no_json() {
+        let Some(tc) = real_tc() else {
+            return;
+        };
+        let file = std::env::temp_dir().join(format!("anvil-scan-trunc-{}.zig", std::process::id()));
+        let mut src = String::from("const std = @import(\"std\");\npub fn main() void {\n");
+        for _ in 0..205 {
+            src.push_str("    @fence(.seq_cst);\n");
+        }
+        src.push_str("}\n");
+        std::fs::write(&file, src).unwrap();
+        let rep = scan_path(&tc, file.to_str().unwrap()).unwrap();
+        assert_eq!(rep.findings.len(), MAX_FINDINGS);
+        assert!(rep.truncated);
+        let _ = std::fs::remove_file(&file);
+
+        let dup = std::env::temp_dir().join(format!("anvil-scan-dup-{}.zig", std::process::id()));
+        std::fs::write(
+            &dup,
+            concat!(
+                "const std = @import(\"std\");\n",
+                "pub fn main() void {\n",
+                "    _ = std.fs.cwd;\n",
+                "    _ = std.fs.cwd;\n",
+                "    _ = std.fs.cwd;\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let rep = scan_path(&tc, dup.to_str().unwrap()).unwrap();
+        assert_eq!(rep.findings.len(), 3);
+        assert_eq!(rep.cards.len(), 1);
+        assert_eq!(rep.cards[0].id, "fs-cwd");
+        let val = serde_json::to_value(&rep).unwrap();
+        assert!(val["findings"][0].get("suggestions").is_none());
+        let _ = std::fs::remove_file(&dup);
+    }
+}

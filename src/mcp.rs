@@ -19,6 +19,7 @@ use crate::langref::{self, LangrefError};
 use crate::lsp;
 use crate::notes;
 use crate::runner::{self, Mode, RunError, RunExeOutcome};
+use crate::scan::{self, ScanError};
 use crate::search::{self, SearchError};
 use crate::toolchain::Toolchain;
 
@@ -149,6 +150,21 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "zig_scan",
+            "description": "Varre um arquivo .zig ou pasta inteira sem compilar e lista de uma vez APIs removidas e sintaxes antigas do Zig 0.17.1 (Camada 1 via ZLS + Camada 2 simbólica). Devolve JSON compacto {\"files\", \"findings\": [{\"file\", \"line\", \"column\", \"name\", \"card\", \"suggestions\"?}], \"cards\", \"truncated\"} (teto de 200 achados; até 3 sugestões quando não há ficha). Achados não marcam isError.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": {
+                        "type": "string",
+                        "description": "Caminho do arquivo .zig ou pasta do projeto (ignora links, pastas iniciadas por ponto, zig-out e zig-pkg)."
+                    }
+                },
+                "required": ["file"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "zig_langref",
             "description": "Procura um termo na referência da linguagem Zig (doc/langref.html), sem diferenciar maiúsculas. Devolve os trechos das seções correspondentes em texto puro (título, âncora e corpo); seções cujo título contém o termo vêm primeiro. Até 8 seções de até 4000 caracteres cada.",
             "inputSchema": {
@@ -263,10 +279,11 @@ pub const INSTRUCTIONS: &str = concat!(
     "- json.stringifyAlloc -> std.json.Stringify.valueAlloc; net.Address/tcpConnectToHost -> std.Io.net.IpAddress/connect.\n",
     "- build.zig: addExecutable sem root_source_file; use b.createModule(.{.root_source_file=...}) e .root_module. build.zig.zon exige .name (enum literal) e .fingerprint.\n\n",
     "Ferramentas:\n",
-    "- zig_members('type','filter'?): PRIMEIRO lugar a olhar quando não souber o nome de um campo ou função de um tipo/namespace da std (ex.: std.process.Init, std.Io.Dir, std.ArrayList(u8)).\n",
-    "- zig_build/zig_test('file','single'?,'timeout_ms'? máx 600000): aceitam .zig/build.zig/pasta; em projeto devolvem {'project','diagnostics'} (+'cards' se API extinta; aplique 'after'); 'single':true força solto (array). zig_run('file','single'?,'timeout_ms'? padrão 7300) adiciona 'project' em projeto.\n",
-    "- zig_search('name') busca pub solto na lib/std (extinto->ficha, senão sugestões). zig_cards lista fichas. zig_notes('term') busca notas 0.15.1-0.17.0. zig_langref('term') busca referência. zig_hover('file','line','column' base 0) dá hover do ZLS. zig_fmt formata no lugar. zig_doctor confere toolchain.\n\n",
-    "Cache em $XDG_CACHE_HOME/anvil-zig (~/.cache/anvil-zig ou ANVIL_ZIG_CACHE_DIR); nada no projeto. Compilação: 120000 ms (cache pronto) ou 600000 ms (1ª vez); timeout_ms informado sempre vale. Usa maior zig/zls (ANVIL_ZIG_VERSION fixa outra). Fluxo: zig_members -> zig_build -> aplicar 'cards' -> zig_build; confirme com zig_search/zig_notes.",
+    "- zig_scan('file'): varre arquivo .zig ou pasta SEM compilar e lista de uma vez APIs removidas e sintaxes antigas com as fichas ('cards').\n",
+    "- zig_members('type','filter'?): primeiro lugar a olhar para campos/funções de um tipo ou namespace da std (ex.: std.process.Init, std.Io.Dir, std.ArrayList(u8)).\n",
+    "- zig_build/zig_test('file','single'?,'timeout_ms'? máx 600000): aceitam .zig/build.zig/pasta; em projeto devolvem {'project','diagnostics'} (+'cards' se API extinta); 'single':true força solto. zig_run('file','single'?,'timeout_ms'? padrão 7300) adiciona 'project' em projeto.\n",
+    "- zig_search('name') busca pub solto na lib/std. zig_cards lista fichas. zig_notes('term') busca notas 0.15.1-0.17.0. zig_langref('term') busca referência. zig_hover('file','line','column' base 0) dá hover do ZLS. zig_fmt formata no lugar. zig_doctor confere toolchain.\n\n",
+    "Cache em $XDG_CACHE_HOME/anvil-zig (~/.cache/anvil-zig ou ANVIL_ZIG_CACHE_DIR); nada no projeto. Compilação: 120000 ms (cache pronto) ou 600000 ms (1ª vez). Usa maior zig/zls (ANVIL_ZIG_VERSION fixa). Fluxo para código antigo: zig_scan primeiro -> aplicar as fichas -> zig_build; consulte zig_members/zig_search/zig_notes.",
 );
 
 /// Extrai o parâmetro obrigatório `file` dos argumentos da ferramenta.
@@ -570,6 +587,23 @@ fn members_tool(type_name: &str, filter: Option<&str>) -> Value {
     }
 }
 
+/// Ferramenta `zig_scan`: varredura estática sem compilar. Achados não marcam
+/// `isError`; apenas arquivo inexistente, toolchain ausente ou erro de I/O/LSP.
+fn scan_tool(file: &str) -> Value {
+    let tc = Toolchain::from_env();
+    if let Some(msg) = tc.missing_report() {
+        return tool_result(msg, true);
+    }
+    match scan::scan_path(&tc, file) {
+        Ok(report) => match serde_json::to_string(&report) {
+            Ok(text) => tool_result(text, false),
+            Err(e) => tool_result(format!("Falha ao serializar resultado: {e}"), true),
+        },
+        Err(ScanError::NotFound(p)) => tool_result(format!("Arquivo ou pasta não encontrado: {p}"), true),
+        Err(e) => tool_result(e.to_string(), true),
+    }
+}
+
 /// Ferramenta `zig_hover`: texto do hover do ZLS na posição dada.
 fn hover_tool(file: &str, line: u32, column: u32) -> Value {
     let tc = Toolchain::from_env();
@@ -620,6 +654,7 @@ fn call_tool(params: &Value) -> Result<Value, String> {
             let filter = filter_arg(&args)?;
             Ok(members_tool(ty, filter))
         }
+        "zig_scan" => Ok(scan_tool(file_arg(&args)?)),
         "zig_langref" => Ok(langref_tool(term_arg(&args)?)),
         "zig_cards" => Ok(cards_tool()),
         "zig_notes" => Ok(notes_tool(term_arg(&args)?)),
@@ -736,14 +771,14 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_exposes_eleven_tools_with_schemas() {
+    fn tools_list_exposes_twelve_tools_with_schemas() {
         let req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
         let resp = handle(req).unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
-            vec!["zig_doctor", "zig_build", "zig_test", "zig_fmt", "zig_run", "zig_search", "zig_members", "zig_langref", "zig_cards", "zig_notes", "zig_hover"]
+            vec!["zig_doctor", "zig_build", "zig_test", "zig_fmt", "zig_run", "zig_search", "zig_members", "zig_scan", "zig_langref", "zig_cards", "zig_notes", "zig_hover"]
         );
         for t in tools {
             assert_eq!(t["inputSchema"]["type"], "object");
@@ -762,7 +797,10 @@ mod tests {
         assert_eq!(members["required"], json!(["type"]));
         assert_eq!(members["properties"]["type"]["type"], "string");
         assert_eq!(members["properties"]["filter"]["type"], "string");
-        let langref = &tools[7]["inputSchema"];
+        let scan = &tools[7]["inputSchema"];
+        assert_eq!(scan["required"], json!(["file"]));
+        assert_eq!(scan["properties"]["file"]["type"], "string");
+        let langref = &tools[8]["inputSchema"];
         assert_eq!(langref["required"], json!(["term"]));
         assert_eq!(langref["properties"]["term"]["type"], "string");
     }
@@ -871,10 +909,11 @@ mod tests {
         assert!(len > 500, "guia curto demais: {len}");
         for tool in [
             "zig_doctor", "zig_build", "zig_test", "zig_fmt", "zig_run",
-            "zig_search", "zig_members", "zig_langref", "zig_cards", "zig_notes", "zig_hover",
+            "zig_search", "zig_members", "zig_scan", "zig_langref", "zig_cards", "zig_notes", "zig_hover",
         ] {
             assert!(INSTRUCTIONS.contains(tool), "falta citar {tool}");
         }
+        assert!(INSTRUCTIONS.contains("zig_scan primeiro"));
         // Os tropeços centrais da migração estão no guia, com os campos corretos do 0.17.1.
         assert!(INSTRUCTIONS.contains("Writergate"));
         assert!(INSTRUCTIONS.contains("DebugAllocator"));

@@ -838,3 +838,107 @@ fn search_nome_qualificado_sai_2_com_chamada_members() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("anvil-zig members std.process.Init"), "stderr: {stderr}");
 }
+
+#[test]
+fn members_funcao_comum_nao_sugere_u8_e_funcao_de_tipo_sugere() {
+    if !real_zls_available() {
+        return;
+    }
+    let out = run_bin(&["members", "std.Io.Dir.openFile"], Some(&real_toolchain()));
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("é uma função"), "stderr: {stderr}");
+    assert!(stderr.contains("fn openFile("), "stderr: {stderr}");
+    assert!(!stderr.contains("(u8)"), "não deve sugerir (u8): {stderr}");
+
+    let out = run_bin(&["members", "std.ArrayList"], Some(&real_toolchain()));
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("std.ArrayList(u8)"), "stderr: {stderr}");
+}
+
+// ---------- scan (Camada 1 + Camada 2) ----------
+
+#[test]
+fn scan_cli_arquivo_limpo_projeto_com_subpasta_inexistente_e_sem_zls() {
+    if !real_zls_available() {
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("anvil-cli-scan-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join("src")).unwrap();
+    fs::create_dir_all(base.join(".git")).unwrap();
+    fs::create_dir_all(base.join("zig-out")).unwrap();
+    fs::create_dir_all(base.join("zig-pkg")).unwrap();
+
+    // Arquivo limpo -> exit 0.
+    let limpo = base.join("limpo.zig");
+    fs::write(&limpo, concat!(
+        "const std = @import(\"std\");\n",
+        "// std.fs.cwd() @cImport usingnamespace void{}\n",
+        "const txt = \"std.io.getStdIn() @Type .Monotonic\";\n",
+        "pub fn main(init: std.process.Init) !void {\n",
+        "    _ = txt;\n",
+        "    try std.Io.sleep(init.io, .fromMilliseconds(1), .awake);\n",
+        "}\n",
+    )).unwrap();
+    let out = run_bin(&["scan", limpo.to_str().unwrap()], Some(&real_toolchain()));
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let payload: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(payload["files"], 1);
+    assert_eq!(payload["findings"], serde_json::json!([]));
+    assert_eq!(payload["cards"], serde_json::json!([]));
+    assert_eq!(payload["truncated"], false);
+
+    // Projeto com subpasta, pastas ignoradas, link simbólico, apelido redefinido e achados -> exit 1.
+    fs::write(base.join(".git/x.zig"), "const a = @cImport(\"\");\n").unwrap();
+    fs::write(base.join("zig-out/x.zig"), "const a = @cImport(\"\");\n").unwrap();
+    fs::write(base.join("zig-pkg/x.zig"), "const a = @cImport(\"\");\n").unwrap();
+    fs::write(base.join("src/velho.zig"), concat!(
+        "const std = @import(\"std\");\n",
+        "const fs = std.fs;\n",
+        "fn com_param(fs: anytype) void { _ = fs.cwd(); }\n",
+        "pub fn main() !void {\n",
+        "    _ = std.io.getStdIn();\n",
+        "    _ = std.io.getStdIn();\n",
+        "    _ = std.process.Initt;\n",
+        "    const v = void{};\n",
+        "    _ = v;\n",
+        "}\n",
+    )).unwrap();
+    let out = run_bin(&["scan", base.to_str().unwrap()], Some(&real_toolchain()));
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.trim().lines().count(), 1, "JSON deveria ser compacto: {stdout}");
+    let payload: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(payload["files"], 2);
+    assert_eq!(payload["truncated"], false);
+    let findings = payload["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 4, "payload: {payload}");
+    // std.io.getStdIn citado 2x -> ficha stdin-read aparece uma vez só em cards.
+    let cards = payload["cards"].as_array().unwrap();
+    let card_ids: Vec<&str> = cards.iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(card_ids, vec!["stdin-read", "void"]);
+    let typo = findings.iter().find(|f| f["name"] == "std.process.Initt").unwrap();
+    assert!(typo["card"].is_null());
+    assert!(typo["suggestions"].as_array().unwrap().iter().any(|s| s == "Init"));
+    let stdin_f = findings.iter().find(|f| f["card"] == "stdin-read").unwrap();
+    assert!(stdin_f.get("suggestions").is_none());
+
+    // Arquivo inexistente -> exit 2.
+    let out = run_bin(&["scan", "/nao-existe-anvil-cli-scan"], Some(&real_toolchain()));
+    assert_eq!(out.status.code(), Some(2));
+
+    // Sem ZLS -> exit 37 (mesmo erro que members).
+    let home = fake_toolchain("scan-nozls");
+    fs::remove_file(home.join("zls-0.17.1/zls")).unwrap();
+    let out = run_bin(&["scan", limpo.to_str().unwrap()], Some(&home));
+    assert_eq!(out.status.code(), Some(37));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Toolchain não encontrada"), "stderr: {stderr}");
+    assert!(stderr.contains("zls"), "stderr: {stderr}");
+
+    let _ = fs::remove_dir_all(&base);
+    let _ = fs::remove_dir_all(&home);
+}

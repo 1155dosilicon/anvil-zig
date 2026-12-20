@@ -10,6 +10,7 @@ mod mcp;
 mod notes;
 mod project;
 mod runner;
+mod scan;
 mod search;
 mod toolchain;
 mod update;
@@ -29,6 +30,8 @@ fn usage() {
     eprintln!("  search <nome>        Procura declarações pub pelo nome exato na biblioteca padrão");
     eprintln!("  members <tipo> [--grep <termo>]");
     eprintln!("                       Lista campos, funções e tipos de um tipo/namespace da std via ZLS");
+    eprintln!("  scan <arquivo.zig|pasta>");
+    eprintln!("                       Varre código Zig em busca de APIs removidas e sintaxes antigas (JSON)");
     eprintln!("  fmt <arquivo.zig>    Formata o arquivo no lugar com zig fmt");
     eprintln!("  langref <termo>      Procura um termo na referência da linguagem e mostra os trechos");
     eprintln!("  cards                Lista as fichas de migração 'antes -> agora' do Zig 0.17.1");
@@ -36,8 +39,8 @@ fn usage() {
     eprintln!("  update [--apply]     Compara com a estável mais nova do Zig; --apply baixa, confere");
     eprintln!("                       o sha256, instala ao lado da atual e lista as fichas vencidas");
     eprintln!("  mcp                Servidor MCP por stdio (JSON-RPC): zig_doctor, zig_build, zig_test,");
-    eprintln!("                     zig_fmt, zig_run, zig_search, zig_members, zig_langref, zig_cards,");
-    eprintln!("                     zig_notes, zig_hover");
+    eprintln!("                     zig_fmt, zig_run, zig_search, zig_members, zig_scan, zig_langref,");
+    eprintln!("                     zig_cards, zig_notes, zig_hover");
 }
 
 /// Interpreta os argumentos de build/test: um caminho (arquivo, pasta ou
@@ -155,6 +158,13 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("scan") => {
+            if args.len() != 2 {
+                eprintln!("Uso: anvil-zig scan <arquivo.zig|pasta>");
+                return ExitCode::from(2);
+            }
+            scan::run(&args[1])
+        }
         Some("fmt") => {
             if args.len() != 2 {
                 eprintln!("Uso: anvil-zig fmt <arquivo.zig>");

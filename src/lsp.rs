@@ -75,7 +75,7 @@ pub struct CompletionItem {
 }
 
 /// URI `file://` com percent-encoding dos bytes fora do conjunto seguro.
-fn file_uri(path: &Path) -> String {
+pub(crate) fn file_uri(path: &Path) -> String {
     let mut uri = String::from("file://");
     for byte in path.as_os_str().as_encoded_bytes() {
         match byte {
@@ -172,7 +172,7 @@ fn wait_response(rx: &mpsc::Receiver<Value>, id: u64, deadline: Instant) -> Resu
 
 /// Sessão ativa com o processo ZLS. O `Drop` garante que o processo filho é
 /// encerrado e colhido mesmo em caso de erro ou timeout.
-struct LspSession {
+pub(crate) struct LspSession {
     child: Child,
     stdin: ChildStdin,
     rx: mpsc::Receiver<Value>,
@@ -191,7 +191,7 @@ impl Drop for LspSession {
 
 impl LspSession {
     /// Inicia o ZLS e executa o handshake LSP (`initialize` → `initialized`).
-    fn start(tc: &Toolchain, root_uri: &str) -> Result<Self, LspError> {
+    pub(crate) fn start(tc: &Toolchain, root_uri: &str) -> Result<Self, LspError> {
         let mut child = Command::new(&tc.zls)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -304,12 +304,17 @@ impl LspSession {
         Ok(parse_completion_items(&resp["result"]))
     }
 
+    /// Consulta estática (A): membros de `expr.` em documento em memória.
+    pub(crate) fn complete_static(&mut self, expr: &str) -> Result<Vec<CompletionItem>, LspError> {
+        let text_a = format!("const std = @import(\"std\");\nconst x = {expr}.;\n");
+        let col_a = ("const x = ".len() + expr.encode_utf16().count() + 1) as u32;
+        self.complete_snippet(&text_a, 1, col_a)
+    }
+
     /// Pede completions de um tipo/namespace nas duas posições (A = estáticos/
     /// namespace; B = campos/métodos de instância) na mesma sessão.
     fn complete_type(&mut self, type_expr: &str) -> Result<(Vec<CompletionItem>, Vec<CompletionItem>), LspError> {
-        let text_a = format!("const std = @import(\"std\");\nconst x = {type_expr}.;\n");
-        let col_a = ("const x = ".len() + type_expr.encode_utf16().count() + 1) as u32;
-        let items_a = self.complete_snippet(&text_a, 1, col_a)?;
+        let items_a = self.complete_static(type_expr)?;
 
         let text_b = format!("const std = @import(\"std\");\nfn f(x: {type_expr}) void {{\n    x.;\n}}\n");
         let items_b = self.complete_snippet(&text_b, 2, 6)?;
@@ -317,7 +322,7 @@ impl LspSession {
     }
 
     /// Encerramento educado; falhas aqui não invalidam o resultado obtido.
-    fn close(mut self) {
+    pub(crate) fn close(mut self) {
         let id = self.next_id;
         self.next_id += 1;
         let _ = write_message(
@@ -527,9 +532,18 @@ fn classify(item: &CompletionItem) -> Section {
     }
 }
 
+pub(crate) fn is_fn_item(item: &CompletionItem) -> bool {
+    classify(item) == Section::Function
+}
+
+/// Verdadeiro quando o item é uma função cuja assinatura devolve `type`.
+pub(crate) fn is_type_fn_item(item: &CompletionItem) -> bool {
+    is_fn_item(item) && fn_returns_type(item.detail.as_deref())
+}
+
 /// Remove operadores/snippets artificiais que o ZLS pode devolver depois do ponto
 /// (como `.*`, `.?`, ou labels vazios).
-fn is_member_item(item: &CompletionItem) -> bool {
+pub(crate) fn is_member_item(item: &CompletionItem) -> bool {
     let mut chars = item.label.chars();
     match chars.next() {
         Some(c) if c.is_ascii_alphabetic() || c == '_' => true,
@@ -768,7 +782,7 @@ fn strip_type_args(seg: &str) -> &str {
 }
 
 /// Remove `(...)` de todos os segmentos para procurar fichas de migração.
-fn strip_all_type_args(type_expr: &str) -> String {
+pub(crate) fn strip_all_type_args(type_expr: &str) -> String {
     split_type_segments(type_expr)
         .into_iter()
         .map(strip_type_args)
@@ -787,6 +801,29 @@ fn lookup_extinct_card(type_expr: &str, failing_path: &str) -> Option<&'static C
         .or_else(|| search::extinct_card(&stripped_fail))
 }
 
+/// Verifica se uma assinatura `fn (...) <ret>` devolve exatamente `type`.
+fn fn_returns_type(detail: Option<&str>) -> bool {
+    let Some(detail) = detail else { return false };
+    let rest = match detail
+        .strip_prefix("fn ")
+        .and_then(|s| s.trim_start().strip_prefix('('))
+        .or_else(|| detail.strip_prefix("fn("))
+    {
+        Some(r) => r,
+        None => return false,
+    };
+    let mut depth = 0usize;
+    for (i, c) in rest.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' if depth == 0 => return rest[i + 1..].trim() == "type",
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Formata o erro de tipo inexistente com até 5 nomes parecidos e ficha de migração.
 fn format_not_found(
     type_expr: &str,
@@ -802,9 +839,13 @@ fn format_not_found(
                 "Não foi possível resolver os membros de '{type_expr}' ('{prefix}.{missing_ident}' existe como `{sig}`; verifique os argumentos de tipo)."
             )
         } else if classify(found) == Section::Function {
-            format!(
-                "'{type_expr}' existe em '{prefix}' ({sig}), mas é uma função — passe os argumentos de tipo se ela devolver um tipo (ex.: {type_expr}(u8))."
-            )
+            if fn_returns_type(found.detail.as_deref()) {
+                format!(
+                    "'{type_expr}' existe em '{prefix}' ({sig}), mas é uma função que devolve um tipo — passe os argumentos de tipo (ex.: {type_expr}(u8))."
+                )
+            } else {
+                format!("'{type_expr}' é uma função em '{prefix}' ({sig}), não um tipo.")
+            }
         } else {
             format!("'{type_expr}' existe em '{prefix}' ({sig}), mas não tem membros.")
         }
@@ -1159,5 +1200,31 @@ mod tests {
         assert!(msg_extinct.contains("std.Thread existe, mas não tem 'Mutex'."), "{msg_extinct}");
         assert!(msg_extinct.contains("Ficha de migração (thread-mutex)"), "{msg_extinct}");
         assert!(msg_extinct.contains("std.Io.Mutex"), "{msg_extinct}");
+    }
+
+    #[test]
+    fn format_not_found_dica_de_tipo_so_para_funcao_que_devolve_type() {
+        let items = vec![
+            CompletionItem {
+                label: "openFile".into(),
+                kind: Some(KIND_FUNCTION),
+                detail: Some("fn (dir: Dir, io: Io, sub_path: []const u8) !File".into()),
+                documentation: None,
+            },
+            CompletionItem {
+                label: "ArrayList".into(),
+                kind: Some(KIND_FUNCTION),
+                detail: Some("fn (comptime T: type) type".into()),
+                documentation: None,
+            },
+        ];
+        let fn_msg = format_not_found("std.Io.Dir.openFile", "std.Io.Dir", "openFile", &items);
+        assert!(fn_msg.contains("é uma função"), "{fn_msg}");
+        assert!(fn_msg.contains("fn openFile(dir: Dir, io: Io, sub_path: []const u8) !File"), "{fn_msg}");
+        assert!(!fn_msg.contains("(u8)"), "não deve sugerir (u8) para função comum: {fn_msg}");
+
+        let gen_msg = format_not_found("std.ArrayList", "std", "ArrayList", &items);
+        assert!(gen_msg.contains("devolve um tipo"), "{gen_msg}");
+        assert!(gen_msg.contains("std.ArrayList(u8)"), "{gen_msg}");
     }
 }

@@ -250,14 +250,32 @@ pub const EXTINCT: &[(&str, &str)] = &[
     ("getCwdAlloc", "process-cwd-path"),
     ("getEnvVarOwned", "process-env"),
     ("getEnvMap", "process-env"),
+    ("getenv", "process-env"),
     ("getStdIn", "stdin-read"),
     ("getStdOut", "stdout-print"),
     ("getStdErr", "stdout-print"),
     ("WaitGroup", "thread-pool"),
     ("milliTimestamp", "time-timestamp"),
+    ("nanoTimestamp", "time-timestamp"),
     ("fromSliceAlloc", "zon-parse"),
     ("root_source_file", "build-root-module"),
     ("@Type", "type-reify"),
+    ("@cImport", "cimport"),
+    ("@cInclude", "cimport"),
+    ("ChildProcess", "child-spawn"),
+    ("addStaticLibrary", "build-addlibrary"),
+    ("addSharedLibrary", "build-addlibrary"),
+    ("linkLibC", "build-link"),
+    ("allocPrintZ", "fmt-nomes"),
+    ("formatIntBuf", "fmt-nomes"),
+    ("fmtSliceHexLower", "fmt-nomes"),
+    ("fmtSliceHexUpper", "fmt-nomes"),
+    ("FormatOptions", "format"),
+    ("selfExePath", "fs-absolute"),
+    ("selfExePathAlloc", "fs-absolute"),
+    ("trimLeft", "mem-trim"),
+    ("trimRight", "mem-trim"),
+    ("rand", "rand"),
 ];
 
 /// Ficha do nome extinto, se houver. Nomes simples (`argsAlloc`) ou
@@ -280,6 +298,16 @@ pub fn extinct_card(name: &str) -> Option<&'static Card> {
             ("std.net", "net-connect"),
             ("std.Thread.sleep", "thread-sleep"),
             ("Thread.sleep", "thread-sleep"),
+            ("std.time.sleep", "thread-sleep"),
+            ("time.sleep", "thread-sleep"),
+            ("std.posix.getenv", "process-env"),
+            ("posix.getenv", "process-env"),
+            ("std.process.getEnvMap", "process-env"),
+            ("process.getEnvMap", "process-env"),
+            ("std.process.args", "process-args"),
+            ("process.args", "process-args"),
+            ("std.json.stringify", "json-stringify"),
+            ("json.stringify", "json-stringify"),
             ("std.process.Child.run", "child-run"),
             ("process.Child.run", "child-run"),
             ("Child.run", "child-run"),
@@ -288,6 +316,8 @@ pub fn extinct_card(name: &str) -> Option<&'static Card> {
             ("Child.init", "child-spawn"),
             ("std.Thread.Mutex", "thread-mutex"),
             ("Thread.Mutex", "thread-mutex"),
+            ("std.Thread.Condition", "thread-condition"),
+            ("Thread.Condition", "thread-condition"),
             ("std.Thread.Pool", "thread-pool"),
             ("Thread.Pool", "thread-pool"),
             ("std.time.Timer", "time-timer"),
@@ -302,6 +332,32 @@ pub fn extinct_card(name: &str) -> Option<&'static Card> {
             ("net.Address", "net-listen"),
             ("std.net.Address.parseIp", "net-listen"),
             ("std.zon.parse.fromSliceAlloc", "zon-parse"),
+            ("std.fs.openFileAbsolute", "fs-absolute"),
+            ("fs.openFileAbsolute", "fs-absolute"),
+            ("std.mem.copy", "mem-copy"),
+            ("mem.copy", "mem-copy"),
+            ("std.mem.split", "mem-split"),
+            ("mem.split", "mem-split"),
+            ("std.mem.tokenize", "mem-split"),
+            ("mem.tokenize", "mem-split"),
+            ("std.rand", "rand"),
+            ("std.crypto.random", "random-io"),
+            ("crypto.random", "random-io"),
+            ("std.Build.args", "build-args"),
+            ("Build.args", "build-args"),
+            ("std.Build.Graph.env_map", "build-environ"),
+            ("Build.Graph.env_map", "build-environ"),
+            ("std.Build.Step.Compile.linkLibC", "build-link"),
+            ("std.Build.Step.Compile.linkSystemLibrary", "build-link"),
+            ("std.Build.Step.Compile.addIncludePath", "build-link"),
+            ("std.Build.Step.Compile.addCSourceFile", "build-link"),
+            ("std.Build.Step.Compile.addObjectFile", "build-link"),
+            ("std.ArrayList.init", "arraylist"),
+            ("ArrayList.init", "arraylist"),
+            ("std.PriorityQueue.init", "pqueue"),
+            ("PriorityQueue.init", "pqueue"),
+            ("std.PriorityDequeue.init", "pqueue"),
+            ("PriorityDequeue.init", "pqueue"),
         ];
         qualified.iter().find(|(n, _)| *n == name).map(|(_, id)| *id)
     });
@@ -667,6 +723,21 @@ mod tests {
         assert_eq!(extinct_card("std.fs.Dir").unwrap().id, "fs-cwd");
         assert_eq!(extinct_card("std.fs.File").unwrap().id, "fs-file-read");
         assert_eq!(extinct_card("@Type").unwrap().id, "type-reify");
+        assert_eq!(extinct_card("std.time.sleep").unwrap().id, "thread-sleep");
+        assert_eq!(extinct_card("nanoTimestamp").unwrap().id, "time-timestamp");
+        assert_eq!(extinct_card("std.posix.getenv").unwrap().id, "process-env");
+        assert_eq!(extinct_card("getEnvMap").unwrap().id, "process-env");
+        assert_eq!(extinct_card("std.process.args").unwrap().id, "process-args");
+        assert_eq!(extinct_card("std.ChildProcess").unwrap().id, "child-spawn");
+        assert_eq!(extinct_card("std.json.stringify").unwrap().id, "json-stringify");
+        assert_eq!(extinct_card("std.Thread.Condition").unwrap().id, "thread-condition");
+        assert_eq!(extinct_card("std.mem.split").unwrap().id, "mem-split");
+        assert_eq!(extinct_card("std.mem.trimLeft").unwrap().id, "mem-trim");
+        assert_eq!(extinct_card("std.crypto.random").unwrap().id, "random-io");
+        assert_eq!(extinct_card("std.rand").unwrap().id, "rand");
+        assert_eq!(extinct_card("std.ArrayList.init").unwrap().id, "arraylist");
+        assert_eq!(extinct_card("std.PriorityQueue.init").unwrap().id, "pqueue");
+        assert_eq!(extinct_card("std.PriorityDequeue.init").unwrap().id, "pqueue");
         // Nomes vivos não têm ficha.
         assert!(extinct_card("ArrayList").is_none());
         assert!(extinct_card("NaoExisteAnvilZig").is_none());

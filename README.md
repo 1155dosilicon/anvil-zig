@@ -1,12 +1,12 @@
 # anvil-zig
 
 Ferramenta de apoio ao desenvolvimento [Zig](https://ziglang.org) em Linux:
-compila, testa, formata, executa, consulta a biblioteca padrão, lista
-membros de tipos/namespaces da `std` via ZLS, consulta a referência da
-linguagem e as notas de versão oficiais, mostra fichas de migração
-"antes -> agora" das APIs que mudaram no Zig 0.17.1, sugere substitutos
-para nomes extintos, verifica atualizações do Zig e faz hover via ZLS —
-pela linha de comando ou como servidor MCP.
+compila, testa, formata, executa, varre código antigo sem compilar, consulta
+a biblioteca padrão, lista membros de tipos/namespaces da `std` via ZLS,
+consulta a referência da linguagem e as notas de versão oficiais, mostra
+fichas de migração "antes -> agora" das APIs que mudaram no Zig 0.17.1,
+sugere substitutos para nomes extintos, verifica atualizações do Zig e faz
+hover via ZLS — pela linha de comando ou como servidor MCP.
 
 - Linguagem: Rust (edition 2021). Dependências: apenas `serde` e `serde_json`.
 - Toolchain: Zig e ZLS resolvidos em `toolchain/` — por padrão a maior versão
@@ -87,6 +87,7 @@ anvil-zig <comando>
 | `test <alvo> [--single] [--timeout-ms N]` | Testa. Com projeto usa `zig build test`; senão `zig test`. |
 | `search <nome>` | Procura declarações `pub` pelo nome exato na biblioteca padrão (`lib/std`). Nome extinto devolve a ficha de migração correspondente; sem ficha, sugere nomes parecidos. Nomes qualificados (com ponto) saem com 2 sugerindo `members`. |
 | `members <tipo> [--grep <termo>]` | Lista campos, funções e tipos/constantes de um tipo ou namespace da `std` (ex.: `std.process.Init`, `std.Io.Dir`, `std.ArrayList(u8)`) via autocompletar do ZLS em documento em memória. |
+| `scan <arquivo.zig \| pasta>` | Varre código Zig sem compilar e lista de uma vez APIs removidas (via ZLS) e sintaxes antigas (padrões simbólicos), com as fichas de migração correspondentes. |
 | `fmt <arquivo.zig>` | Formata o arquivo no lugar com `zig fmt`. |
 | `langref <termo>` | Procura um termo na referência da linguagem (`doc/langref.html`) e mostra os trechos em texto puro. |
 | `cards` | Lista as fichas de migração "antes -> agora" do Zig 0.17.1 como JSON (não precisa da toolchain). |
@@ -141,7 +142,17 @@ artefato é deixado ao lado dos fontes.
   menos, mostra a documentação inteira deles indentada embaixo; sem
   casamento, avisa quantos membros o tipo tem (exit 0). Tipo inexistente
   sai com código 1 dizendo até onde o caminho existe, com até 5 nomes
-  parecidos do último trecho válido e a ficha de migração, se houver.
+  parecidos do último trecho válido e a ficha de migração, se houver. Para
+  uma função que não devolve `type`, informa que é função e mostra a
+  assinatura.
+- `scan`: stdout é JSON compacto
+  `{"files", "findings": [{"file", "line", "column", "name", "card", "suggestions"?}], "cards", "truncated"}`
+  (linha e coluna contam de 1; teto de 200 achados; cada ficha citada
+  aparece uma vez só em `cards`; `suggestions` só aparece quando não há
+  ficha, com até 3 nomes parecidos do trecho válido). Em pastas, percorre
+  todos os `.zig` sem seguir links simbólicos e sem entrar em pastas
+  iniciadas por ponto, `zig-out` e `zig-pkg`. Sai com 0 sem achados, 1 com
+  achados (ou erro), 2 se o caminho não existe e 37 sem o ZLS.
 - `fmt`: stdout é `{"changed", "diagnostics"}`. Erro de sintaxe sai com
   código 1, mantém o arquivo intacto e traz diagnósticos localizados.
 - `langref`: stdout é texto puro com os trechos das seções que contêm o
@@ -153,10 +164,12 @@ artefato é deixado ao lado dos fontes.
   (`[{"id", "before", "after", "explanation", "source"}]`): `before` é o
   trecho antigo que não compila mais, `after` o equivalente que compila no
   Zig 0.17.1 e `source` a origem (notas oficiais ou arquivo da `lib/std`).
-  São **38 fichas verificadas**, cobrindo Writergate (`std.Io`),
+  São **62 fichas verificadas**, cobrindo Writergate (`std.Io`),
   `std.fs` → `std.Io.Dir`, argumentos de processo, alocadores, threads,
-  `Child`, `ArrayList`, tempo, `@Type`, JSON/ZON e `build.zon`. Os dois
-  lados de cada ficha são verificados contra o Zig instalado pelos testes
+  `Child`, `ArrayList`, `PriorityQueue`, listas intrusivas, `BitSet`/`EnumSet`,
+  `mem`/`fmt`, tempo, `@Type`/`@typeInfo`/`@cImport`, `async`/`await`,
+  `errdefer`, `void{}`, `packed union`, JSON/ZON e `build.zig`/`build.zon`. Os
+  dois lados de cada ficha são verificados contra o Zig instalado pelos testes
   (o `before` precisa falhar e o `after` compilar); as reprovadas ficam
   registradas em `FICHAS-PENDENTES.md`.
 - `notes`: stdout é texto puro com os trechos das seções das notas oficiais
@@ -175,7 +188,7 @@ Códigos de saída:
 | Código | Significado |
 |---|---|
 | 0 | Sucesso. |
-| 1 | Falha de compilação/teste/formatação, tipo inexistente em `members`, erro de I/O ou falha do `update` (rede, índice, sha256). |
+| 1 | Falha de compilação/teste/formatação, achados em `scan`, tipo inexistente em `members`, erro de I/O ou falha do `update` (rede, índice, sha256). |
 | 2 | Uso incorreto (argumentos faltando/sobrando, arquivo inexistente, comando desconhecido). |
 | 37 | Toolchain não encontrada. |
 
@@ -188,10 +201,10 @@ anvil-zig mcp
 JSON-RPC 2.0 por stdio, uma mensagem por linha; stdout é reservado ao
 protocolo. Suporta `initialize` (versão `2024-11-05`), `ping`, `tools/list`
 e `tools/call`. O `initialize` devolve um campo `instructions` com um guia
-curto (≤ 2500 caracteres) das mudanças de API e do fluxo de migração
-(`zig_build` → fichas → corrigir → `zig_build`). O stdin fechado (EOF)
-encerra o servidor. Erros de ferramenta viram `isError: true` no resultado;
-o servidor continua rodando.
+curto (≤ 2500 caracteres) das mudanças de API e do fluxo de migração para
+código antigo (`zig_scan` primeiro → aplicar as fichas → `zig_build`). O
+stdin fechado (EOF) encerra o servidor. Erros de ferramenta viram
+`isError: true` no resultado; o servidor continua rodando.
 
 Exemplo de configuração em um cliente MCP:
 
@@ -218,8 +231,9 @@ Exemplo de configuração em um cliente MCP:
 | `zig_run` | `file`, `timeout_ms`, `single` (opcionais) | `{"exit_code", "timed_out", "stdout", "stderr", "diagnostics"}`; no modo projeto acrescenta `"project"`. |
 | `zig_search` | `name` | `{"matches", "truncated", "cards", "suggestions"}` com declarações `pub` da `lib/std`; nome extinto traz a ficha, sem ficha traz sugestões. Nome qualificado (com ponto) devolve `isError` com a chamada pronta de `zig_members`. |
 | `zig_members` | `type`, `filter` (opcional) | Campos, funções e tipos/constantes de um tipo/namespace da `std` em texto puro compacto via ZLS; com `filter` deixando até 5 membros, mostra a documentação inteira. Tipo inexistente devolve `isError` com prefixo válido, até 5 nomes parecidos e ficha de migração. |
+| `zig_scan` | `file` | Varre um `.zig` ou pasta sem compilar e devolve JSON compacto `{"files", "findings", "cards", "truncated"}` (teto de 200 achados; até 3 sugestões sem ficha). Achados não marcam `isError`. |
 | `zig_langref` | `term` | Trechos da referência da linguagem em texto puro (título, âncora e corpo). |
-| `zig_cards` | — | Array JSON com as 38 fichas de migração "antes -> agora" (`id`, `before`, `after`, `explanation`, `source`). |
+| `zig_cards` | — | Array JSON com as 62 fichas de migração "antes -> agora" (`id`, `before`, `after`, `explanation`, `source`). |
 | `zig_notes` | `term` | Trechos das notas de versão oficiais (0.15.1 a 0.17.0) em texto puro, com a versão em cada cabeçalho. |
 | `zig_hover` | `file`, `line`, `column` | Texto do hover do ZLS (assinatura e documentação) na posição. |
 
@@ -255,8 +269,9 @@ Detalhes das fichas de migração (`zig_cards`, `cards` e o anexo em
   oficiais ou arquivo da `lib/std`). Os dois lados são compilados de
   verdade nos testes com o Zig instalado: o `before` precisa falhar e o
   `after` compilar; ficha reprovada vai para `FICHAS-PENDENTES.md`.
-- São 38 fichas verificadas; os testes compilam os dois lados de todas em
-  paralelo (no máximo 4 compilações simultâneas).
+- São 62 fichas verificadas; os testes compilam os dois lados de todas em
+  paralelo (no máximo 4 compilações simultâneas, com `-fno-emit-bin` nas
+  fichas de arquivo único e fila compartilhada entre as threads).
 - Quando `zig_build` ou `zig_test` falha com um erro que casa uma ficha
   (ex.: `struct 'fs' has no member named 'cwd'`), o JSON passa a ser
   `{"diagnostics": [...], "cards": [...]}` (no modo projeto, com `project`
