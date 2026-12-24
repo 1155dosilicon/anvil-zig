@@ -258,6 +258,50 @@ fn simbolos_atravessam_modulos_e_rename_mantem_o_projeto_compilando() {
 }
 
 #[test]
+fn rename_com_build_zig_quebrado_nao_grava_troca_parcial() {
+    if !available() {
+        return;
+    }
+    let p = Dir::project("rename-build");
+    fs::write(p.0.join("build.zig"), format!("{BUILD}comptime {{ @compileError(\"x\"); }}\n")).unwrap();
+    let mut m = Mcp::start();
+    let mut args = json!({"file": p.path("src/util.zig"), "line": 3, "column": 8, "new_name": "somar"});
+    let refs = m.json("zig_references", json!({"file": p.path("src/util.zig"), "line": 3, "column": 8}));
+    assert!(refs["warning"].as_str().unwrap().contains("build.zig"), "{refs}");
+    let dry = m.json("zig_rename", args.clone());
+    assert!(dry["warning"].as_str().unwrap().contains("build.zig"), "{dry}");
+    args["apply"] = true.into();
+    let (err, text) = m.call("zig_rename", args);
+    assert!(err && text.contains("Nada foi alterado"), "{text}");
+    assert_eq!(fs::read_to_string(p.path("src/util.zig")).unwrap(), UTIL);
+    assert_eq!(fs::read_to_string(p.path("src/main.zig")).unwrap(), MAIN);
+}
+
+#[test]
+fn rename_recusa_nome_que_colide_ou_sombreia() {
+    if !available() {
+        return;
+    }
+    let src = "fn um() u8 {\n    const local: u8 = 1;\n    return local;\n}\nfn dois() u8 {\n    return um();\n}\npub fn main() void {\n    _ = dois();\n}\n";
+    let p = Dir::new("colide", &[("a.zig", src)]);
+    let file = p.path("a.zig");
+    let mut m = Mcp::start();
+    // Mesmo nome no arquivo, e função que passaria a ser sombreada por um local.
+    for (line, new) in [(1, "dois"), (5, "local")] {
+        let mut args = json!({"file": file, "line": line, "column": 4, "new_name": new});
+        let dry = m.json("zig_rename", args.clone());
+        assert!(dry["warning"].as_str().unwrap().contains(new), "{dry}");
+        args["apply"] = true.into();
+        let (err, text) = m.call("zig_rename", args);
+        assert!(err && text.contains("Nada foi alterado"), "{text}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), src);
+    }
+    let v = m.json("zig_rename", json!({"file": file, "line": 1, "column": 4, "new_name": "tres", "apply": true}));
+    assert!(v["applied"] == true && v.get("warning").is_none(), "{v}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), src.replace("um()", "tres()"));
+}
+
+#[test]
 fn ping_e_cancelamento_durante_uma_execucao() {
     if !available() {
         return;

@@ -1016,6 +1016,7 @@ fn run_zig_captured(cmd: &mut Command, work: &Path, timeout: Duration) -> Result
 
 /// Converte a saída do Zig em `RunOutcome` (diagnósticos estruturados),
 /// com caminhos absolutos e tratamento de tempo limite e limite de saída.
+#[allow(clippy::too_many_arguments)]
 fn outcome_from_output(
     zr: ZigRun,
     mode: Mode,

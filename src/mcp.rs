@@ -328,12 +328,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "zig_references",
-            "description": "Usos de um símbolo no projeto inteiro, cada um conferido pelo ZLS (não é busca de texto). Devolve JSON {\"name\", \"definition\", \"references\": [{\"file\", \"line\", \"column\", \"text\"}]}; \"unverified\" lista ocorrências do nome que o ZLS não resolveu, para conferir à mão. Em arquivo solto, procura nele e no que ele importa.",
+            "description": "Usos de um símbolo no projeto inteiro, cada um conferido pelo ZLS (não é busca de texto). Devolve JSON {\"name\", \"definition\", \"references\": [{\"file\", \"line\", \"column\", \"text\"}]}; \"unverified\" lista ocorrências do nome que o ZLS não resolveu, para conferir à mão; \"warning\" avisa que o build.zig não carregou. Em arquivo solto, procura nele e no que ele importa.",
             "inputSchema": symbol_schema
         },
         {
             "name": "zig_rename",
-            "description": "Renomeia um símbolo do seu código em todos os usos que zig_references confirma. Sem 'apply' só mostra as trocas. Não mexe nos \"unverified\". Depois de aplicar, rode zig_build e zig_test.",
+            "description": "Renomeia um símbolo do seu código em todos os usos que zig_references confirma. Sem 'apply' só mostra as trocas. Não mexe nos \"unverified\". 'apply' é recusado, sem gravar nada, se o build.zig não carregar e faltarem usos ou se o nome novo colidir com outro; sem ele, o motivo vem em \"warning\". Depois de aplicar, rode zig_build e zig_test.",
             "inputSchema": rename_schema
         }
     ])
@@ -1516,13 +1516,11 @@ mod tests {
             let resp = handle(&req.to_string()).unwrap();
             assert_eq!(resp["error"]["code"], -32602, "stdin={bad}");
         }
-        for bad in [json!(42)] {
-            let req = json!({
-                "jsonrpc": "2.0", "id": 15, "method": "tools/call",
-                "params": {"name": "zig_run", "arguments": {"file": "x.zig", "bin": bad}}
-            });
-            let resp = handle(&req.to_string()).unwrap();
-            assert_eq!(resp["error"]["code"], -32602, "bin={bad}");
-        }
+        let req = json!({
+            "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+            "params": {"name": "zig_run", "arguments": {"file": "x.zig", "bin": 42}}
+        });
+        let resp = handle(&req.to_string()).unwrap();
+        assert_eq!(resp["error"]["code"], -32602, "bin=42");
     }
 }

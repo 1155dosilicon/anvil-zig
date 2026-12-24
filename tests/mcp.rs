@@ -1842,11 +1842,13 @@ fn lote_responde_em_uma_lista_so_com_os_pedidos() {
         .as_bytes(),
     );
     assert_eq!(resps.len(), 2, "{resps:?}");
-    let lote = resps[0].as_array().unwrap();
+    // Cada linha é atendida em paralelo: as respostas podem trocar de ordem.
+    let lote = resps.iter().find_map(Value::as_array).unwrap();
+    let vazia = resps.iter().find(|r| r.is_object()).unwrap();
     assert_eq!(lote.len(), 2);
     assert_eq!(lote[0]["id"], 1);
     assert_eq!(lote[1]["error"]["code"], -32601);
-    assert_eq!(resps[1]["error"]["code"], -32600, "lista vazia é inválida");
+    assert_eq!(vazia["error"]["code"], -32600, "lista vazia é inválida");
 }
 
 #[test]

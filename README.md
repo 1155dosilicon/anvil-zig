@@ -282,8 +282,8 @@ Adicione ao `mcp_config.json` (Antigravity, Claude Code, SiliconFlower ou outro 
 | `zig_notes` | `term` | Trechos das notas oficiais (`0.17.0` → `0.15.1`) em texto puro (teto 9000 chars + até 15 outras seções). |
 | `zig_hover` | `file`, `line`, `column` | Hover do ZLS (`line` e `column` base 1, coluna em bytes); sem símbolo, devolve a linha de código. |
 | `zig_definition` | `file`, `line`, `column` | Onde o símbolo foi declarado: `{"file", "line", "column", "text"}`. |
-| `zig_references` | `file`, `line`, `column` | Usos no projeto inteiro, cada um conferido pelo ZLS; `"unverified"` traz os que ele não resolveu. |
-| `zig_rename` | `file`, `line`, `column`, `new_name`, `apply?` | Renomeia os usos confirmados. Sem `apply`, só mostra as trocas. |
+| `zig_references` | `file`, `line`, `column` | Usos no projeto inteiro, cada um conferido pelo ZLS; `"unverified"` traz os que ele não resolveu e `"warning"` avisa se faltam usos porque o `build.zig` não carregou. |
+| `zig_rename` | `file`, `line`, `column`, `new_name`, `apply?` | Renomeia os usos confirmados. Sem `apply`, só mostra as trocas. Se o `build.zig` não carregar e faltarem usos, ou se o nome novo colidir com outro (`zig ast-check`), o `apply` é recusado sem gravar nada e a prévia traz `"warning"`. |
 
 <details>
 <summary><b>🔬 Detalhes internos das ferramentas MCP</b></summary>

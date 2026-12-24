@@ -1,6 +1,6 @@
 [package]
 name = "anvil-zig"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Ferramenta de apoio ao desenvolvimento Zig (Linux)"
 license = "GPL-3.0-or-later"

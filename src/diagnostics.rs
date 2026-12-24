@@ -512,10 +512,8 @@ fn split_test_cmd_footer(line: &str) -> Option<(&str, String)> {
     let body = line[idx + MARK.len()..].strip_suffix(':')?;
     let reason = if let Some(sig) = body.strip_prefix("terminated with signal ") {
         format!("sinal {sig}")
-    } else if let Some(code) = body.strip_prefix("failed with exit code ") {
-        format!("código {code}")
     } else {
-        return None;
+        format!("código {}", body.strip_prefix("failed with exit code ")?)
     };
     Some((&line[..idx], reason))
 }

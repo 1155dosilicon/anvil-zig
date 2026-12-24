@@ -1004,7 +1004,6 @@ pub fn build(b: *std.Build) void {
 }
 "#), ("main.zig", r#"pub fn main() void {}
 "#)],
-        ..BASE
     },
     Card {
         id: "build-lazy-path",
@@ -1041,7 +1040,6 @@ pub fn build(b: *std.Build) void {
         kind: Kind::Build,
         extra_before: &[("main.zig", "pub fn main() void {}\n")],
         extra_after: &[("main.zig", "pub fn main() void {}\n")],
-        ..BASE
     },
     Card {
         id: "build-zon-fingerprint",
@@ -1177,7 +1175,6 @@ pub fn build(b: *std.Build) void {
         kind: Kind::Build,
         extra_before: &[("main.zig", "pub fn main() void {}\n")],
         extra_after: &[("main.zig", "pub fn main() void {}\n")],
-        ..BASE
     },
     Card {
         id: "async",
@@ -1236,7 +1233,6 @@ pub fn build(b: *std.Build) void {
         kind: Kind::Build,
         extra_before: &[("main.zig", "pub fn main() void {}\n")],
         extra_after: &[("main.zig", "pub fn main() void {}\n")],
-        ..BASE
     },
     Card {
         id: "bitset",
@@ -1334,7 +1330,6 @@ pub fn build(b: *std.Build) void {
             ("a.h", "int q(void);\n"),
             ("main.zig", "const c = @import(\"c\");\npub fn main() void {\n    _ = c.q();\n}\n"),
         ],
-        ..BASE
     },
     Card {
         id: "thread-condition",
@@ -1385,7 +1380,6 @@ pub fn build(b: *std.Build) void {
         kind: Kind::Build,
         extra_before: &[("main.zig", "pub fn main() void {}\n")],
         extra_after: &[("main.zig", "pub fn main() void {}\n")],
-        ..BASE
     },
     Card {
         id: "errdefer",
@@ -1590,7 +1584,6 @@ pub fn build(b: *std.Build) void {
             ("a.h", "int q(void);\n"),
             ("main.zig", "extern fn q() c_int;\npub fn main() void {\n    _ = q();\n}\n"),
         ],
-        ..BASE
     },
     Card {
         id: "linkedlist",

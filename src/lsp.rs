@@ -705,10 +705,7 @@ pub(crate) fn is_type_fn_item(item: &CompletionItem) -> bool {
 /// (como `.*`, `.?`, ou labels vazios).
 pub(crate) fn is_member_item(item: &CompletionItem) -> bool {
     let mut chars = item.label.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => true,
-        _ => false,
-    }
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
 }
 
 /// Conta os parâmetros de uma assinatura `fn (...) ...`, respeitando
@@ -1307,7 +1304,13 @@ pub struct References {
     /// Havia ocorrências demais: a lista está incompleta.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// Presente quando faltam usos porque o `build.zig` não carregou.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
+
+/// Tentativas de `references` quando a carga do `build.zig` falha no meio.
+const REFERENCES_ATTEMPTS: usize = 3;
 
 /// Caminho de um URI `file://`.
 fn uri_path(uri: &str) -> Option<PathBuf> {
@@ -1393,7 +1396,21 @@ pub fn definition(tc: &Toolchain, file_arg: &str, line: u32, column: u32) -> Res
 /// Usos do símbolo no projeto inteiro (em arquivo solto, nele e no que ele
 /// importa). O `references` do ZLS deixa de fora usos em outros arquivos, então
 /// cada ocorrência do nome é conferida pela definição dela.
+///
+/// O `build.zig` pode só ser carregado ao abrir outro arquivo do projeto, e essa
+/// carga às vezes aborta com o computador ocupado: nesse caso, tenta de novo.
 pub fn references(tc: &Toolchain, file_arg: &str, line: u32, column: u32) -> Result<References, LspError> {
+    let mut refs = references_once(tc, file_arg, line, column)?;
+    for _ in 1..REFERENCES_ATTEMPTS {
+        if refs.warning.is_none() {
+            break;
+        }
+        refs = references_once(tc, file_arg, line, column)?;
+    }
+    Ok(refs)
+}
+
+fn references_once(tc: &Toolchain, file_arg: &str, line: u32, column: u32) -> Result<References, LspError> {
     let (mut sess, open) = open_file(tc, file_arg)?;
     let mut texts = HashMap::new();
     let name = scan::ident_under(&open.source, line, column)
@@ -1441,8 +1458,12 @@ pub fn references(tc: &Toolchain, file_arg: &str, line: u32, column: u32) -> Res
             }
         }
     }
+    let warning = (sess.build == BuildLoad::Failed && !unverified.is_empty()).then(|| {
+        "O ZLS não conseguiu carregar o build.zig: faltam usos, listados em \"unverified\". Confira com zig_build."
+            .to_string()
+    });
     sess.close();
-    Ok(References { name, definition, references: found, unverified, truncated })
+    Ok(References { name, definition, references: found, unverified, truncated, warning })
 }
 
 /// Resultado de `rename`.
@@ -1455,10 +1476,36 @@ pub struct Rename {
     /// Ocorrências que o ZLS não resolveu e que não foram trocadas.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unverified: Vec<Place>,
+    /// Por que `apply` seria recusado.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// Primeiro erro que o `zig ast-check` acusa no texto, se houver.
+fn ast_error(tc: &Toolchain, text: &str) -> Result<Option<String>, LspError> {
+    let fail = |e: std::io::Error| LspError::Io(format!("Falha ao rodar zig ast-check: {e}"));
+    let mut child = Command::new(&tc.zig)
+        .args(["ast-check", "--color", "off"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(fail)?;
+    // O ast-check lê a entrada inteira antes de escrever: não há impasse.
+    let sent = child.stdin.take().map_or(Ok(()), |mut stdin| stdin.write_all(text.as_bytes()));
+    let out = child.wait_with_output().map_err(fail)?;
+    sent.map_err(fail)?;
+    if out.status.success() {
+        return Ok(None);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let first = stderr.lines().find(|l| l.contains(": error: ")).unwrap_or("erro desconhecido");
+    Ok(Some(first.trim_start_matches("<stdin>:").to_string()))
 }
 
 /// Renomeia um símbolo do usuário em todos os usos confirmados. Sem `apply`,
-/// só mostra o que mudaria.
+/// só mostra o que mudaria. Recusa gravar se faltam usos por causa do
+/// `build.zig` ou se o nome novo colide com outro.
 pub fn rename(
     tc: &Toolchain, file_arg: &str, line: u32, column: u32, new_name: &str, apply: bool,
 ) -> Result<Rename, LspError> {
@@ -1476,21 +1523,32 @@ pub fn rename(
             refs.name, refs.definition.file
         ));
     }
-    if apply {
-        let mut by_file: HashMap<&str, Vec<&Place>> = HashMap::new();
-        for r in &refs.references {
-            by_file.entry(&r.file).or_default().push(r);
+    let mut by_file: HashMap<&str, Vec<(u32, u32)>> = HashMap::new();
+    for r in &refs.references {
+        by_file.entry(&r.file).or_default().push((r.line, r.column));
+    }
+    // Monta e confere tudo antes de gravar, para não parar no meio.
+    let mut warning = refs.warning;
+    let mut ready = Vec::new();
+    for (file, spots) in by_file {
+        let old = std::fs::read_to_string(file)
+            .map_err(|e| LspError::Io(format!("Falha ao ler {file}: {e}")))?;
+        let Some(new) = scan::replace_idents(&old, &spots, &refs.name, new_name) else {
+            return Err(LspError::Io(format!("{file} mudou durante a renomeação; nada foi alterado.")));
+        };
+        if warning.is_none() {
+            // Um arquivo que já tinha erro não diz nada sobre o nome novo.
+            if let Some(error) = ast_error(tc, &new)? {
+                if ast_error(tc, &old)?.is_none() {
+                    warning = Some(format!("O nome '{new_name}' quebraria o código: {file}:{error}"));
+                }
+            }
         }
-        // Monta tudo antes de gravar, para não parar no meio.
-        let mut ready = Vec::new();
-        for (file, places) in by_file {
-            let old = std::fs::read_to_string(file)
-                .map_err(|e| LspError::Io(format!("Falha ao ler {file}: {e}")))?;
-            let spots: Vec<_> = places.iter().map(|p| (p.line, p.column)).collect();
-            let Some(new) = scan::replace_idents(&old, &spots, &refs.name, new_name) else {
-                return Err(LspError::Io(format!("{file} mudou durante a renomeação; nada foi alterado.")));
-            };
-            ready.push((file, new));
+        ready.push((file, new));
+    }
+    if apply {
+        if let Some(reason) = warning {
+            return refuse(format!("{reason}\nNada foi alterado."));
         }
         for (file, text) in ready {
             std::fs::write(file, text)
@@ -1503,6 +1561,7 @@ pub fn rename(
         to: new_name.to_string(),
         edits: refs.references,
         unverified: refs.unverified,
+        warning,
     })
 }
 
