@@ -13,12 +13,14 @@
 //! servidor MCP; `run`, `run_fmt` e `run_cli` são os wrappers do CLI. O cache
 //! local e global ficam em `crate::cache` (persistente, compartilhado).
 
+use std::cell::RefCell;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::cache;
@@ -44,11 +46,32 @@ const STREAM_HEAD_BYTES: usize = 24 * 1024;
 const STREAM_TAIL_BYTES: usize = 8 * 1024;
 
 const SIGINT: i32 = 2;
+const SIGKILL: i32 = 9;
 /// Prazo para o programa do `run` encerrar por conta própria após o Ctrl+C
 /// (salvar dados, fechar conexões) antes de ser morto.
 const SIGINT_GRACE: Duration = Duration::from_secs(10);
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// Pedido de cancelamento do trabalho desta thread (ver [`with_cancel`]).
+    static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Roda `f` de modo que ligar `flag`, de outra thread, encerre os processos que
+/// `f` estiver esperando. Usado pelo servidor MCP (`notifications/cancelled`).
+pub fn with_cancel<T>(flag: Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
+    CANCEL.with(|c| *c.borrow_mut() = Some(flag));
+    let out = f();
+    CANCEL.with(|c| *c.borrow_mut() = None);
+    out
+}
+
+/// Pediram para parar: Ctrl+C no CLI ou cancelamento no MCP.
+fn stop_requested() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst)
+        || CANCEL.with(|c| c.borrow().as_ref().is_some_and(|f| f.load(Ordering::SeqCst)))
+}
 
 extern "C" {
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
@@ -148,7 +171,7 @@ impl Mode {
 }
 
 /// Opções de build/test: forçar arquivo solto e limite de tempo.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Options {
     /// `true` compila o arquivo solto mesmo dentro de um projeto.
     pub single: bool,
@@ -158,11 +181,78 @@ pub struct Options {
     /// usa o padrão adaptativo (120000 ms com cache pronto, 600000 ms na
     /// primeira vez). `Some` vale sempre como foi passado.
     pub timeout: Option<Duration>,
+    pub flags: BuildFlags,
 }
 
-impl Default for Options {
-    fn default() -> Self {
-        Self { single: false, libc: false, timeout: None }
+/// Modos de otimização do Zig.
+pub const OPTIMIZE_MODES: &[&str] = &["debug", "safe", "fast", "small"];
+
+/// Opções repassadas ao compilador ou ao `build.zig`.
+#[derive(Debug, Clone, Default)]
+pub struct BuildFlags {
+    /// Um de [`OPTIMIZE_MODES`].
+    pub optimize: Option<String>,
+    /// Alvo, como `x86_64-windows`.
+    pub target: Option<String>,
+    /// Opções do build.zig no formato `nome` ou `nome=valor` (com ou sem `-D`).
+    pub defines: Vec<String>,
+    /// Passo do build.zig no lugar do padrão.
+    pub step: Option<String>,
+    /// Só roda os testes cujo nome contém este texto.
+    pub filter: Option<String>,
+}
+
+impl BuildFlags {
+    /// Confere os valores antes de chamar o Zig: nada aqui pode virar outra
+    /// opção da linha de comando.
+    fn check(&self, project: bool) -> Result<(), RunError> {
+        let bad = |m: String| Err(RunError::Usage(m));
+        if let Some(o) = self.optimize.as_deref().filter(|o| !OPTIMIZE_MODES.contains(o)) {
+            return bad(format!("Otimização inválida: '{o}'. Use {}.", OPTIMIZE_MODES.join(", ")));
+        }
+        if let Some(t) = self.target.as_deref().filter(|t| t.is_empty() || t.starts_with('-')) {
+            return bad(format!("Alvo inválido: '{t}'. Exemplo: x86_64-windows."));
+        }
+        if !project && (self.step.is_some() || !self.defines.is_empty()) {
+            return bad("As opções -D e o passo só valem em projeto (com build.zig).".into());
+        }
+        if let Some(s) = self.step.as_deref().filter(|s| s.is_empty() || s.starts_with('-')) {
+            return bad(format!("Passo inválido: '{s}'."));
+        }
+        for d in &self.defines {
+            let name = d.strip_prefix("-D").unwrap_or(d).split('=').next().unwrap_or_default();
+            if name.is_empty() || name.starts_with('-') {
+                return bad(format!("Opção inválida: '{d}'. Use nome ou nome=valor."));
+            }
+        }
+        Ok(())
+    }
+
+    fn add_to_file(&self, cmd: &mut Command, mode: Mode) {
+        if let Some(o) = &self.optimize {
+            cmd.arg(format!("-O{o}"));
+        }
+        if let Some(t) = &self.target {
+            cmd.arg("-target").arg(t);
+        }
+        if let Some(f) = self.filter.as_ref().filter(|_| mode == Mode::Test) {
+            cmd.arg("--test-filter").arg(f);
+        }
+    }
+
+    fn add_to_project(&self, cmd: &mut Command, mode: Mode) {
+        if let Some(o) = &self.optimize {
+            cmd.arg(format!("-Doptimize={o}"));
+        }
+        if let Some(t) = &self.target {
+            cmd.arg(format!("-Dtarget={t}"));
+        }
+        for d in &self.defines {
+            cmd.arg(format!("-D{}", d.strip_prefix("-D").unwrap_or(d)));
+        }
+        if let Some(f) = self.filter.as_ref().filter(|_| mode == Mode::Test) {
+            cmd.arg(format!("-Dtest-filter={f}"));
+        }
     }
 }
 
@@ -175,6 +265,8 @@ pub enum RunError {
     NotAProject(String),
     /// Pediram libc para um projeto, onde quem decide é o build.zig.
     LibcInProject,
+    /// Opção com valor inválido ou fora de lugar.
+    Usage(String),
     /// O argumento é uma pasta onde só um arquivo serve (`fmt`).
     IsDirectory(String),
     /// Falha de I/O (diretório temporário, spawn do Zig, etc.).
@@ -197,7 +289,7 @@ impl std::fmt::Display for RunError {
             RunError::IsDirectory(arg) => {
                 write!(f, "{arg} é uma pasta; informe um arquivo .zig.")
             }
-            RunError::Io(msg) => f.write_str(msg),
+            RunError::Io(msg) | RunError::Usage(msg) => f.write_str(msg),
         }
     }
 }
@@ -217,6 +309,8 @@ pub struct RunOutcome {
     /// Ressalva de um sucesso que não verificou o código (ver
     /// [`NOTHING_COMPILED`] e [`NO_TESTS`]).
     pub warning: Option<&'static str>,
+    /// Diagnósticos além do teto, que ficaram de fora.
+    pub omitted: usize,
 }
 
 /// Ressalva do `build` de projeto que deu certo sem compilar nada.
@@ -235,6 +329,68 @@ const NO_TESTS: &str = "nenhum teste rodou: não há testes no arquivo raiz. O Z
 
 /// Ressalva do `test` em que todos os testes devolveram `error.SkipZigTest`.
 const ALL_SKIPPED: &str = "nenhum teste rodou até o fim: todos foram pulados (error.SkipZigTest).";
+
+/// Ressalva do `test` com filtro que não achou teste nenhum.
+const NO_FILTER_MATCH: &str = "nenhum teste rodou: nenhum tem o texto do filtro no nome.";
+
+/// Ressalvas de um arquivo do projeto que o build não alcançou: o sucesso do
+/// projeto não diz nada sobre ele.
+const FILE_NOT_BUILT: &str = "este arquivo não foi verificado: nenhum módulo compilado pelo \
+    build.zig o importa. Ligue-o ao projeto com @import ou no build.zig, ou compile só ele \
+    com a opção single.";
+const FILE_NOT_TESTED: &str = "os testes deste arquivo não rodaram: ele não faz parte do módulo \
+    raiz de nenhum addTest do build.zig. Ligue-o ao passo test, ou rode só ele com a opção single.";
+
+/// Prefixo das linhas do `--verbose`, com os comandos que o Zig executou.
+const VERBOSE: &str = "info(verbose): ";
+
+/// Separa da saída os comandos mostrados pelo `--verbose`.
+fn split_verbose(stderr: &str) -> (String, Vec<&str>) {
+    let mut rest = String::with_capacity(stderr.len());
+    let mut commands = Vec::new();
+    for line in stderr.split_inclusive('\n') {
+        match line.strip_prefix(VERBOSE) {
+            Some(cmd) => commands.push(cmd.trim_end()),
+            None => rest.push_str(line),
+        }
+    }
+    (rest, commands)
+}
+
+/// Arquivos raiz (`-Mnome=caminho`) de um comando do Zig, na ordem.
+fn module_roots(command: &str) -> Vec<&str> {
+    command
+        .split(" -M")
+        .skip(1)
+        .filter_map(|m| m.split_once('=').map(|(_, path)| path.split(" -").next().unwrap_or(path)))
+        .collect()
+}
+
+/// Ressalva quando `file` não foi alcançado pelos comandos do build. Um teste
+/// só é coletado no módulo raiz do `zig test`, não nos que ele importa por nome.
+fn unreached_warning(mode: Mode, file: &Path, project: &Path, commands: &[&str]) -> Option<&'static str> {
+    let mut roots = Vec::new();
+    for cmd in commands.iter().filter(|c| !c.contains(" -M@build=")) {
+        let found = module_roots(cmd);
+        match mode {
+            Mode::Build => roots.extend(found),
+            Mode::Test if cmd.contains("zig test ") => roots.extend(found.first()),
+            Mode::Test => {}
+        }
+    }
+    if roots.is_empty() {
+        return None;
+    }
+    if mode == Mode::Build {
+        roots.push("build.zig");
+    }
+    let roots: Vec<PathBuf> =
+        roots.iter().filter_map(|r| std::fs::canonicalize(project.join(r)).ok()).collect();
+    (!crate::scan::reachable_files(&roots).contains(file)).then_some(match mode {
+        Mode::Build => FILE_NOT_BUILT,
+        Mode::Test => FILE_NOT_TESTED,
+    })
+}
 
 /// Separa o resumo do `zig build --summary all` (passos e contagem de testes)
 /// do resto da saída.
@@ -283,6 +439,37 @@ fn single_test_warning(stderr: &str) -> Option<&'static str> {
         return Some(NO_TESTS);
     }
     (last.starts_with("0 passed; ") && last.ends_with(" skipped; 0 failed.")).then_some(ALL_SKIPPED)
+}
+
+/// O que os testes imprimiram em um sucesso, sem as linhas do executor de testes
+/// (`1/2 a.test.x...OK`, `All 2 tests passed.`). `None` se nada sobrou.
+pub fn test_output(stderr: &str) -> Option<String> {
+    let mut out = String::new();
+    // Em projeto, o Zig põe antes o caminho do passo: `test` / `+- run test stderr`.
+    let is_tree = |l: &str| l.trim_start().starts_with("+- ");
+    let lines: Vec<&str> = stderr.lines().collect();
+    for (i, &line) in lines.iter().enumerate() {
+        if is_tree(line) || lines.get(i + 1).is_some_and(|n| is_tree(n)) || line.starts_with("failed command: ") {
+            continue;
+        }
+        let mut text = line;
+        if let Some((count, rest)) = line.split_once(' ') {
+            let numbered = count.split_once('/').is_some_and(|(a, b)| {
+                [a, b].iter().all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+            });
+            if let Some((_, printed)) = rest.split_once("...").filter(|_| numbered) {
+                text = printed;
+            }
+        }
+        let summary = text.starts_with("All ") && text.ends_with(" passed.")
+            || text.contains(" passed; ") && text.ends_with(" failed.");
+        if summary || matches!(text, "" | "OK" | "SKIP") {
+            continue;
+        }
+        out.push_str(text.strip_suffix("OK").unwrap_or(text));
+        out.push('\n');
+    }
+    (!out.trim().is_empty()).then(|| truncate_stream_text(out.trim_end()))
 }
 
 /// Resultado do `zig fmt` sobre um arquivo (formatação no lugar).
@@ -347,6 +534,7 @@ pub struct RunExeOptions<'a> {
     pub bin: Option<&'a str>,
     pub args: &'a [String],
     pub stdin: Option<&'a str>,
+    pub flags: BuildFlags,
 }
 
 /// Opções do comando `run` no CLI.
@@ -355,6 +543,7 @@ pub struct CliRunOptions {
     pub libc: bool,
     pub bin: Option<String>,
     pub args: Vec<String>,
+    pub flags: BuildFlags,
 }
 
 /// Resultado de compilar-e-rodar: ou a compilação falhou (diagnósticos),
@@ -377,7 +566,8 @@ static RUN_COUNTER: AtomicU64 = AtomicU64::new(0);
 enum Target {
     /// `libc`: ligar com a libc (`-lc`).
     File { path: PathBuf, libc: bool },
-    Project(PathBuf),
+    /// `file`: arquivo do projeto que foi pedido, quando não a pasta.
+    Project { root: PathBuf, file: Option<PathBuf> },
 }
 
 /// Resolve o argumento em arquivo solto ou projeto. A pasta precisa conter
@@ -389,7 +579,7 @@ fn resolve_target(arg: &str, single: bool, libc: bool) -> Result<Target, RunErro
     if path.is_dir() {
         return match project::find_project(&path) {
             Some(_) if libc => Err(RunError::LibcInProject),
-            Some(p) => Ok(Target::Project(p)),
+            Some(p) => Ok(Target::Project { root: p, file: None }),
             None => Err(RunError::NotAProject(arg.to_string())),
         };
     }
@@ -398,7 +588,11 @@ fn resolve_target(arg: &str, single: bool, libc: bool) -> Result<Target, RunErro
     }
     if !single {
         if let Some(p) = project::find_project(&path) {
-            return if libc { Err(RunError::LibcInProject) } else { Ok(Target::Project(p)) };
+            if libc {
+                return Err(RunError::LibcInProject);
+            }
+            let file = Some(path).filter(|f| *f != p.join("build.zig"));
+            return Ok(Target::Project { root: p, file });
         }
     }
     Ok(Target::File { path, libc })
@@ -775,9 +969,13 @@ fn spawn_captured(
     let mut output_limit = false;
     let status = loop {
         match child.try_wait().map_err(io_err)? {
-            Some(s) => break Some(s),
+            Some(s) => {
+                // O que o programa deixou rodando em segundo plano morre com ele.
+                unsafe { kill(-(child.id() as i32), SIGKILL) };
+                break Some(s);
+            }
             None => {
-                if INTERRUPTED.load(Ordering::SeqCst) {
+                if stop_requested() {
                     kill_tree(&mut child);
                     break None;
                 }
@@ -869,6 +1067,7 @@ fn outcome_from_output(
             timed_out: true,
             output_limit: false,
             warning: None,
+            omitted: 0,
         };
     }
     if zr.output_limit {
@@ -888,6 +1087,7 @@ fn outcome_from_output(
             timed_out: false,
             output_limit: true,
             warning: None,
+            omitted: 0,
         };
     }
     if zr.status.map(|s| s.success()).unwrap_or(false) {
@@ -913,6 +1113,7 @@ fn outcome_from_output(
             timed_out: false,
             output_limit: false,
             warning,
+            omitted: 0,
         };
     }
 
@@ -971,6 +1172,9 @@ fn outcome_from_output(
     for d in diags.iter_mut().filter(|d| d.detail.is_none() && needs_libc(&d.message)) {
         d.detail = Some(if project.is_some() { LIBC_HINT_PROJECT } else { LIBC_HINT_FILE }.into());
     }
+    for d in diags.iter_mut().filter(|d| d.message == "invalid option: \"test-filter\"") {
+        d.detail = Some(FILTER_HINT.into());
+    }
     let diagnostics_parsed = !diags.is_empty();
     if diags.is_empty() {
         diags.push(Diagnostic {
@@ -996,6 +1200,7 @@ fn outcome_from_output(
         timed_out: false,
         output_limit: false,
         warning: None,
+        omitted: 0,
     }
 }
 
@@ -1013,7 +1218,7 @@ fn add_cache(cmd: &mut Command, local: &Path, global: &Path) {
 pub fn execute(mode: Mode, tc: &Toolchain, arg: &str, opts: Options) -> Result<RunOutcome, RunError> {
     let target = resolve_target(arg, opts.single, opts.libc)?;
     let work = temp_workdir()?;
-    let result = execute_inner(mode, tc, &target, &work, opts.timeout);
+    let result = execute_inner(mode, tc, &target, &work, opts.timeout, &opts.flags);
     let _ = std::fs::remove_dir_all(&work);
     result
 }
@@ -1021,6 +1226,10 @@ pub fn execute(mode: Mode, tc: &Toolchain, arg: &str, opts: Options) -> Result<R
 const LIBC_HINT_FILE: &str = "falta a libc: use --libc (no MCP, libc: true)";
 const LIBC_HINT_PROJECT: &str =
     "falta a libc: acrescente .link_libc = true ao b.createModule do build.zig";
+
+const FILTER_HINT: &str = "o filtro vai para o build.zig como -Dtest-filter. Declare a opção: \
+    const filters = b.option([]const []const u8, \"test-filter\", \"Filtra os testes\") orelse &.{}; \
+    e passe .filters = filters ao b.addTest. Ou rode só o arquivo com a opção single.";
 
 /// Erros do Zig que só dizem que a libc não foi pedida.
 fn needs_libc(message: &str) -> bool {
@@ -1038,7 +1247,9 @@ fn execute_inner(
     target: &Target,
     work: &Path,
     timeout: Option<Duration>,
+    flags: &BuildFlags,
 ) -> Result<RunOutcome, RunError> {
+    flags.check(matches!(target, Target::Project { .. }))?;
     let (local, global) =
         cache::ensure().map_err(|e| RunError::Io(format!("Falha ao criar cache: {e}")))?;
     let kind = target_kind(target);
@@ -1061,22 +1272,25 @@ fn execute_inner(
             if *libc {
                 cmd.arg("-lc");
             }
+            flags.add_to_file(&mut cmd, mode);
             add_cache(&mut cmd, &local, &global);
             (cmd, base, file.clone(), None)
         }
-        Target::Project(proj) => {
+        Target::Project { root: proj, .. } => {
             let mut cmd = Command::new(&tc.zig);
             cmd.arg("build");
-            if let Some(step) = mode.build_step() {
+            if let Some(step) = mode.build_step().or(flags.step.as_deref()) {
                 cmd.arg(step);
             }
+            flags.add_to_project(&mut cmd, mode);
             if mode == Mode::Test && tc.supports_test_timeout() {
                 let ms = per_test_timeout_ms(timeout.as_millis() as u64);
                 cmd.arg("--test-timeout").arg(format!("{ms}ms"));
             }
             // `--summary all` lista os passos: mostra se algo foi mesmo
-            // compilado ou testado.
-            cmd.args(["--summary", "all", "--color", "off", REFERENCE_TRACE])
+            // compilado ou testado. `--verbose` mostra os módulos de cada passo,
+            // mesmo dos que vêm do cache.
+            cmd.args(["--summary", "all", "--verbose", "--color", "off", REFERENCE_TRACE])
                 .arg("--prefix")
                 .arg(work.join("out"))
                 .current_dir(proj);
@@ -1089,8 +1303,24 @@ fn execute_inner(
             (cmd, proj.clone(), proj.join("build.zig"), Some(proj.clone()))
         }
     };
-    let zr = run_zig_captured(&mut cmd, work, timeout)?;
-    let outcome = outcome_from_output(zr, mode, tc, &base, &fallback, project, timeout, ready);
+    let mut zr = run_zig_captured(&mut cmd, work, timeout)?;
+    let mut unreached = None;
+    if let Target::Project { root, file } = target {
+        let (rest, commands) = split_verbose(&zr.stderr);
+        unreached = file.as_ref().and_then(|f| unreached_warning(mode, f, root, &commands));
+        zr.stderr = rest;
+    }
+    let mut outcome = outcome_from_output(zr, mode, tc, &base, &fallback, project, timeout, ready);
+    if flags.step.is_some() && outcome.warning == Some(NOTHING_COMPILED) {
+        outcome.warning = None;
+    }
+    if flags.filter.is_some() && outcome.warning == Some(NO_TESTS) {
+        outcome.warning = Some(NO_FILTER_MATCH);
+    }
+    if outcome.success && outcome.warning.is_none() {
+        outcome.warning = unreached;
+    }
+    outcome.omitted = diagnostics::cap_diagnostics(&mut outcome.diagnostics);
     // Compilação com sucesso: marca o cache global como pronto para este
     // modo/versão, para as próximas usarem o limite padrão menor. Se nada foi
     // compilado, o cache continua como estava.
@@ -1105,7 +1335,7 @@ fn execute_inner(
 fn target_kind(target: &Target) -> &'static str {
     match target {
         Target::File { .. } => "file",
-        Target::Project(_) => "project",
+        Target::Project { .. } => "project",
     }
 }
 
@@ -1240,11 +1470,12 @@ fn prepare_run(
     target: &Target,
     work: &Path,
     bin: Option<&str>,
+    flags: &BuildFlags,
 ) -> Result<PrepareOutcome, RunError> {
     if matches!(target, Target::File { .. }) && bin.is_some() {
         return Ok(PrepareOutcome::BinError(BinError::OnlyForProject));
     }
-    let outcome = execute_inner(Mode::Build, tc, target, work, None)?;
+    let outcome = execute_inner(Mode::Build, tc, target, work, None, flags)?;
     if !outcome.success {
         return Ok(PrepareOutcome::CompileFailed(outcome));
     }
@@ -1259,7 +1490,7 @@ fn prepare_run(
                 ran: None,
             }))
         }
-        Target::Project(proj) => {
+        Target::Project { root: proj, .. } => {
             let bin_dir = out.join("bin");
             let bins = list_executables(&bin_dir);
             match select_executable(&bins, bin) {
@@ -1286,7 +1517,12 @@ fn prepare_run(
 }
 
 /// Monta o `Command` final a partir de um `PreparedRun` e dos argumentos.
-fn command_for_prepared(tc: &Toolchain, prepared: &PreparedRun, args: &[String]) -> Command {
+fn command_for_prepared(
+    tc: &Toolchain,
+    prepared: &PreparedRun,
+    args: &[String],
+    flags: &BuildFlags,
+) -> Command {
     match prepared {
         PreparedRun::Binary { bin, cwd, .. } => {
             let mut cmd = Command::new(bin);
@@ -1300,6 +1536,7 @@ fn command_for_prepared(tc: &Toolchain, prepared: &PreparedRun, args: &[String])
                 .arg("--prefix")
                 .arg(prefix)
                 .current_dir(proj);
+            flags.add_to_project(&mut cmd, Mode::Build);
             add_cache(&mut cmd, local, global);
             if !args.is_empty() {
                 cmd.arg("--").args(args);
@@ -1329,12 +1566,12 @@ fn run_exe_inner(
     work: &Path,
     opts: &RunExeOptions<'_>,
 ) -> Result<RunExeOutcome, RunError> {
-    let prepared = match prepare_run(tc, target, work, opts.bin)? {
+    let prepared = match prepare_run(tc, target, work, opts.bin, &opts.flags)? {
         PrepareOutcome::Ready(p) => p,
         PrepareOutcome::CompileFailed(outcome) => return Ok(RunExeOutcome::CompileFailed(outcome)),
         PrepareOutcome::BinError(err) => return Ok(RunExeOutcome::BinError(err)),
     };
-    let mut cmd = command_for_prepared(tc, &prepared, opts.args);
+    let mut cmd = command_for_prepared(tc, &prepared, opts.args, &opts.flags);
     let mut report = exec_with_timeout(&mut cmd, opts.stdin, opts.timeout, work)?;
     match prepared {
         PreparedRun::Binary { project, ran, .. } => {
@@ -1363,7 +1600,7 @@ fn run_exe_inner(
 fn report_run_error(err: RunError) -> ExitCode {
     eprintln!("{err}");
     match err {
-        RunError::FileNotFound(_) | RunError::NotAProject(_) | RunError::LibcInProject | RunError::IsDirectory(_) => ExitCode::from(2),
+        RunError::FileNotFound(_) | RunError::NotAProject(_) | RunError::LibcInProject | RunError::Usage(_) | RunError::IsDirectory(_) => ExitCode::from(2),
         RunError::Io(_) => ExitCode::FAILURE,
     }
 }
@@ -1400,6 +1637,9 @@ pub fn run_fmt(file_arg: &str) -> ExitCode {
 /// Monta o JSON de falha do comando `build` (compartilhado com `anvil-zig run`).
 fn build_failure_payload(outcome: &RunOutcome) -> serde_json::Value {
     let cards = crate::cards::matching_cards(&outcome.diagnostics);
+    if outcome.omitted > 0 {
+        eprintln!("Aviso: mais {} erros ficaram de fora.", outcome.omitted);
+    }
     if let Some(proj) = &outcome.project {
         if cards.is_empty() {
             serde_json::json!({ "project": proj, "diagnostics": outcome.diagnostics })
@@ -1474,7 +1714,7 @@ pub fn run_cli(arg: &str, opts: CliRunOptions) -> ExitCode {
 }
 
 fn run_cli_inner(tc: &Toolchain, target: &Target, work: &Path, opts: &CliRunOptions) -> ExitCode {
-    let prepared = match prepare_run(tc, target, work, opts.bin.as_deref()) {
+    let prepared = match prepare_run(tc, target, work, opts.bin.as_deref(), &opts.flags) {
         Ok(PrepareOutcome::Ready(p)) => p,
         Ok(PrepareOutcome::CompileFailed(outcome)) => {
             if INTERRUPTED.load(Ordering::SeqCst) {
@@ -1492,7 +1732,7 @@ fn run_cli_inner(tc: &Toolchain, target: &Target, work: &Path, opts: &CliRunOpti
     if INTERRUPTED.load(Ordering::SeqCst) {
         return ExitCode::from((128 + SIGINT) as u8);
     }
-    let mut cmd = command_for_prepared(tc, &prepared, &opts.args);
+    let mut cmd = command_for_prepared(tc, &prepared, &opts.args, &opts.flags);
     let mut child = match cmd
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -1571,6 +1811,24 @@ fn print_json(value: &serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbose_separa_comandos_e_raizes_dos_modulos() {
+        let (rest, cmds) = split_verbose(
+            "a\ninfo(verbose): /z/zig build-exe -Odebug --dep u -Mroot=src/a b.zig -Odebug -Mu=src/u.zig --name x\nb\n",
+        );
+        assert_eq!(rest, "a\nb\n");
+        assert_eq!(module_roots(cmds[0]), ["src/a b.zig", "src/u.zig"]);
+        // Sem raiz conhecida não dá para afirmar nada.
+        assert_eq!(unreached_warning(Mode::Build, Path::new("/x.zig"), Path::new("/"), &["zig build-exe a.c"]), None);
+    }
+
+    #[test]
+    fn test_output_tira_as_linhas_do_executor() {
+        assert_eq!(test_output("1/1 a.test.x...OK\nAll 1 tests passed.\n"), None);
+        assert_eq!(test_output("1/2 a.test.x...V=1\nOK\n2/2 a.test.y...SKIP\n1 passed; 1 skipped; 0 failed.\n").as_deref(), Some("V=1"));
+        assert_eq!(test_output("test\n+- run test stderr\nOLA\nfailed command: /x\n\n").as_deref(), Some("OLA"));
+    }
 
     #[test]
     fn relocate_std_test_frames_aponta_para_o_fonte_do_projeto() {

@@ -6,7 +6,7 @@
 
 **Ferramenta de apoio ao desenvolvimento [Zig](https://ziglang.org) em Linux — pela CLI ou como servidor MCP.**
 
-Compila, testa, executa, formata, varre código legado sem compilar, consulta a `std` / ZLS / `langref` / notas oficiais e entrega **89 fichas de migração verificadas** para o Zig 0.17.1.
+Compila, testa, executa, formata, varre código legado sem compilar, consulta a `std` / ZLS / `langref` / notas oficiais e entrega **90 fichas de migração verificadas** para o Zig 0.17.1.
 
 [![Rust](https://img.shields.io/badge/Rust-edition_2021-orange?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![Zig](https://img.shields.io/badge/Zig-0.17.1-f7a41d?logo=zig&logoColor=white)](https://ziglang.org)
@@ -14,7 +14,7 @@ Compila, testa, executa, formata, varre código legado sem compilar, consulta a 
 [![Protocolo](https://img.shields.io/badge/MCP-stdio_JSON--RPC_2.0-4c8bf5)](#-servidor-mcp)
 [![Licença](https://img.shields.io/badge/licen%C3%A7a-GPL--3.0--or--later-2ea44f)](LICENSE)
 
-[**🚀 Instalação**](#-instalação-rápida) · [**🧰 Comandos CLI**](#-comandos-cli) · [**🤖 Servidor MCP**](#-servidor-mcp) · [**📇 Fichas (89)**](#-fichas-de-migração) · [**⚖️ Licença**](#-licença)
+[**🚀 Instalação**](#-instalação-rápida) · [**🧰 Comandos CLI**](#-comandos-cli) · [**🤖 Servidor MCP**](#-servidor-mcp) · [**📇 Fichas (90)**](#-fichas-de-migração) · [**⚖️ Licença**](#-licença)
 
 </div>
 
@@ -28,7 +28,7 @@ Compila, testa, executa, formata, varre código legado sem compilar, consulta a 
 | **🩺 Diagnósticos precisos** | Caminhos absolutos, notas do compilador, erros sem localização (link, passo inexistente, pânico no `build.zig`), erros dentro da `std` apontados para a linha do usuário, e classificação de falhas de teste (falha, vazamento, pânico/sinal, `std.log.err`, travamento). |
 | **🔍 Varredura e migração** | `scan` detecta APIs removidas (via ZLS), métodos antigos em valores, builtins extintos ou com contagem antiga de argumentos, *clobbers* de `asm` em texto, tags antigas de `switch (@typeInfo(T))` e sintaxes legadas — tudo sem compilar. |
 | **📚 Consulta integrada** | `search` (declarações `pub` da `lib/std` e *builtins*), `members` (membros de tipos/namespaces via ZLS em memória), `hover` (LSP), `langref` (referência da linguagem) e `notes` (notas oficiais 0.15.1–0.17.0 embutidas). |
-| **📇 89 fichas verificadas** | Pares `"antes -> agora"` compilados de verdade nos testes contra o Zig 0.17.1 (`before` precisa falhar; `after` precisa compilar), anexados automaticamente quando `build`/`test`/`run` falham em APIs quebradas. |
+| **📇 90 fichas verificadas** | Pares `"antes -> agora"` compilados de verdade nos testes contra o Zig 0.17.1 (`before` precisa falhar; `after` precisa compilar), anexados automaticamente quando `build`/`test`/`run` falham em APIs quebradas. |
 | **🔄 Atualização segura** | `update` compara com a estável mais nova no índice oficial do Zig; `--apply` baixa, confere o SHA-256, instala ao lado da versão atual e reporta fichas vencidas. |
 
 ## 🏗️ Arquitetura
@@ -39,7 +39,7 @@ flowchart LR
     Anvil["anvil-zig (CLI / MCP stdio)"]
     Zig["Zig 0.17.x (build / test / fmt / std / langref)"]
     ZLS["ZLS (LSP em memória: hover / members / scan)"]
-    Data["Dados embutidos (89 fichas + notas 0.15.1–0.17.0)"]
+    Data["Dados embutidos (90 fichas + notas 0.15.1–0.17.0)"]
     Cache["Cache XDG (~/.cache/anvil-zig)"]
 
     Client -->|"CLI ou JSON-RPC 2.0"| Anvil
@@ -77,7 +77,7 @@ install -Dm755 target/release/anvil-zig ~/.local/bin/anvil-zig
 cargo test
 ```
 
-> Os testes de integração que dependem da toolchain real são pulados automaticamente quando ela não está instalada.
+> Os testes usam a toolchain de `$ANVIL_ZIG_HOME` ou da pasta `toolchain/`. Sem ela, `cargo test` falha avisando; para rodar só os testes que não precisam dela, defina `ANVIL_ZIG_TESTES_SEM_TOOLCHAIN=1`.
 
 Verifique se tudo está pronto:
 
@@ -150,7 +150,7 @@ anvil-zig <comando>
 | `scan <arquivo.zig \| pasta>` | Varre código Zig sem compilar e reporta APIs removidas, métodos antigos em valores, builtins/clobbers/tags antigos e sintaxes legadas, com fichas correspondentes. |
 | `fmt <arquivo.zig>` | Formata o arquivo no lugar com `zig fmt`. |
 | `langref <termo>` | Busca um termo em `doc/langref.html` (`h2`/`h3`/`h4`) e mostra os trechos em texto puro (teto de 9000 caracteres). |
-| `cards [--grep <termo>]` | Lista as 89 fichas de migração `"antes -> agora"` em JSON (`--grep` filtra e limita a 8; não exige toolchain). |
+| `cards [--grep <termo>]` | Lista as 90 fichas de migração `"antes -> agora"` em JSON (`--grep` filtra e limita a 8; não exige toolchain). |
 | `notes <termo>` | Busca um termo nas notas de versão oficiais (`0.17.0`, `0.16.0`, `0.15.1`) embutidas em texto puro (teto de 9000 caracteres; não exige toolchain). |
 | `update [--apply]` | Compara com a estável mais nova do Zig; `--apply` baixa, confere SHA-256, instala ao lado da atual e lista fichas vencidas. |
 | `mcp` | Inicia o servidor MCP por `stdio` (JSON-RPC 2.0). |
@@ -181,6 +181,10 @@ anvil-zig <comando>
 - **Avisos de verificação vazia:**
   - `build` cujo passo padrão não compila nada sai com `0` e traz `"warning"` (ex.: biblioteca que só tem passo `test`).
   - `test` bem-sucedido sem rodar testes (nenhum coletado, todos pulados ou passo `test` vazio) avisa em `stderr` e em `"warning"` (no projeto na CLI, e também em arquivo solto no `zig_test` do MCP). Executores de teste customizados não recebem falso aviso.
+
+- **Opções de compilação** (`build`, `test` e `run`): `--optimize debug|safe|fast|small`, `--target ALVO` e, em projeto, `-Dnome=valor`. `--step PASSO` vale no `build` e `--filter TEXTO` no `test` (em projeto vira `-Dtest-filter`, que o `build.zig` precisa declarar).
+- **Arquivo fora do build:** ao pedir um `.zig` de um projeto que nenhum módulo compilado importa (ou que não está no módulo raiz de nenhum `addTest`), o sucesso traz `"warning"`: aquele arquivo não foi verificado.
+- **Teto de 50 diagnósticos**, os primeiros de cada arquivo; o resto é contado em `stderr` (no MCP, em `"omitted"`).
 
 #### `run`
 - Reaproveita o mesmo fluxo de projeto/escolha de executável do `zig_run`.
@@ -218,7 +222,7 @@ anvil-zig <comando>
 - Nenhum trecho também é sucesso (`exit 0`).
 
 #### `cards`
-- Sem opção: array JSON formatado com todas as 89 fichas (`[{"id", "before", "after", "explanation", "source"}]`).
+- Sem opção: array JSON formatado com todas as 90 fichas (`[{"id", "before", "after", "explanation", "source"}]`).
 - Com `--grep <termo>`: até 8 fichas inteiras que casam em `id`, `explanation` ou `before` (id exato traz só aquela), indicando quantas ficaram de fora.
 
 #### `update`
@@ -239,6 +243,7 @@ Servidor **JSON-RPC 2.0** por `stdio`, uma mensagem por linha (`stdout` reservad
 - **Versões do protocolo:** `2025-11-25`, `2025-06-18`, `2025-03-26` e `2024-11-05` (pedida outra, responde com a mais nova).
 - **Recursos do transporte:** `initialize`, `ping`, `tools/list`, `tools/call` e lotes JSON-RPC.
 - **Robustez:** linha inválida (inclusive fora de UTF-8) devolve `-32700` e o servidor segue rodando; parâmetro fora do `inputSchema` é rejeitado com `-32602` listando os aceitos; `EOF` encerra com limpeza.
+- **Chamadas em paralelo:** até 4 ferramentas ao mesmo tempo; `ping` responde durante uma compilação e `notifications/cancelled` encerra os processos da chamada, que fica sem resposta. As respostas podem sair fora da ordem dos pedidos. Se o cliente some, tudo é encerrado.
 - **Respostas compactas:** todas as respostas JSON das ferramentas MCP são compactas (uma linha) para economizar tokens; na CLI seguem formatadas (exceto `scan`).
 - **`instructions` no `initialize`:** guia curto (≤ 4000 caracteres) com o essencial das mudanças de API do Zig 0.17.1 e o fluxo recomendado (`zig_scan` → aplicar fichas → `zig_build`).
 
@@ -260,22 +265,25 @@ Adicione ao `mcp_config.json` (Antigravity, Claude Code, SiliconFlower ou outro 
 }
 ```
 
-### Ferramentas expostas (12)
+### Ferramentas expostas (15)
 
 | Ferramenta | Parâmetros | Retorno |
 |---|---|---|
 | `zig_doctor` | — | Versões e caminhos do Zig e do ZLS. |
-| `zig_build` | `file`, `single?`, `libc?`, `timeout_ms?` | Diagnósticos JSON; em projeto `{"project", "diagnostics"}` (com `"warning"` se o passo padrão não compila nada e `"cards"` quando casar ficha). |
-| `zig_test` | `file`, `single?`, `libc?`, `timeout_ms?` | Como `zig_build`, incluindo falhas de teste e `"warning"` quando nenhum teste rodou (inclusive em arquivo solto). |
+| `zig_build` | `file`, `single?`, `libc?`, `timeout_ms?`, `optimize?`, `target?`, `options?`, `step?` | Diagnósticos JSON; em projeto `{"project", "diagnostics"}` (com `"warning"` se o passo padrão não compila nada e `"cards"` quando casar ficha). |
+| `zig_test` | `file`, `single?`, `libc?`, `timeout_ms?`, `optimize?`, `target?`, `options?`, `filter?` | Como `zig_build`, incluindo falhas de teste, `"output"` com o que os testes imprimiram e `"warning"` quando nenhum teste rodou (inclusive em arquivo solto). |
 | `zig_fmt` | `file` | `{"changed", "diagnostics"}`; formata no lugar. |
-| `zig_run` | `file`, `args?`, `stdin?`, `bin?`, `single?`, `libc?`, `timeout_ms?` | `{"exit_code", "timed_out", "stdout", "stderr", "diagnostics"}` + `"project"`, `"ran"`, `"signal"`, `"output_limit"`, `"cards"` quando aplicável. |
+| `zig_run` | `file`, `args?`, `stdin?`, `bin?`, `single?`, `libc?`, `timeout_ms?`, `optimize?`, `options?` | `{"exit_code", "timed_out", "stdout", "stderr", "diagnostics"}` + `"project"`, `"ran"`, `"signal"`, `"output_limit"`, `"cards"` quando aplicável. |
 | `zig_search` | `name` | `{"matches", "truncated", "cards", "suggestions"}` da `lib/std` (ou assinatura + 1º parágrafo de *builtin*). Nome qualificado devolve `isError` sugerindo `zig_members`. |
-| `zig_members` | `type`, `filter?` | Campos, funções e tipos/constantes em texto puro compacto via ZLS (teto 12 000 chars com encurtamento em etapas). |
+| `zig_members` | `type`, `filter?`, `file?` | Campos, funções e tipos/constantes em texto puro compacto via ZLS (teto 12 000 chars com encurtamento em etapas). |
 | `zig_scan` | `file` | JSON compacto `{"files", "findings", "cards", "truncated"}` (teto de 200 achados; achados não marcam `isError`). |
 | `zig_langref` | `term` | Trechos do `doc/langref.html` (`h2`/`h3`/`h4`) em texto puro (teto 9000 chars + até 15 outras seções). |
 | `zig_cards` | `term?` | Sem `term`: índice compacto (`id: explicação`). Com `term`: até 8 fichas inteiras em JSON compacto (id exato traz só aquela). |
 | `zig_notes` | `term` | Trechos das notas oficiais (`0.17.0` → `0.15.1`) em texto puro (teto 9000 chars + até 15 outras seções). |
 | `zig_hover` | `file`, `line`, `column` | Hover do ZLS (`line` e `column` base 1, coluna em bytes); sem símbolo, devolve a linha de código. |
+| `zig_definition` | `file`, `line`, `column` | Onde o símbolo foi declarado: `{"file", "line", "column", "text"}`. |
+| `zig_references` | `file`, `line`, `column` | Usos no projeto inteiro, cada um conferido pelo ZLS; `"unverified"` traz os que ele não resolveu. |
+| `zig_rename` | `file`, `line`, `column`, `new_name`, `apply?` | Renomeia os usos confirmados. Sem `apply`, só mostra as trocas. |
 
 <details>
 <summary><b>🔬 Detalhes internos das ferramentas MCP</b></summary>
@@ -286,6 +294,7 @@ Adicione ao `mcp_config.json` (Antigravity, Claude Code, SiliconFlower ou outro 
   - **1 executável:** roda direto na pasta do projeto (`"ran": "bin/<nome>"`);
   - **vários:** exige `"bin"` (sem ele ou nome inválido, devolve `isError` listando os disponíveis);
   - **nenhum:** cai para `zig build run` com `args` após `--` (`"ran": "zig build run"`).
+- Processos que o programa deixa em segundo plano no mesmo grupo são encerrados quando ele termina.
 - `timeout_ms`: padrão **7300 ms** (faixa `1–300000 ms`), válido apenas para a **execução** (a compilação usa o padrão adaptativo).
 - Limites de saída: **16 MiB em disco** (`"output_limit": true`, válido também em `zig_build`/`zig_test`) e **32 KiB por fluxo na resposta** (primeiros 24 KiB + últimos 8 KiB cortados em fronteira UTF-8, com `[... N bytes omitidos ...]`).
 - Morto por sinal: `exit_code: null` e `"signal"` (`SIGABRT`, `SIGSEGV`, `SIGILL`, `SIGFPE`, `SIGBUS`, `SIGKILL`, `SIGTERM`, `SIGPIPE` ou número).
@@ -305,7 +314,7 @@ Adicione ao `mcp_config.json` (Antigravity, Claude Code, SiliconFlower ou outro 
 
 ## 📇 Fichas de migração
 
-O `anvil-zig` embute **89 fichas verificadas** para o Zig 0.17.1, cada uma contendo:
+O `anvil-zig` embute **90 fichas verificadas** para o Zig 0.17.1, cada uma contendo:
 
 - `id`: identificador curto;
 - `before`: trecho antigo que **falha** ao compilar no Zig 0.17.1;

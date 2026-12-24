@@ -2,14 +2,20 @@
 //!
 //! Ferramentas expostas: `zig_doctor`, `zig_build`, `zig_test`, `zig_fmt`,
 //! `zig_run`, `zig_search`, `zig_members`, `zig_scan`, `zig_langref`,
-//! `zig_cards`, `zig_notes` e `zig_hover`, reaproveitando `doctor::inspect`,
+//! `zig_cards`, `zig_notes`, `zig_hover`, `zig_definition`, `zig_references` e
+//! `zig_rename`, reaproveitando `doctor::inspect`,
 //! `runner::{execute, fmt, run_exe}`, `search::search`, `lsp::{hover, members}`,
 //! `langref::search` e `Toolchain`.
+//! Cada `tools/call` roda em uma thread própria, até [`MAX_PARALLEL_CALLS`] ao
+//! mesmo tempo: `ping` e cancelamento são atendidos durante uma compilação.
 //! O stdout é reservado ao protocolo; nada mais é impresso lá.
 
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::ExitCode;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -71,6 +77,49 @@ fn tool_definitions() -> Value {
         "required": ["file"],
         "additionalProperties": false
     });
+    let mut build_schema = build_test_schema;
+    let props = &mut build_schema["properties"];
+    props["optimize"] = json!({
+        "type": "string",
+        "enum": runner::OPTIMIZE_MODES,
+        "description": "Modo de otimização. Em projeto vira -Doptimize, que o build.zig precisa aceitar (b.standardOptimizeOption)."
+    });
+    props["target"] = json!({
+        "type": "string",
+        "description": "Alvo da compilação (ex.: x86_64-windows, aarch64-linux). Em projeto vira -Dtarget (b.standardTargetOptions)."
+    });
+    props["options"] = json!({
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Opções do build.zig, sem o -D: [\"nome=valor\", \"flag\"]. Só em projeto."
+    });
+    let mut test_schema = build_schema.clone();
+    test_schema["properties"]["filter"] = json!({
+        "type": "string",
+        "description": "Só roda os testes cujo nome contém este texto. Em projeto vira -Dtest-filter, que o build.zig precisa declarar; sem isso a resposta ensina como."
+    });
+    build_schema["properties"]["step"] = json!({
+        "type": "string",
+        "description": "Passo do build.zig a executar no lugar do padrão. Só em projeto."
+    });
+    let mut position_schema = json!({
+        "type": "object",
+        "properties": {
+            "file": { "type": "string", "description": "Caminho do arquivo .zig" },
+            "line": { "type": "integer", "minimum": 1, "description": "Linha base 1." },
+            "column": { "type": "integer", "minimum": 1, "description": "Coluna base 1, em bytes, como nos diagnósticos do Zig." }
+        },
+        "required": ["file", "line", "column"],
+        "additionalProperties": false
+    });
+    let symbol_schema = position_schema.clone();
+    position_schema["properties"]["new_name"] = json!({ "type": "string", "description": "Nome novo." });
+    position_schema["properties"]["apply"] = json!({
+        "type": "boolean",
+        "description": "true grava as trocas nos arquivos; sem ele, só mostra o que mudaria."
+    });
+    position_schema["required"] = json!(["file", "line", "column", "new_name"]);
+    let rename_schema = position_schema;
     json!([
         {
             "name": "zig_doctor",
@@ -83,13 +132,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "zig_build",
-            "description": "Compila um arquivo .zig ou projeto (pasta/build.zig) e devolve diagnósticos JSON. Em projeto usa zig build e o JSON é um objeto {\"project\": pasta absoluta, \"diagnostics\": [...]} (vazio no sucesso; \"warning\" avisa quando o passo padrão não compila nada e o código não foi verificado); em arquivo solto é um array. Quando a falha casa uma API que mudou no Zig 0.17.1, acrescenta \"cards\" com fichas 'antes -> agora'. 'single' força arquivo solto; timeout_ms limita a compilação (padrão adaptativo: 120000 com cache pronto, 600000 na primeira vez).",
-            "inputSchema": build_test_schema
+            "description": "Compila um arquivo .zig ou projeto (pasta/build.zig) e devolve diagnósticos JSON. Em projeto usa zig build e o JSON é um objeto {\"project\": pasta absoluta, \"diagnostics\": [...]} (vazio no sucesso; \"warning\" avisa quando o passo padrão não compila nada e o código não foi verificado); em arquivo solto é um array. \"warning\" também avisa quando o arquivo pedido não faz parte do que o build.zig compila. No máximo 50 diagnósticos; \"omitted\" conta o resto. Quando a falha casa uma API que mudou no Zig 0.17.1, acrescenta \"cards\" com fichas 'antes -> agora'. 'single' força arquivo solto; timeout_ms limita a compilação (padrão adaptativo: 120000 com cache pronto, 600000 na primeira vez).",
+            "inputSchema": build_schema
         },
         {
             "name": "zig_test",
-            "description": "Roda os testes de um arquivo .zig ou projeto (pasta/build.zig) e devolve diagnósticos JSON. Em projeto usa zig build test e o JSON é um objeto {\"project\": pasta absoluta, \"diagnostics\": [...]}; teste que falha vira diagnóstico com caminho absoluto. Em arquivo solto é um array. Sucesso sem nenhum teste rodado (nenhum coletado, todos pulados ou passo test vazio) traz \"warning\" num objeto, também em arquivo solto. Quando a falha casa uma API que mudou no Zig 0.17.1, acrescenta \"cards\". 'single' força arquivo solto; timeout_ms limita a compilação (padrão adaptativo: 120000 com cache pronto, 600000 na primeira vez).",
-            "inputSchema": build_test_schema
+            "description": "Roda os testes de um arquivo .zig ou projeto (pasta/build.zig) e devolve diagnósticos JSON. Em projeto usa zig build test e o JSON é um objeto {\"project\": pasta absoluta, \"diagnostics\": [...]}; teste que falha vira diagnóstico com caminho absoluto. Em arquivo solto é um array. Sucesso sem nenhum teste rodado (nenhum coletado, todos pulados ou passo test vazio) ou com o arquivo pedido fora do passo test traz \"warning\" num objeto, também em arquivo solto. \"output\" traz o que os testes imprimiram. No máximo 50 diagnósticos; \"omitted\" conta o resto. Quando a falha casa uma API que mudou no Zig 0.17.1, acrescenta \"cards\". 'single' força arquivo solto; timeout_ms limita a compilação (padrão adaptativo: 120000 com cache pronto, 600000 na primeira vez).",
+            "inputSchema": test_schema
         },
         {
             "name": "zig_fmt",
@@ -116,6 +165,16 @@ fn tool_definitions() -> Value {
                     "stdin": {
                         "type": "string",
                         "description": "Texto enviado na entrada padrão do programa (sem ele, entrada vazia)."
+                    },
+                    "optimize": {
+                        "type": "string",
+                        "enum": runner::OPTIMIZE_MODES,
+                        "description": "Modo de otimização (em projeto, -Doptimize)."
+                    },
+                    "options": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Opções do build.zig, sem o -D: [\"nome=valor\", \"flag\"]. Só em projeto."
                     },
                     "bin": {
                         "type": "string",
@@ -157,13 +216,17 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "zig_members",
-            "description": "Lista campos, funções e tipos/constantes de um tipo ou namespace da biblioteca padrão (ex.: std.process.Init, std.Io.Dir, std.ArrayList(u8)) usando o ZLS. Saída em texto puro compacta (linhas de até 200 caracteres; acima de 12000 encurta por etapas: tira comentários, deixa assinatura só em campos e funções de uso comum e, por último, só os nomes por seção); com 'filter' que deixa 5 membros ou menos, mostra assinatura e documentação inteiras. Para tipo inexistente, informa até onde o caminho existe, nomes parecidos e ficha de migração.",
+            "description": "Lista campos, funções e tipos/constantes de um tipo ou namespace: da biblioteca padrão ou, com 'file', do seu código (ex.: std.process.Init, std.Io.Dir, std.ArrayList(u8)) usando o ZLS. Saída em texto puro compacta (linhas de até 200 caracteres; acima de 12000 encurta por etapas: tira comentários, deixa assinatura só em campos e funções de uso comum e, por último, só os nomes por seção); com 'filter' que deixa 5 membros ou menos, mostra assinatura e documentação inteiras. Para tipo inexistente, informa até onde o caminho existe, nomes parecidos e ficha de migração.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "type": {
                         "type": "string",
-                        "description": "Tipo ou namespace começando com 'std' (ex.: std.process.Init, std.Io.Dir, std.ArrayList(u8))."
+                        "description": "Tipo ou namespace começando com 'std' (ex.: std.process.Init, std.Io.Dir, std.ArrayList(u8)). Com 'file', como escrito nesse arquivo (ex.: Ponto, util.Ponto)."
+                    },
+                    "file": {
+                        "type": "string",
+                        "description": "Opcional: arquivo .zig do seu código onde 'type' é resolvido."
                     },
                     "filter": {
                         "type": "string",
@@ -257,6 +320,21 @@ fn tool_definitions() -> Value {
                 "required": ["file", "line", "column"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "zig_definition",
+            "description": "Onde o símbolo da posição foi declarado, atravessando módulos do build.zig e a std. Devolve JSON {\"file\", \"line\", \"column\", \"text\"}.",
+            "inputSchema": symbol_schema
+        },
+        {
+            "name": "zig_references",
+            "description": "Usos de um símbolo no projeto inteiro, cada um conferido pelo ZLS (não é busca de texto). Devolve JSON {\"name\", \"definition\", \"references\": [{\"file\", \"line\", \"column\", \"text\"}]}; \"unverified\" lista ocorrências do nome que o ZLS não resolveu, para conferir à mão. Em arquivo solto, procura nele e no que ele importa.",
+            "inputSchema": symbol_schema
+        },
+        {
+            "name": "zig_rename",
+            "description": "Renomeia um símbolo do seu código em todos os usos que zig_references confirma. Sem 'apply' só mostra as trocas. Não mexe nos \"unverified\". Depois de aplicar, rode zig_build e zig_test.",
+            "inputSchema": rename_schema
         }
     ])
 }
@@ -343,8 +421,8 @@ fn doctor_tool() -> Value {
 pub const INSTRUCTIONS: &str = concat!(
     "anvil-zig: apoio a Zig 0.17.1 (migração de 0.14/0.15). Fluxo: zig_scan primeiro -> aplicar fichas -> zig_build -> zig_test.\n\n",
     "Mudanças críticas:\n",
-    "- I/O reescrito (Writergate): std.io.getStdOut/bufferedWriter/bufferedReader/fixedBufferStream sumiram. Escreva via std.Io.File.stdout().writeStreamingAll(io,...) ou writer(io,&buf).interface; leia via file.reader(io,&buf).interface (pub fn main(init: std.process.Init) !void; io = init.io).\n",
-    "- std.fs.cwd() -> std.Io.Dir.cwd(); openFile/createFile/deleteFile/rename/stat/close exigem io; readFileAlloc(io,path,gpa,.limited(n)); readToEndAlloc -> reader.interface.allocRemaining(gpa,.limited(n)); makePath -> createDirPath.\n",
+    "- I/O reescrito (Writergate): std.io.getStdOut/bufferedWriter/bufferedReader/fixedBufferStream sumiram. Escreva via std.Io.File.stdout().writeStreamingAll(io,...) ou var fw = file.writer(io,&buf); fw.interface.print(...); fw.interface.flush(). Leitura: var fr = file.reader(io,&buf); fr.interface. NUNCA copie .interface para uma variável (quebra em execução): use &fw.interface (pub fn main(init: std.process.Init) !void; io = init.io).\n",
+    "- std.fs.cwd() -> std.Io.Dir.cwd(); openFile/createFile/deleteFile/rename/stat/close exigem io; readFileAlloc(io,path,gpa,.limited(n)); readToEndAlloc -> fr.interface.allocRemaining(gpa,.limited(n)); makePath -> createDirPath.\n",
     "- GeneralPurposeAllocator/DebugAllocator -> std.heap.SafeAllocator (.init(std.heap.page_allocator,.{}), deinit devolve nº de vazamentos); main com std.process.Init já traz init.gpa.\n",
     "- argsAlloc -> init.minimal.args.toSlice(init.arena.allocator()); getenv -> init.environ_map.get. Thread.sleep -> std.Io.sleep(io,.fromSeconds(n),.awake); Mutex/Condition/Pool -> std.Io.*. Child.run -> std.process.run(gpa,io,...).\n",
     "- ArrayList é unmanaged: .empty + append(gpa,x). time.Timer/timestamp -> std.Io.Timestamp.now(io,.awake/.real). meta.Int -> @Int; @Type -> @Struct/@Enum/@Union/@Fn.\n",
@@ -354,10 +432,10 @@ pub const INSTRUCTIONS: &str = concat!(
     "- Linguagem: for (xs, 0..) |x, i|; usingnamespace e @cImport removidos; @intToEnum/@enumToInt -> @fromBackingInt/@backingInt (@enumFromInt/@intFromEnum obsoletos); .optimize = .debug/.safe/.fast/.small.\n\n",
     "Ferramentas:\n",
     "- zig_scan('file'): varre .zig/pasta SEM compilar e lista APIs removidas e sintaxes antigas com 'cards'.\n",
-    "- zig_members('type','filter'?): campos/funções de tipo/namespace da std (ex.: std.process.Init, std.Io.Dir, std.ArrayList(u8)).\n",
-    "- zig_build/zig_test('file','single'?,'timeout_ms'? máx 600000): .zig/build.zig/pasta; em projeto {'project','diagnostics'} (+'cards'); 'warning' = deu certo sem compilar ou testar nada; 'single':true força solto; 'libc':true liga a libc (só solto).\n",
+    "- zig_members('type','filter'?,'file'?): campos/funções de um tipo da std ou, com 'file', do seu código.\n",
+    "- zig_build/zig_test('file','single'?,'timeout_ms'? máx 600000): .zig/build.zig/pasta; em projeto {'project','diagnostics'} (+'cards'); 'warning' = deu certo sem verificar o que você pediu; 'optimize'/'target'/'options' (-D); 'step' (build), 'filter' (test); 'single':true força solto; 'libc':true liga a libc (só solto).\n",
     "- zig_run('file','args'?,'stdin'?,'bin'?,'single'?,'libc'?,'timeout_ms'? 7300): roda .zig/projeto; saída até 32 KiB/fluxo; 'cards' se falhar.\n",
-    "- zig_search('name') busca pub na lib/std. zig_cards('term'?) índice das fichas (ou até 8 inteiras com 'term'/id exato). zig_notes('term') notas 0.17.0-0.15.1. zig_langref('term') referência. zig_hover('file','line','column' base 1, col em bytes como nos diagnósticos do Zig) hover ZLS. zig_fmt formata no lugar. zig_doctor confere toolchain.\n\n",
+    "- zig_search('name') busca pub na lib/std. zig_cards('term'?) índice das fichas (ou até 8 inteiras com 'term'/id exato). zig_notes('term') notas 0.17.0-0.15.1. zig_langref('term') referência. zig_hover('file','line','column' base 1, col em bytes como nos diagnósticos do Zig) hover ZLS. zig_definition/zig_references/zig_rename: mesma posição, no projeto todo. zig_fmt formata no lugar. zig_doctor confere toolchain.\n\n",
     "Cache: $XDG_CACHE_HOME/anvil-zig (ou ANVIL_ZIG_CACHE_DIR); nada no projeto. Compilação: 120s/600s (1ª vez). Usa maior zig/zls (ANVIL_ZIG_VERSION fixa).",
 );
 
@@ -487,19 +565,37 @@ fn bool_arg(args: &Value, name: &str) -> Result<bool, String> {
     }
 }
 
-/// Valida `args` (opcional): lista de textos passados ao programa.
-fn args_arg(args: &Value) -> Result<Vec<String>, String> {
-    let Some(value) = args.get("args") else {
+/// Valida um texto opcional.
+fn text_arg(args: &Value, name: &str) -> Result<Option<String>, String> {
+    args.get(name)
+        .map(|v| v.as_str().map(String::from).ok_or_else(|| format!("Parâmetro '{name}' deve ser texto.")))
+        .transpose()
+}
+
+/// Opções repassadas ao Zig; cada ferramenta só aceita as do esquema dela.
+fn flags_arg(args: &Value) -> Result<runner::BuildFlags, String> {
+    Ok(runner::BuildFlags {
+        optimize: text_arg(args, "optimize")?,
+        target: text_arg(args, "target")?,
+        defines: list_arg(args, "options")?,
+        step: text_arg(args, "step")?,
+        filter: text_arg(args, "filter")?,
+    })
+}
+
+/// Valida uma lista de textos opcional; ausente vale lista vazia.
+fn list_arg(args: &Value, name: &str) -> Result<Vec<String>, String> {
+    let Some(value) = args.get(name) else {
         return Ok(Vec::new());
     };
     let items = value
         .as_array()
-        .ok_or_else(|| "Parâmetro 'args' deve ser uma lista de textos.".to_string())?;
+        .ok_or_else(|| format!("Parâmetro '{name}' deve ser uma lista de textos."))?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let s = item
             .as_str()
-            .ok_or_else(|| "Parâmetro 'args' deve ser uma lista de textos.".to_string())?;
+            .ok_or_else(|| format!("Parâmetro '{name}' deve ser uma lista de textos."))?;
         out.push(s.to_string());
     }
     Ok(out)
@@ -538,6 +634,9 @@ fn attach_compile_outcome(payload: &mut Value, outcome: &runner::RunOutcome) {
     if let Some(warning) = outcome.warning {
         payload["warning"] = json!(warning);
     }
+    if outcome.omitted > 0 {
+        payload["omitted"] = json!(outcome.omitted);
+    }
     if !outcome.success {
         let matched = cards::matching_cards(&outcome.diagnostics);
         if !matched.is_empty() {
@@ -559,6 +658,11 @@ fn run_tool(mode: Mode, file: &str, opts: runner::Options) -> Value {
         Ok(outcome) => {
             let mut obj = json!({});
             attach_compile_outcome(&mut obj, &outcome);
+            if mode == Mode::Test && outcome.success {
+                if let Some(text) = runner::test_output(&outcome.stderr) {
+                    obj["output"] = json!(text);
+                }
+            }
             let payload = if obj.as_object().is_some_and(|m| m.len() == 1) {
                 obj["diagnostics"].take()
             } else {
@@ -726,15 +830,20 @@ fn notes_tool(term: &str) -> Value {
 }
 
 /// Ferramenta `zig_members`: membros de um tipo/namespace da std via ZLS.
-fn members_tool(type_name: &str, filter: Option<&str>) -> Value {
-    if let Err(e) = lsp::validate_type(type_name) {
+fn members_tool(type_name: &str, filter: Option<&str>, file: Option<&str>) -> Value {
+    let valid = if file.is_some() { lsp::validate_expr(type_name) } else { lsp::validate_type(type_name) };
+    if let Err(e) = valid {
         return tool_result(e.to_string(), true);
     }
     let tc = Toolchain::from_env();
     if let Some(msg) = tc.missing_report() {
         return tool_result(msg, true);
     }
-    match lsp::members(&tc, type_name, filter) {
+    let found = match file {
+        Some(f) => lsp::members_in_file(&tc, f, type_name, filter),
+        None => lsp::members(&tc, type_name, filter),
+    };
+    match found {
         Ok(text) => tool_result(text, false),
         Err(e) => tool_result(e.to_string(), true),
     }
@@ -769,17 +878,36 @@ fn hover_tool(file: &str, line: u32, column: u32) -> Value {
     }
 }
 
+/// Resultado de uma consulta ao ZLS como texto JSON.
+fn lsp_json<T: serde::Serialize>(run: impl FnOnce(&Toolchain) -> Result<T, lsp::LspError>) -> Value {
+    let tc = Toolchain::from_env();
+    if let Some(msg) = tc.missing_report() {
+        return tool_result(msg, true);
+    }
+    match run(&tc) {
+        Ok(found) => match serde_json::to_string(&found) {
+            Ok(text) => tool_result(text, false),
+            Err(e) => tool_result(format!("Falha ao serializar resultado: {e}"), true),
+        },
+        Err(e) => tool_result(e.to_string(), true),
+    }
+}
+
 /// Despacha `tools/call`. `Err` vira erro de protocolo -32602 (params inválidos).
 fn call_tool(params: &Value) -> Result<Value, String> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| "Parâmetro 'name' ausente ou inválido.".to_string())?;
-    let args = match params.get("arguments") {
+    let mut args = match params.get("arguments") {
         None | Some(Value::Null) => json!({}),
         Some(v) => v.clone(),
     };
     validate_tool_call(name, &args)?;
+    // `null` em parâmetro opcional vale como ausente.
+    if let Some(map) = args.as_object_mut() {
+        map.retain(|_, v| !v.is_null());
+    }
     match name {
         "zig_doctor" => Ok(doctor_tool()),
         "zig_build" | "zig_test" => {
@@ -788,7 +916,7 @@ fn call_tool(params: &Value) -> Result<Value, String> {
             let single = bool_arg(&args, "single")?;
             let libc = bool_arg(&args, "libc")?;
             let ms = timeout_ms_opt(&args, runner::MAX_BUILD_TIMEOUT_MS)?;
-            let opts = runner::Options { single, libc, timeout: ms.map(Duration::from_millis) };
+            let opts = runner::Options { single, libc, timeout: ms.map(Duration::from_millis), flags: flags_arg(&args)? };
             Ok(run_tool(mode, file, opts))
         }
         "zig_fmt" => Ok(fmt_tool(file_arg(&args)?)),
@@ -798,7 +926,7 @@ fn call_tool(params: &Value) -> Result<Value, String> {
             let libc = bool_arg(&args, "libc")?;
             let ms = timeout_ms_arg(&args, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)?;
             let bin = bin_arg(&args)?;
-            let prog_args = args_arg(&args)?;
+            let prog_args = list_arg(&args, "args")?;
             let stdin = stdin_arg(&args)?;
             let opts = RunExeOptions {
                 timeout: Duration::from_millis(ms),
@@ -807,6 +935,7 @@ fn call_tool(params: &Value) -> Result<Value, String> {
                 bin,
                 args: &prog_args,
                 stdin,
+                flags: flags_arg(&args)?,
             };
             Ok(run_exe_tool(file, opts))
         }
@@ -823,7 +952,7 @@ fn call_tool(params: &Value) -> Result<Value, String> {
         "zig_members" => {
             let ty = type_arg(&args)?;
             let filter = filter_arg(&args)?;
-            Ok(members_tool(ty, filter))
+            Ok(members_tool(ty, filter, text_arg(&args, "file")?.as_deref()))
         }
         "zig_scan" => Ok(scan_tool(file_arg(&args)?)),
         "zig_langref" => Ok(langref_tool(term_arg(&args)?)),
@@ -834,6 +963,21 @@ fn call_tool(params: &Value) -> Result<Value, String> {
             let line = position_arg(&args, "line")?;
             let column = position_arg(&args, "column")?;
             Ok(hover_tool(file, line, column))
+        }
+        "zig_definition" | "zig_references" | "zig_rename" => {
+            let file = file_arg(&args)?;
+            let line = position_arg(&args, "line")?;
+            let column = position_arg(&args, "column")?;
+            Ok(match name {
+                "zig_definition" => lsp_json(|tc| lsp::definition(tc, file, line, column)),
+                "zig_references" => lsp_json(|tc| lsp::references(tc, file, line, column)),
+                _ => {
+                    let new = text_arg(&args, "new_name")?
+                        .ok_or_else(|| "Parâmetro 'new_name' ausente ou inválido.".to_string())?;
+                    let apply = bool_arg(&args, "apply")?;
+                    lsp_json(|tc| lsp::rename(tc, file, line, column, &new, apply))
+                }
+            })
         }
         other => Err(format!("Ferramenta desconhecida: {other}")),
     }
@@ -906,26 +1050,129 @@ fn handle_line(line: &[u8]) -> Option<String> {
     }
 }
 
-/// Ponto de entrada do comando `mcp`: lê linhas do stdin até EOF.
+/// Chamadas de ferramenta ao mesmo tempo; as outras esperam a vez. Compilar é
+/// pesado, e o Zig já usa vários núcleos.
+const MAX_PARALLEL_CALLS: usize = 4;
+
+/// Estado dividido entre a leitura do stdin e as chamadas em andamento.
+#[derive(Default)]
+struct Calls {
+    /// Sinal de cancelamento de cada chamada, pelo `id` do pedido.
+    pending: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    running: AtomicUsize,
+}
+
+impl Calls {
+    fn cancel(&self, id: &Value) {
+        if let Some(flag) = lock(&self.pending).get(&id.to_string()) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn cancel_all(&self) {
+        lock(&self.pending).values().for_each(|f| f.store(true, Ordering::SeqCst));
+    }
+
+    /// Espera a vez; `false` se a chamada foi cancelada antes.
+    fn enter(&self, cancelled: &AtomicBool) -> bool {
+        loop {
+            if cancelled.load(Ordering::SeqCst) {
+                return false;
+            }
+            let free = |n: usize| (n < MAX_PARALLEL_CALLS).then_some(n + 1);
+            if self.running.try_update(Ordering::SeqCst, Ordering::SeqCst, free).is_ok() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Escreve uma resposta inteira por vez. `false` se o cliente fechou a saída.
+fn write_line(text: &str) -> bool {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{text}").and_then(|()| out.flush()).is_ok()
+}
+
+/// O cliente fechou a ponta de leitura do nosso stdout.
+fn client_gone() -> bool {
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    extern "C" {
+        fn poll(fds: *mut PollFd, count: std::ffi::c_ulong, timeout: i32) -> i32;
+    }
+    const POLLERR: i16 = 8;
+    let mut fd = PollFd { fd: 1, events: 0, revents: 0 };
+    unsafe { poll(&mut fd, 1, 0) > 0 && fd.revents & POLLERR != 0 }
+}
+
+/// Roda um pedido em uma thread e escreve a resposta, a menos que seja
+/// cancelado no caminho (o MCP pede que não haja resposta).
+fn spawn_call(calls: &Arc<Calls>, id: Option<Value>, line: Vec<u8>) -> std::thread::JoinHandle<()> {
+    let calls = Arc::clone(calls);
+    let key = id.as_ref().map(Value::to_string);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    if let Some(key) = &key {
+        lock(&calls.pending).insert(key.clone(), Arc::clone(&cancelled));
+    }
+    std::thread::spawn(move || {
+        if calls.enter(&cancelled) {
+            let run = || runner::with_cancel(Arc::clone(&cancelled), || handle_line(&line));
+            let resp = catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| {
+                let id = id.unwrap_or(Value::Null);
+                Some(error_response(id, -32603, "Erro interno do anvil-zig.").to_string())
+            });
+            calls.running.fetch_sub(1, Ordering::SeqCst);
+            if let Some(resp) = resp.filter(|_| !cancelled.load(Ordering::SeqCst)) {
+                if !write_line(&resp) {
+                    calls.cancel_all();
+                }
+            }
+        }
+        if let Some(key) = &key {
+            lock(&calls.pending).remove(key);
+        }
+    })
+}
+
+/// Ponto de entrada do comando `mcp`: lê linhas do stdin até EOF e então
+/// espera as chamadas em andamento, se ainda houver quem leia as respostas.
 pub fn serve() -> ExitCode {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
+    let calls = Arc::new(Calls::default());
+    let mut threads = Vec::new();
     // Lê bytes, não texto: uma linha que não é UTF-8 vira erro de JSON na
     // resposta em vez de derrubar o servidor.
-    for line in stdin.lock().split(b'\n') {
-        let line = match line {
-            Ok(line) => line,
-            Err(_) => break,
-        };
+    for line in io::stdin().lock().split(b'\n') {
+        let Ok(line) = line else { break };
         if line.trim_ascii().is_empty() {
             continue;
         }
-        if let Some(resp) = handle_line(&line) {
-            if writeln!(out, "{resp}").is_err() || out.flush().is_err() {
+        let msg = serde_json::from_slice::<Value>(&line).unwrap_or_default();
+        let method = msg.get("method").and_then(Value::as_str);
+        if method == Some("notifications/cancelled") {
+            calls.cancel(&msg["params"]["requestId"]);
+        } else if method == Some("tools/call") || msg.is_array() {
+            threads.retain(|t: &std::thread::JoinHandle<()>| !t.is_finished());
+            threads.push(spawn_call(&calls, msg.get("id").cloned(), line));
+        } else if let Some(resp) = handle_line(&line) {
+            if !write_line(&resp) {
                 break;
             }
         }
+    }
+    while threads.iter().any(|t| !t.is_finished()) {
+        if client_gone() {
+            calls.cancel_all();
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
     ExitCode::SUCCESS
 }
@@ -950,14 +1197,14 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_exposes_twelve_tools_with_schemas() {
+    fn tools_list_traz_as_quinze_ferramentas_com_esquemas() {
         let req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
         let resp = handle(req).unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
-            vec!["zig_doctor", "zig_build", "zig_test", "zig_fmt", "zig_run", "zig_search", "zig_members", "zig_scan", "zig_langref", "zig_cards", "zig_notes", "zig_hover"]
+            vec!["zig_doctor", "zig_build", "zig_test", "zig_fmt", "zig_run", "zig_search", "zig_members", "zig_scan", "zig_langref", "zig_cards", "zig_notes", "zig_hover", "zig_definition", "zig_references", "zig_rename"]
         );
         for t in tools {
             assert_eq!(t["inputSchema"]["type"], "object");
@@ -1083,7 +1330,7 @@ mod tests {
 
     #[test]
     fn zig_run_invalid_timeout_returns_32602() {
-        for bad in [json!(0), json!(-1), json!("abc"), json!(MAX_TIMEOUT_MS + 1), json!(null)] {
+        for bad in [json!(0), json!(-1), json!("abc"), json!(MAX_TIMEOUT_MS + 1)] {
             let req = json!({
                 "jsonrpc": "2.0", "id": 7, "method": "tools/call",
                 "params": {"name": "zig_run", "arguments": {"file": "x.zig", "timeout_ms": bad}}
@@ -1111,12 +1358,16 @@ mod tests {
         for tool in [
             "zig_doctor", "zig_build", "zig_test", "zig_fmt", "zig_run",
             "zig_search", "zig_members", "zig_scan", "zig_langref", "zig_cards", "zig_notes", "zig_hover",
+            "zig_definition", "zig_references", "zig_rename",
         ] {
             assert!(INSTRUCTIONS.contains(tool), "falta citar {tool}");
         }
         assert!(INSTRUCTIONS.contains("zig_scan primeiro"));
         // Os tropeços centrais da migração estão no guia, com os campos corretos do 0.17.1.
         assert!(INSTRUCTIONS.contains("Writergate"));
+        // Copiar a interface compila e quebra em execução: o guia não pode ensinar isso.
+        assert!(!INSTRUCTIONS.contains("writer(io,&buf).interface"));
+        assert!(!INSTRUCTIONS.contains("reader(io,&buf).interface"));
         assert!(INSTRUCTIONS.contains("SafeAllocator"));
         assert!(INSTRUCTIONS.contains("fingerprint"));
         assert!(INSTRUCTIONS.contains("@Type"));
@@ -1247,9 +1498,9 @@ mod tests {
 
     #[test]
     fn zig_run_valida_args_stdin_e_bin() {
-        assert_eq!(args_arg(&json!({})).unwrap(), Vec::<String>::new());
-        assert_eq!(args_arg(&json!({"args": ["a", "--help"]})).unwrap(), vec!["a", "--help"]);
-        for bad in [json!("a"), json!(123), json!([1]), json!(["ok", null]), json!(null)] {
+        assert_eq!(list_arg(&json!({}), "args").unwrap(), Vec::<String>::new());
+        assert_eq!(list_arg(&json!({"args": ["a", "--help"]}), "args").unwrap(), vec!["a", "--help"]);
+        for bad in [json!("a"), json!(123), json!([1]), json!(["ok", null])] {
             let req = json!({
                 "jsonrpc": "2.0", "id": 13, "method": "tools/call",
                 "params": {"name": "zig_run", "arguments": {"file": "x.zig", "args": bad}}
@@ -1257,7 +1508,7 @@ mod tests {
             let resp = handle(&req.to_string()).unwrap();
             assert_eq!(resp["error"]["code"], -32602, "args={bad}");
         }
-        for bad in [json!(42), json!(["a"]), json!(true), json!(null)] {
+        for bad in [json!(42), json!(["a"]), json!(true)] {
             let req = json!({
                 "jsonrpc": "2.0", "id": 14, "method": "tools/call",
                 "params": {"name": "zig_run", "arguments": {"file": "x.zig", "stdin": bad}}
@@ -1265,7 +1516,7 @@ mod tests {
             let resp = handle(&req.to_string()).unwrap();
             assert_eq!(resp["error"]["code"], -32602, "stdin={bad}");
         }
-        for bad in [json!(42), json!(null)] {
+        for bad in [json!(42)] {
             let req = json!({
                 "jsonrpc": "2.0", "id": 15, "method": "tools/call",
                 "params": {"name": "zig_run", "arguments": {"file": "x.zig", "bin": bad}}

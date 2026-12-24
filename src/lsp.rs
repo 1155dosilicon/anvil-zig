@@ -8,14 +8,18 @@
 //! diagnósticos do Zig) e converte para base 0 / UTF-16 ao falar com o ZLS.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::cards::Card;
+use crate::project;
+use crate::scan;
 use crate::search;
 use crate::toolchain::Toolchain;
 
@@ -144,36 +148,32 @@ fn spawn_reader(stdout: std::process::ChildStdout) -> mpsc::Receiver<Value> {
     rx
 }
 
-/// Espera a resposta com o `id` dado, ignorando notificações e outras
-/// mensagens. Respeita o prazo final da sessão.
-fn wait_response(rx: &mpsc::Receiver<Value>, id: u64, deadline: Instant) -> Result<Value, LspError> {
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(LspError::Timeout);
-        }
-        match rx.recv_timeout(remaining) {
-            Ok(msg) => {
-                if msg.get("id").and_then(Value::as_u64) != Some(id) {
-                    continue;
-                }
-                if let Some(err) = msg.get("error") {
-                    let message = err
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("erro desconhecido");
-                    return Err(LspError::Protocol(format!("ZLS respondeu com erro: {message}")));
-                }
-                return Ok(msg);
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => return Err(LspError::Timeout),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(LspError::Protocol(
-                    "ZLS fechou a saída antes de responder.".into(),
-                ));
-            }
-        }
+/// Próxima mensagem do ZLS, respeitando o prazo.
+fn recv_message(rx: &mpsc::Receiver<Value>, deadline: Instant) -> Result<Value, LspError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(LspError::Timeout);
     }
+    rx.recv_timeout(remaining).map_err(|e| match e {
+        mpsc::RecvTimeoutError::Timeout => LspError::Timeout,
+        mpsc::RecvTimeoutError::Disconnected => {
+            LspError::Protocol("ZLS fechou a saída antes de responder.".into())
+        }
+    })
+}
+
+/// `None` se a mensagem não é a resposta do pedido `id`; senão, se deu certo.
+fn response_for(msg: &Value, id: u64) -> Option<Result<(), LspError>> {
+    if msg.get("method").is_some() || msg.get("id").and_then(Value::as_u64) != Some(id) {
+        return None;
+    }
+    Some(match msg.get("error") {
+        Some(err) => {
+            let message = err.get("message").and_then(Value::as_str).unwrap_or("erro desconhecido");
+            Err(LspError::Protocol(format!("ZLS respondeu com erro: {message}")))
+        }
+        None => Ok(()),
+    })
 }
 
 /// Sessão ativa com o processo ZLS. O `Drop` garante que o processo filho é
@@ -186,7 +186,20 @@ pub(crate) struct LspSession {
     doc_seq: u64,
     deadline: Instant,
     root_uri: String,
+    build: BuildLoad,
 }
+
+/// Carga do `build.zig` pelo ZLS: até acabar, `@import("modulo")` não resolve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildLoad {
+    NotStarted,
+    Running,
+    Done,
+    Failed,
+}
+
+/// Quanto esperar o ZLS começar a carregar o `build.zig`.
+const BUILD_START_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl Drop for LspSession {
     fn drop(&mut self) {
@@ -234,6 +247,7 @@ impl LspSession {
             doc_seq: 0,
             deadline: Instant::now() + SESSION_TIMEOUT,
             root_uri: root_uri.to_string(),
+            build: BuildLoad::NotStarted,
         };
 
         let zig_exe = tc.zig.display().to_string();
@@ -243,6 +257,8 @@ impl LspSession {
                 "processId": null,
                 "rootUri": root_uri,
                 "capabilities": {
+                    // Faz o ZLS avisar quando termina de carregar o build.zig.
+                    "window": { "workDoneProgress": true },
                     "textDocument": {
                         "completion": {
                             "completionItem": {
@@ -274,7 +290,70 @@ impl LspSession {
             &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
         )
         .map_err(|e| LspError::Io(format!("Falha ao falar com o ZLS: {e}")))?;
-        wait_response(&self.rx, id, self.deadline)
+        loop {
+            let msg = self.recv(self.deadline)?;
+            if let Some(result) = response_for(&msg, id) {
+                return result.map(|()| msg);
+            }
+        }
+    }
+
+    /// Próxima mensagem do ZLS, já anotando o andamento da carga do `build.zig`
+    /// e respondendo aos pedidos que ele faz ao cliente.
+    fn recv(&mut self, deadline: Instant) -> Result<Value, LspError> {
+        let msg = recv_message(&self.rx, deadline)?;
+        if msg.get("method").is_some() {
+            if let Some(id) = msg.get("id") {
+                let reply = json!({"jsonrpc": "2.0", "id": id, "result": null});
+                write_message(&mut self.stdin, &reply)
+                    .map_err(|e| LspError::Io(format!("Falha ao falar com o ZLS: {e}")))?;
+            }
+        }
+        if msg["method"] == "$/progress" {
+            let value = &msg["params"]["value"];
+            match value["kind"].as_str() {
+                Some("begin") => self.build = BuildLoad::Running,
+                Some("end") if value["message"] == "Success" => self.build = BuildLoad::Done,
+                Some("end") => self.build = BuildLoad::Failed,
+                _ => {}
+            }
+        }
+        Ok(msg)
+    }
+
+    /// Garante que os módulos importados por nome em um arquivo aberto resolvam.
+    /// O ZLS só carrega o `build.zig` ao analisar um desses imports; o pedido de
+    /// tokens semânticos o faz analisar o arquivo todo.
+    fn load_modules(&mut self, uri: &str, source: &str) -> Result<(), LspError> {
+        if self.build != BuildLoad::NotStarted || !scan::imports_module(source) {
+            return Ok(());
+        }
+        self.request("textDocument/semanticTokens/full", json!({"textDocument": {"uri": uri}}))?;
+        self.wait_build()
+    }
+
+    /// Espera o ZLS terminar de carregar o `build.zig`. Sem ele começar em
+    /// [`BUILD_START_TIMEOUT`], segue sem esperar.
+    fn wait_build(&mut self) -> Result<(), LspError> {
+        let start = Instant::now() + BUILD_START_TIMEOUT;
+        while matches!(self.build, BuildLoad::NotStarted | BuildLoad::Running) {
+            let limit = if self.build == BuildLoad::NotStarted { start } else { self.deadline };
+            match self.recv(limit) {
+                Ok(_) => {}
+                Err(LspError::Timeout) if self.build == BuildLoad::NotStarted => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Aviso para quem pediu algo que depende de um `build.zig` que falhou.
+    fn build_note(&self) -> &'static str {
+        if self.build == BuildLoad::Failed {
+            "\nO ZLS não conseguiu carregar o build.zig: módulos importados por nome não resolvem. Confira com zig_build."
+        } else {
+            ""
+        }
     }
 
     fn did_open(&mut self, uri: &str, text: &str) -> Result<(), LspError> {
@@ -357,7 +436,8 @@ impl LspSession {
             &mut self.stdin,
             &json!({"jsonrpc": "2.0", "id": id, "method": "shutdown", "params": null}),
         );
-        let _ = wait_response(&self.rx, id, Instant::now() + Duration::from_secs(5));
+        let limit = Instant::now() + Duration::from_secs(5);
+        while recv_message(&self.rx, limit).is_ok_and(|msg| response_for(&msg, id).is_none()) {}
         let _ = write_message(
             &mut self.stdin,
             &json!({"jsonrpc": "2.0", "method": "exit", "params": null}),
@@ -484,15 +564,20 @@ pub fn hover(tc: &Toolchain, file_arg: &str, line: u32, column: u32) -> Result<S
 
     let mut sess = LspSession::start(tc, &root_uri)?;
     sess.did_open(&uri, &source)?;
-    let resp = sess.request(
-        "textDocument/hover",
-        json!({
-            "textDocument": { "uri": uri },
-            "position": { "line": lsp_line, "character": lsp_col },
-        }),
-    )?;
-    let out = hover_text(&resp["result"])
-        .unwrap_or_else(|| format_no_hover(&source, line, column));
+    let params = json!({
+        "textDocument": { "uri": uri },
+        "position": { "line": lsp_line, "character": lsp_col },
+    });
+    let mut text = hover_text(&sess.request("textDocument/hover", params.clone())?["result"]);
+    // Sem resposta completa em um projeto: falta o ZLS carregar os módulos.
+    let partial = text.as_ref().is_none_or(|t| t.contains("(unknown)"));
+    if partial && project::find_project(&file).is_some() {
+        sess = open_file(tc, file_arg)?.0;
+        text = hover_text(&sess.request("textDocument/hover", params)?["result"]);
+    }
+    let out = text.unwrap_or_else(|| {
+        format!("{}{}", format_no_hover(&source, line, column), sess.build_note())
+    });
     sess.close();
     Ok(out)
 }
@@ -522,6 +607,22 @@ pub fn split_type_segments(expr: &str) -> Vec<&str> {
 /// Exige começar com `std`, aceita argumentos de tipo (`std.ArrayList(u8)`)
 /// e recusa quebra de linha e `;`.
 pub fn validate_type(raw: &str) -> Result<&str, LspError> {
+    let t = validate_expr(raw)?;
+    if t != "std" && !t.starts_with("std.") {
+        let hint = if t.contains('.') {
+            format!("escreva 'std.{t}' em vez de '{t}'")
+        } else {
+            format!("ex.: 'std.process.Init' ou 'std.{t}'")
+        };
+        return Err(LspError::InvalidType(format!(
+            "O tipo deve começar com 'std' ({hint}). Para um tipo do seu código, informe também o arquivo ('file')."
+        )));
+    }
+    Ok(t)
+}
+
+/// Confere a forma de uma expressão de tipo, sem exigir que seja da `std`.
+pub fn validate_expr(raw: &str) -> Result<&str, LspError> {
     if raw.contains('\n') || raw.contains('\r') {
         return Err(LspError::InvalidType(
             "Tipo inválido: não pode conter quebra de linha.".into(),
@@ -537,16 +638,6 @@ pub fn validate_type(raw: &str) -> Result<&str, LspError> {
         return Err(LspError::InvalidType(
             "Tipo vazio. Escreva um caminho começando com 'std' (ex.: std.process.Init).".into(),
         ));
-    }
-    if t != "std" && !t.starts_with("std.") {
-        let hint = if t.contains('.') {
-            format!("escreva 'std.{t}' em vez de '{t}'")
-        } else {
-            format!("ex.: 'std.process.Init' ou 'std.{t}'")
-        };
-        return Err(LspError::InvalidType(format!(
-            "O tipo deve começar com 'std' ({hint})."
-        )));
     }
     let mut depth: i32 = 0;
     for c in t.chars() {
@@ -1122,6 +1213,297 @@ pub fn members(tc: &Toolchain, type_arg: &str, filter: Option<&str>) -> Result<S
     }
     sess.close();
     Err(LspError::NotFound(err_msg))
+}
+
+/// Membros de um tipo escrito como no arquivo dado (`Ponto`, `util.Ponto`,
+/// `std.ArrayList(Ponto)`). O texto extra existe só na memória do ZLS.
+pub fn members_in_file(
+    tc: &Toolchain, file_arg: &str, type_arg: &str, filter: Option<&str>,
+) -> Result<String, LspError> {
+    let expr = validate_expr(type_arg)?;
+    let (mut sess, open) = open_file(tc, file_arg)?;
+    let base = open.source.trim_end();
+    let line = base.lines().count() as u32;
+    let mut found = Vec::new();
+    for (head, tail) in [
+        (format!("const anvil_zig_x = {expr}"), ".;\n".to_string()),
+        (format!("fn anvil_zig_f(x: {expr}) void {{ x"), ".; }\n".to_string()),
+    ] {
+        sess.did_close(&open.uri)?;
+        sess.did_open(&open.uri, &format!("{base}\n{head}{tail}"))?;
+        found.push(sess.complete_at(&open.uri, line, head.encode_utf16().count() as u32 + 1)?);
+    }
+    let instance = found.pop().unwrap_or_default();
+    let merged = merge_completions(found.pop().unwrap_or_default(), instance);
+    let note = sess.build_note();
+    sess.close();
+    if merged.is_empty() {
+        return Err(LspError::NotFound(format!(
+            "Tipo não encontrado em {}: '{expr}'. Escreva-o como no próprio arquivo.{note}",
+            open.path.display()
+        )));
+    }
+    Ok(format_members(expr, &merged, filter))
+}
+
+/// Arquivo do usuário aberto em uma sessão do ZLS.
+struct OpenFile {
+    path: PathBuf,
+    uri: String,
+    source: String,
+    project: Option<PathBuf>,
+}
+
+/// Abre o arquivo no ZLS e, em projeto, espera o `build.zig` ser carregado.
+fn open_file(tc: &Toolchain, file_arg: &str) -> Result<(LspSession, OpenFile), LspError> {
+    let path = std::fs::canonicalize(file_arg)
+        .map_err(|_| LspError::Io(format!("Arquivo não encontrado: {file_arg}")))?;
+    let source = std::fs::read_to_string(&path)
+        .map_err(|e| LspError::Io(format!("Falha ao ler {}: {e}", path.display())))?;
+    let project = project::find_project(&path);
+    let root = project.as_deref().or(path.parent()).unwrap_or(Path::new("/"));
+    let uri = file_uri(&path);
+    let start = || -> Result<LspSession, LspError> {
+        let mut sess = LspSession::start(tc, &file_uri(root))?;
+        sess.did_open(&uri, &source)?;
+        if project.is_some() {
+            sess.load_modules(&uri, &source)?;
+        }
+        Ok(sess)
+    };
+    let mut sess = start()?;
+    // O `zig build --listen` que o ZLS usa às vezes aborta com vários rodando ao
+    // mesmo tempo: uma segunda tentativa separa isso de um build.zig com erro.
+    if sess.build == BuildLoad::Failed {
+        sess = start()?;
+    }
+    Ok((sess, OpenFile { path, uri, source, project }))
+}
+
+/// Um ponto do código, com linha e coluna base 1 (coluna em bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Place {
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+    /// A linha de código, sem o recuo.
+    pub text: String,
+}
+
+/// Teto de ocorrências do nome conferidas no ZLS.
+const MAX_OCCURRENCES: usize = 2000;
+/// Teto de caracteres da linha de código mostrada em um [`Place`].
+const MAX_PLACE_CHARS: usize = 160;
+
+/// Resultado de `references`: usos confirmados e os que o ZLS não resolveu.
+#[derive(Debug, Serialize)]
+pub struct References {
+    pub name: String,
+    pub definition: Place,
+    pub references: Vec<Place>,
+    /// Ocorrências do mesmo nome cujo destino o ZLS não soube dizer.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unverified: Vec<Place>,
+    /// Havia ocorrências demais: a lista está incompleta.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// Caminho de um URI `file://`.
+fn uri_path(uri: &str) -> Option<PathBuf> {
+    let bytes = uri.strip_prefix("file://")?.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%').then(|| bytes.get(i + 1..i + 3)).flatten();
+        match hex.and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()) {
+            Some(b) => {
+                out.push(b);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    use std::os::unix::ffi::OsStringExt;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(out)))
+}
+
+fn place(path: &Path, source: &str, line: u32, column: u32) -> Place {
+    let text = source.lines().nth(line.saturating_sub(1) as usize).unwrap_or_default().trim();
+    Place { file: path.display().to_string(), line, column, text: text.chars().take(MAX_PLACE_CHARS).collect() }
+}
+
+/// Destino da definição do símbolo: arquivo, linha e coluna base 1 em bytes.
+type Target = (PathBuf, u32, u32);
+
+impl LspSession {
+    /// Para onde aponta o símbolo na posição base 1 dada (coluna em bytes).
+    fn definition_at(
+        &mut self, uri: &str, source: &str, line: u32, column: u32, texts: &mut HashMap<PathBuf, String>,
+    ) -> Result<Option<Target>, LspError> {
+        let (l, c) = byte_pos_to_utf16(source, line, column);
+        let resp = self.request(
+            "textDocument/definition",
+            json!({"textDocument": {"uri": uri}, "position": {"line": l, "character": c}}),
+        )?;
+        let found = match &resp["result"] {
+            Value::Array(items) => items.first().cloned().unwrap_or_default(),
+            other => other.clone(),
+        };
+        let Some(path) = found["uri"].as_str().and_then(uri_path) else { return Ok(None) };
+        let start = &found["range"]["start"];
+        let (Some(l), Some(c)) = (start["line"].as_u64(), start["character"].as_u64()) else {
+            return Ok(None);
+        };
+        let text = texts
+            .entry(path.clone())
+            .or_insert_with(|| std::fs::read_to_string(&path).unwrap_or_default());
+        let src_line = text.lines().nth(l as usize).unwrap_or_default();
+        let mut units = 0;
+        let column = src_line
+            .char_indices()
+            .find(|(_, ch)| {
+                let here = units >= c;
+                units += ch.len_utf16() as u64;
+                here
+            })
+            .map_or(src_line.len(), |(i, _)| i);
+        Ok(Some((path, l as u32 + 1, column as u32 + 1)))
+    }
+}
+
+fn no_symbol(open: &OpenFile, line: u32, column: u32, note: &str) -> LspError {
+    LspError::NotFound(format!("{}{note}", format_no_hover(&open.source, line, column)))
+}
+
+/// Onde o símbolo da posição dada foi declarado.
+pub fn definition(tc: &Toolchain, file_arg: &str, line: u32, column: u32) -> Result<Place, LspError> {
+    let (mut sess, open) = open_file(tc, file_arg)?;
+    let mut texts = HashMap::new();
+    let found = sess.definition_at(&open.uri, &open.source, line, column, &mut texts)?;
+    let note = sess.build_note();
+    sess.close();
+    let (path, l, c) = found.ok_or_else(|| no_symbol(&open, line, column, note))?;
+    Ok(place(&path, &texts[&path], l, c))
+}
+
+/// Usos do símbolo no projeto inteiro (em arquivo solto, nele e no que ele
+/// importa). O `references` do ZLS deixa de fora usos em outros arquivos, então
+/// cada ocorrência do nome é conferida pela definição dela.
+pub fn references(tc: &Toolchain, file_arg: &str, line: u32, column: u32) -> Result<References, LspError> {
+    let (mut sess, open) = open_file(tc, file_arg)?;
+    let mut texts = HashMap::new();
+    let name = scan::ident_under(&open.source, line, column)
+        .ok_or_else(|| no_symbol(&open, line, column, ""))?;
+    let target = sess
+        .definition_at(&open.uri, &open.source, line, column, &mut texts)?
+        .ok_or_else(|| no_symbol(&open, line, column, sess.build_note()))?;
+    let definition = place(&target.0, &texts[&target.0], target.1, target.2);
+    if let Some(real) = scan::declared_name(&texts[&target.0], target.1, target.2).filter(|n| *n != name) {
+        return Err(LspError::NotFound(format!(
+            "'{name}' é outro nome para '{real}', declarado em {}:{}:{}. Repita o pedido nessa posição.",
+            definition.file, definition.line, definition.column
+        )));
+    }
+    let mut files = match &open.project {
+        Some(root) => scan::zig_files(root).map_err(|e| LspError::Io(e.to_string()))?,
+        None => scan::reachable_files(std::slice::from_ref(&open.path)).into_iter().collect(),
+    };
+    files.sort();
+    let (mut found, mut unverified) = (Vec::new(), Vec::new());
+    let (mut checked, mut truncated) = (0, false);
+    'files: for path in files {
+        let Ok(source) = std::fs::read_to_string(&path) else { continue };
+        let spots = scan::ident_positions(&source, &name);
+        if spots.is_empty() {
+            continue;
+        }
+        let uri = file_uri(&path);
+        if path != open.path {
+            sess.did_open(&uri, &source)?;
+            if open.project.is_some() {
+                sess.load_modules(&uri, &source)?;
+            }
+        }
+        for (l, c) in spots {
+            checked += 1;
+            if checked > MAX_OCCURRENCES {
+                truncated = true;
+                break 'files;
+            }
+            match sess.definition_at(&uri, &source, l, c, &mut texts)? {
+                Some(t) if t == target => found.push(place(&path, &source, l, c)),
+                Some(_) => {}
+                None => unverified.push(place(&path, &source, l, c)),
+            }
+        }
+    }
+    sess.close();
+    Ok(References { name, definition, references: found, unverified, truncated })
+}
+
+/// Resultado de `rename`.
+#[derive(Debug, Serialize)]
+pub struct Rename {
+    pub applied: bool,
+    pub from: String,
+    pub to: String,
+    pub edits: Vec<Place>,
+    /// Ocorrências que o ZLS não resolveu e que não foram trocadas.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unverified: Vec<Place>,
+}
+
+/// Renomeia um símbolo do usuário em todos os usos confirmados. Sem `apply`,
+/// só mostra o que mudaria.
+pub fn rename(
+    tc: &Toolchain, file_arg: &str, line: u32, column: u32, new_name: &str, apply: bool,
+) -> Result<Rename, LspError> {
+    let refuse = |m: String| Err(LspError::InvalidType(m));
+    if !scan::is_valid_name(new_name) {
+        return refuse(format!("Nome inválido: '{new_name}'. Use um identificador Zig que não seja palavra reservada."));
+    }
+    let refs = references(tc, file_arg, line, column)?;
+    if refs.truncated {
+        return refuse(format!("'{}' aparece vezes demais para renomear com segurança.", refs.name));
+    }
+    if !refs.references.iter().any(|r| r.file == refs.definition.file) {
+        return refuse(format!(
+            "'{}' é declarado fora do projeto, em {}: não dá para renomear.",
+            refs.name, refs.definition.file
+        ));
+    }
+    if apply {
+        let mut by_file: HashMap<&str, Vec<&Place>> = HashMap::new();
+        for r in &refs.references {
+            by_file.entry(&r.file).or_default().push(r);
+        }
+        // Monta tudo antes de gravar, para não parar no meio.
+        let mut ready = Vec::new();
+        for (file, places) in by_file {
+            let old = std::fs::read_to_string(file)
+                .map_err(|e| LspError::Io(format!("Falha ao ler {file}: {e}")))?;
+            let spots: Vec<_> = places.iter().map(|p| (p.line, p.column)).collect();
+            let Some(new) = scan::replace_idents(&old, &spots, &refs.name, new_name) else {
+                return Err(LspError::Io(format!("{file} mudou durante a renomeação; nada foi alterado.")));
+            };
+            ready.push((file, new));
+        }
+        for (file, text) in ready {
+            std::fs::write(file, text)
+                .map_err(|e| LspError::Io(format!("Falha ao gravar {file}: {e}")))?;
+        }
+    }
+    Ok(Rename {
+        applied: apply,
+        from: refs.name,
+        to: new_name.to_string(),
+        edits: refs.references,
+        unverified: refs.unverified,
+    })
 }
 
 /// Ponto de entrada do comando `members` no CLI.

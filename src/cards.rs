@@ -55,6 +55,12 @@ pub enum Pattern {
     BuildParamField(&'static str),
     /// Só em arquivo com `fn build(X: *std.Build`: chamada `.nome(` (ignorada se o arquivo define `fn nome`).
     BuildMethod(&'static str),
+    /// Só em build.zig: `exe.nome(`, com `exe` criado por `b.addExecutable` e afins.
+    CompileMethod(&'static str),
+    /// Só em build.zig: `.nome =` direto nas opções de `b.addExecutable` e afins.
+    CompileOption(&'static str),
+    /// Só em build.zig: `.{ .path = "..." }`.
+    LazyPathLiteral,
     /// Só em arquivo com `fn build(X: *std.Build`: acesso `.<campo>`.
     BuildField(&'static str),
 }
@@ -104,7 +110,7 @@ const BASE: Card = Card {
     extra_after: &[],
 };
 
-/// Fichas das APIs migradas no Zig 0.17.1 (89 no total).
+/// Fichas das APIs migradas no Zig 0.17.1 (90 no total).
 pub const CARDS: &[Card] = &[
     Card {
         id: "fs-cwd",
@@ -976,6 +982,11 @@ pub fn build(b: *std.Build) void {
         explanation: "root_source_file foi removido de addExecutable e amigos: crie o módulo com b.createModule(.{ .root_source_file, .target, .optimize }) e passe-o em .root_module.",
         source: "notas oficiais 0.15.1 (Removed Deprecated Implicit Root Module)",
         triggers: &["no field named 'root_source_file'"],
+        patterns: &[
+            Pattern::CompileOption("root_source_file"),
+            Pattern::CompileMethod("setTarget"),
+            Pattern::CompileMethod("setBuildMode"),
+        ],
         kind: Kind::Build,
         extra_before: &[("build.zig.zon", r#".{
     .name = .demo,
@@ -993,6 +1004,43 @@ pub fn build(b: *std.Build) void {
 }
 "#), ("main.zig", r#"pub fn main() void {}
 "#)],
+        ..BASE
+    },
+    Card {
+        id: "build-lazy-path",
+        before: r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const exe = b.addExecutable(.{
+        .name = "demo",
+        .root_module = b.createModule(.{
+            .root_source_file = .{ .path = "main.zig" },
+            .target = b.graph.host,
+            .optimize = .debug,
+        }),
+    });
+    b.installArtifact(exe);
+}
+"#,
+        after: r#"const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const exe = b.addExecutable(.{
+        .name = "demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("main.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+        }),
+    });
+    b.installArtifact(exe);
+}
+"#,
+        explanation: "LazyPath não tem mais o campo .path: um caminho relativo ao build.zig é b.path(\"...\"). Para um caminho absoluto, use b.graph.cwdRelativePath(\"/...\").",
+        source: "lib/std/Build.zig (LazyPath, path)",
+        triggers: &["no field named 'path' in union 'Build.LazyPath'"],
+        patterns: &[Pattern::LazyPathLiteral],
+        kind: Kind::Build,
+        extra_before: &[("main.zig", "pub fn main() void {}\n")],
+        extra_after: &[("main.zig", "pub fn main() void {}\n")],
         ..BASE
     },
     Card {
@@ -1519,7 +1567,18 @@ pub fn build(b: *std.Build) void {
             "no field or member function named 'addCSourceFile' in 'Build.Step.Compile'",
             "no field or member function named 'addObjectFile' in 'Build.Step.Compile'",
         ],
-        patterns: &[Pattern::BuildMethod("linkLibC")],
+        patterns: &[
+            Pattern::BuildMethod("linkLibC"),
+            Pattern::CompileMethod("linkLibCpp"),
+            Pattern::CompileMethod("linkSystemLibrary"),
+            Pattern::CompileMethod("linkLibrary"),
+            Pattern::CompileMethod("linkFramework"),
+            Pattern::CompileMethod("addIncludePath"),
+            Pattern::CompileMethod("addLibraryPath"),
+            Pattern::CompileMethod("addCSourceFile"),
+            Pattern::CompileMethod("addCSourceFiles"),
+            Pattern::CompileMethod("addObjectFile"),
+        ],
         kind: Kind::Build,
         extra_before: &[
             ("a.c", "int q(void) {\n    return 1;\n}\n"),
@@ -2501,7 +2560,10 @@ const CHANGED_ARGUMENTS: &[(&str, &str)] = &[
 /// Fichas de um erro que nenhum trigger reconhece: pelo nome extinto da std,
 /// pela função da std chamada sem um argumento novo ou pela sintaxe antiga na
 /// linha apontada (a mesma que o `scan` acusa).
-fn cards_by_context(d: &crate::diagnostics::Diagnostic) -> Vec<&'static str> {
+fn cards_by_context<'a>(
+    d: &'a crate::diagnostics::Diagnostic,
+    scanned: &mut std::collections::HashMap<&'a str, Vec<(u32, &'static str)>>,
+) -> Vec<&'static str> {
     let declared_in = |part: &str| d.notes.iter().any(|n| n.file.contains(part));
     if let Some((owner, name)) = d.message.split_once("' has no member named '") {
         let owner = owner.rsplit('\'').next().unwrap_or_default();
@@ -2534,7 +2596,9 @@ fn cards_by_context(d: &crate::diagnostics::Diagnostic) -> Vec<&'static str> {
         let found = CHANGED_ARGUMENTS.iter().find(|(file, _)| declared_in(file));
         return found.map(|(_, id)| *id).into_iter().collect();
     }
-    crate::scan::cards_at_line(Path::new(&d.file), d.line)
+    // Cada arquivo é lido uma vez só, por mais erros que tenha.
+    let found = scanned.entry(&d.file).or_insert_with(|| crate::scan::cards_by_line(Path::new(&d.file)));
+    found.iter().filter(|(line, _)| *line == d.line).map(|(_, id)| *id).collect()
 }
 
 /// Fichas cujos triggers casam alguma mensagem de diagnóstico; para as
@@ -2543,10 +2607,11 @@ fn cards_by_context(d: &crate::diagnostics::Diagnostic) -> Vec<&'static str> {
 pub fn matching_cards(diags: &[crate::diagnostics::Diagnostic]) -> Vec<&'static Card> {
     let triggered =
         |card: &Card, d: &crate::diagnostics::Diagnostic| card.triggers.iter().any(|t| d.message.contains(t));
+    let mut scanned = std::collections::HashMap::new();
     let by_context: Vec<&str> = diags
         .iter()
         .filter(|d| !CARDS.iter().any(|c| triggered(c, d)))
-        .flat_map(cards_by_context)
+        .flat_map(|d| cards_by_context(d, &mut scanned))
         .collect();
     CARDS
         .iter()
@@ -2956,6 +3021,7 @@ mod tests {
             ("variable of type 'fn () void' must be const or comptime", "fn-ponteiro"),
             ("struct 'meta' has no member named 'tagName'", "meta-nomes"),
             ("struct 'crypto' has no member named 'utils'", "crypto-timing"),
+            ("no field named 'path' in union 'Build.LazyPath'", "build-lazy-path"),
         ];
         let com_trigger = CARDS.iter().filter(|c| !c.triggers.is_empty()).count();
         assert_eq!(casos.len(), com_trigger);
@@ -3218,7 +3284,7 @@ pub fn main(init: std.process.Init) !void {
     /// silenciosamente se a toolchain real não estiver disponível.
     #[test]
     fn dois_lados_de_cada_ficha_com_o_zig_instalado() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("toolchain");
+        let root = crate::toolchain::test_home();
         let zig = root.join("zig-0.17.1/zig");
         if !zig.is_file() {
             return;

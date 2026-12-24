@@ -16,7 +16,9 @@ use crate::toolchain::Toolchain;
 pub const MAX_FINDINGS: usize = 200;
 const MAX_SUGGESTIONS: usize = 3;
 const MAX_TYPE_ARGS_CHARS: usize = 200;
-const EXTRA_PATTERNS: &[Pattern] = &[Pattern::Seq(&["@fence"])];
+const EXTRA_PATTERNS: &[Pattern] = &[
+    Pattern::Seq(&["@fence"]), Pattern::CompileMethod("install"), Pattern::CompileMethod("run"),
+];
 const OLD_TYPE_TAGS: &[&str] = &[
     "Type", "Void", "Bool", "NoReturn", "Int", "Float", "Pointer", "Array", "Struct",
     "ComptimeFloat", "ComptimeInt", "Undefined", "Null", "Optional", "ErrorUnion", "ErrorSet",
@@ -376,7 +378,18 @@ fn scan_layer1(
             i = chain_start;
             continue;
         }
-        if let Walk::Missing { failing, full, seg, names, dot_offset } = zls.walk(base, &steps)? {
+        let walked = zls.walk(base, &steps)?;
+        // `std.ArrayList(u8){}` e `: std.ArrayList(u8) = .{}`: o tipo existe, mas
+        // hoje começa com `.empty`.
+        if let Walk::Done { path, completed: true } = &walked {
+            let list = matches!(lsp::strip_all_type_args(path).as_str(), "std.ArrayList" | "std.ArrayListUnmanaged");
+            if list && path.ends_with(')') && (tok_eq(tokens, end, &["{", "}"]) || tok_eq(tokens, end, &["=", ".", "{", "}"])) {
+                let (line, column) = line_col(starts, t.offset);
+                let name = format!("{path} sem .empty");
+                out.push(Finding { file: file.into(), line, column, name, card: Some("arraylist"), suggestions: Vec::new() });
+            }
+        }
+        if let Walk::Missing { failing, full, seg, names, dot_offset } = walked {
             let card = lookup_card(&full, &failing);
             let mut suggestions = card.map_or_else(|| search::suggest_names(&names, seg), |_| Vec::new());
             suggestions.truncate(MAX_SUGGESTIONS);
@@ -414,7 +427,7 @@ const UNMISTAKABLE_METHODS: &[&str] = &[
 ];
 
 /// Nomes de `fn` do arquivo.
-fn fn_names<'a>(tokens: &'a [Tok<'a>]) -> impl Iterator<Item = &'a str> {
+fn fn_names<'t, 'a>(tokens: &'t [Tok<'a>]) -> impl Iterator<Item = &'a str> + use<'t, 'a> {
     tokens.windows(2).filter_map(|w| (w[0].text == "fn" && w[1].kind == TokKind::Ident).then_some(w[1].text))
 }
 
@@ -422,13 +435,35 @@ fn fn_names<'a>(tokens: &'a [Tok<'a>]) -> impl Iterator<Item = &'a str> {
 /// caminho relativo (`@import("x.zig")`), direta ou indiretamente.
 fn project_fn_names(files: &[PathBuf]) -> HashSet<String> {
     let mut names = HashSet::new();
+    walk_imports(files, |tokens| names.extend(fn_names(tokens).map(String::from)));
+    names
+}
+
+/// Os arquivos dados e os que eles importam por caminho relativo, direta ou
+/// indiretamente. Espera caminhos canônicos.
+pub fn reachable_files(files: &[PathBuf]) -> HashSet<PathBuf> {
+    walk_imports(files, |_| {})
+}
+
+/// O fonte importa algum módulo definido no `build.zig` (`@import("nome")`).
+pub fn imports_module(src: &str) -> bool {
+    tokenize(src).windows(3).any(|w| {
+        let name = w[2].text.trim_matches('"');
+        w[0].text == "@import" && w[1].text == "(" && w[2].kind == TokKind::Str
+            && !matches!(name, "std" | "builtin" | "root") && !name.ends_with(".zig") && !name.ends_with(".zon")
+    })
+}
+
+/// Percorre `files` e seus `@import("x.zig")`, passando os tokens de cada um
+/// a `visit`; devolve todos os arquivos achados.
+fn walk_imports(files: &[PathBuf], mut visit: impl FnMut(&[Tok<'_>])) -> HashSet<PathBuf> {
     let mut seen: HashSet<PathBuf> = files.iter().cloned().collect();
     let mut queue = files.to_vec();
     while let Some(path) = queue.pop() {
         let Ok(bytes) = std::fs::read(&path) else { continue };
         let src = decode(&bytes);
         let tokens = tokenize(&src);
-        names.extend(fn_names(&tokens).map(String::from));
+        visit(&tokens);
         for w in tokens.windows(3).filter(|w| w[0].text == "@import" && w[1].text == "(") {
             let target = w[2].text.trim_matches('"');
             if !target.ends_with(".zig") { continue; }
@@ -436,7 +471,7 @@ fn project_fn_names(files: &[PathBuf]) -> HashSet<String> {
             if seen.insert(found.clone()) { queue.push(found); }
         }
     }
-    names
+    seen
 }
 
 /// Texto de quem chama o método no ponto `dot`, se for só nomes e pontos
@@ -550,6 +585,19 @@ fn arg_count(inner: &[Tok<'_>]) -> usize {
     count
 }
 
+/// Funções de `std.Build` que criam um `Step.Compile`.
+const COMPILE_CTORS: &[&str] = &[
+    "addExecutable", "addTest", "addLibrary", "addObject", "addStaticLibrary", "addSharedLibrary",
+];
+
+/// `const nome = b.addExecutable(...)` (ou outra de [`COMPILE_CTORS`]).
+fn is_compile_step(tokens: &[Tok<'_>], name: &str, build_param: &str) -> bool {
+    tokens.windows(6).any(|w| {
+        matches!(w[0].text, "const" | "var") && w[1].text == name && w[2].text == "="
+            && w[3].text == build_param && w[4].text == "." && COMPILE_CTORS.contains(&w[5].text)
+    })
+}
+
 /// Avalia um padrão simbólico da Camada 2 na posição `i` dos tokens.
 fn match_pattern(
     tokens: &[Tok<'_>], i: usize, pat: Pattern, fns: &HashSet<&str>, build_param: Option<&str>,
@@ -610,6 +658,27 @@ fn match_pattern(
         }
         Pattern::BuildMethod(m) if build_param.is_some() && !fns.contains(m) =>
             tok_eq(tokens, i, &[".", m, "("]).then(|| format!(".{m}(")),
+        Pattern::CompileMethod(m) if build_param.is_some() && tok_eq(tokens, i, &[".", m, "("]) => {
+            // Só no próprio artefato: `exe.root_module.addIncludePath` é válido.
+            let name = ident_at(tokens, i.checked_sub(1)?)?;
+            if i >= 2 && tokens[i - 2].text == "." { return None; }
+            is_compile_step(tokens, name, build_param?).then(|| format!(".{m}("))
+        }
+        Pattern::CompileOption(f) if build_param.is_some() && tok_eq(tokens, i, &[".", f, "="]) => {
+            let mut depth = 0usize;
+            let open = (0..i).rev().find(|&k| match tokens[k].text {
+                ")" | "}" | "]" => { depth += 1; false }
+                "(" | "{" | "[" if depth > 0 => { depth -= 1; false }
+                "(" | "{" | "[" => true,
+                _ => false,
+            })?;
+            let inside = open >= 3 && tok_eq(tokens, open - 2, &["(", ".", "{"]);
+            (inside && COMPILE_CTORS.contains(&tokens[open - 3].text)).then(|| format!(".{f} ="))
+        }
+        Pattern::LazyPathLiteral if build_param.is_some() && tok_eq(tokens, i, &[".", "{", ".", "path", "="]) => {
+            let text = tokens.get(i + 5).is_some_and(|t| t.kind == TokKind::Str);
+            (text && matches!(tok_at(tokens, i + 6), Some("}" | ","))).then(|| ".{ .path = ... }".into())
+        }
         Pattern::BuildField(f) if build_param.is_some() && tok_eq(tokens, i, &[".", f]) =>
             Some(format!(".{f}")),
         _ => None,
@@ -645,15 +714,15 @@ fn scan_layer2_tokens(file: &str, starts: &[usize], tokens: &[Tok<'_>], out: &mu
     }
 }
 
-/// Fichas das sintaxes antigas (Camada 2) em uma linha de um arquivo `.zig`.
-/// Arquivo ilegível ou de outro tipo não traz nada.
-pub fn cards_at_line(file: &Path, line: u32) -> Vec<&'static str> {
+/// Fichas das sintaxes antigas (Camada 2) de um arquivo `.zig`, com a linha de
+/// cada uma. Arquivo ilegível ou de outro tipo não traz nada.
+pub fn cards_by_line(file: &Path) -> Vec<(u32, &'static str)> {
     if file.extension().is_none_or(|e| e != "zig") { return Vec::new(); }
     let Ok(bytes) = std::fs::read(file) else { return Vec::new() };
     let src = decode(&bytes);
     let mut found = Vec::new();
     scan_layer2_tokens(&file.display().to_string(), &line_starts(&src), &tokenize(&src), &mut found);
-    found.into_iter().filter(|f| f.line == line).filter_map(|f| f.card).collect()
+    found.into_iter().filter_map(|f| f.card.map(|c| (f.line, c))).collect()
 }
 
 /// Builtins que o Zig instalado não tem (ex.: `@intToEnum`). `valid` vazio
@@ -705,6 +774,85 @@ fn scan_typeinfo_switches(file: &str, starts: &[usize], tokens: &[Tok<'_>], out:
             }
         }
     }
+}
+
+/// Palavras reservadas do Zig e tipos primitivos que não podem ser nomes.
+const RESERVED: &[&str] = &[
+    "addrspace", "align", "allowzero", "and", "anyframe", "anytype", "asm", "break", "callconv",
+    "catch", "comptime", "const", "continue", "defer", "else", "enum", "errdefer", "error", "export",
+    "extern", "fn", "for", "if", "inline", "linksection", "noalias", "noinline", "nosuspend", "opaque",
+    "or", "orelse", "packed", "pub", "resume", "return", "struct", "suspend", "switch", "test",
+    "threadlocal", "try", "union", "unreachable", "var", "volatile", "while", "_", "anyerror",
+    "anyopaque", "bool", "comptime_float", "comptime_int", "false", "isize", "noreturn", "null",
+    "true", "type", "undefined", "usize", "void", "f16", "f32", "f64", "f80", "f128",
+];
+
+/// Nome que pode ser dado a uma declaração sem aspas (`@"..."`).
+pub fn is_valid_name(name: &str) -> bool {
+    let int_type = name.strip_prefix(['i', 'u'])
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    !name.starts_with('@') && search::is_simple_name(name) && !int_type && !RESERVED.contains(&name)
+}
+
+/// Índice do token na posição base 1 dada (coluna em bytes).
+fn token_at(src: &str, tokens: &[Tok<'_>], line: u32, column: u32) -> Option<usize> {
+    let start = *line_starts(src).get(line.checked_sub(1)? as usize)?;
+    let offset = start + column.checked_sub(1)? as usize;
+    tokens.iter().position(|t| t.offset <= offset && offset < t.offset + t.text.len())
+}
+
+/// Identificador na posição dada.
+pub fn ident_under(src: &str, line: u32, column: u32) -> Option<String> {
+    let tokens = tokenize(src);
+    ident_at(&tokens, token_at(src, &tokens, line, column)?).map(String::from)
+}
+
+/// Nome declarado no ponto que o ZLS dá como definição: o próprio nome ou, em
+/// `const X = struct`, o começo do valor.
+pub fn declared_name(src: &str, line: u32, column: u32) -> Option<String> {
+    let tokens = tokenize(src);
+    let i = token_at(src, &tokens, line, column)?;
+    if i >= 3 && tok_at(&tokens, i - 1) == Some("=") && matches!(tok_at(&tokens, i - 3), Some("const" | "var")) {
+        return ident_at(&tokens, i - 2).map(String::from);
+    }
+    ident_at(&tokens, i).filter(|n| !RESERVED.contains(n)).map(String::from)
+}
+
+/// Linha e coluna (base 1, em bytes) de cada identificador `name` do fonte.
+pub fn ident_positions(src: &str, name: &str) -> Vec<(u32, u32)> {
+    if !src.contains(name) { return Vec::new(); }
+    let starts = line_starts(src);
+    tokenize(src).iter()
+        .filter(|t| t.kind == TokKind::Ident && t.text == name)
+        .map(|t| line_col(&starts, t.offset))
+        .collect()
+}
+
+/// Troca `old` por `new` nas posições dadas. `None` se alguma não tem `old`.
+pub fn replace_idents(src: &str, spots: &[(u32, u32)], old: &str, new: &str) -> Option<String> {
+    let starts = line_starts(src);
+    let mut offsets = Vec::with_capacity(spots.len());
+    for &(line, column) in spots {
+        offsets.push(starts.get(line as usize - 1)? + column as usize - 1);
+    }
+    offsets.sort_unstable();
+    let mut out = String::with_capacity(src.len());
+    let mut last = 0;
+    for o in offsets {
+        if !src.get(o..)?.starts_with(old) { return None; }
+        out.push_str(src.get(last..o)?);
+        out.push_str(new);
+        last = o + old.len();
+    }
+    out.push_str(&src[last..]);
+    Some(out)
+}
+
+/// Arquivos `.zig` de uma pasta, com as mesmas regras do `scan`.
+pub fn zig_files(dir: &Path) -> Result<Vec<PathBuf>, ScanError> {
+    let mut files = Vec::new();
+    collect_zig_dir(dir, &mut files)?;
+    Ok(files)
 }
 
 /// Coleta `.zig` em `dir` sem seguir links simbólicos e ignorando `.*`, `zig-out` e `zig-pkg`.
@@ -803,7 +951,7 @@ mod tests {
     }
 
     fn real_tc() -> Option<Toolchain> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("toolchain");
+        let root = crate::toolchain::test_home();
         let tc = Toolchain::resolve(Some(&root), Path::new("/"));
         (tc.zig.is_file() && tc.zls.is_file()).then_some(tc)
     }
@@ -1061,7 +1209,6 @@ pub fn build(builder: *B) void {
         ("fs-makepath", "makePath é método do retorno de std.fs.cwd() (o scan acusa fs-cwd)"),
         ("fs-read-file-alloc", "readFileAlloc ainda existe com outra assinatura (o scan acusa fs-cwd)"),
         ("http-client", "erro é campo .io faltando na literal de struct, sem API extinta no texto"),
-        ("build-root-module", ".root_source_file continua válido dentro de createModule"),
         ("build-zon-fingerprint", "mudança está em build.zig.zon, não em arquivo .zig"),
         ("build-zon-name", "mudança está em build.zig.zon, não em arquivo .zig"),
         ("fn-ponteiro", "o erro depende do tipo da variável, não de um nome extinto"),

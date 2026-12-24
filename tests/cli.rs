@@ -89,7 +89,7 @@ fn sem_argumentos_mostra_uso() {
 
 #[test]
 fn doctor_com_toolchain_real_do_repositorio() {
-    let home = Path::new(env!("CARGO_MANIFEST_DIR")).join("toolchain");
+    let home = real_toolchain();
     if !home.join("zig-0.17.1/zig").is_file() {
         // Toolchain real não instalada neste ambiente; nada a verificar.
         return;
@@ -101,9 +101,8 @@ fn doctor_com_toolchain_real_do_repositorio() {
     assert!(stdout.contains("ZLS 0.17.1"), "stdout: {stdout}");
 }
 
-fn real_toolchain() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("toolchain")
-}
+mod comum;
+use comum::toolchain_home as real_toolchain;
 
 fn real_toolchain_available() -> bool {
     real_toolchain().join("zig-0.17.1/zig").is_file()

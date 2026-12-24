@@ -62,6 +62,9 @@ Comandos:
                        Roda os testes (zig test solto, ou zig build test em projeto)
   run <arquivo.zig|pasta> [--single] [--libc] [--bin NOME] [-- argumentos]
                        Compila e executa no terminal herdando stdin/stdout/stderr
+                       Opções de build, test e run: --optimize debug|safe|fast|small,
+                       --target ALVO, -Dnome=valor (projeto); --step PASSO (só build),
+                       --filter TEXTO (só test)
   search <nome>        Procura declarações pub pelo nome exato na biblioteca padrão
   members <tipo> [--grep <termo>]
                        Lista campos, funções e tipos de um tipo/namespace da std via ZLS
@@ -76,10 +79,31 @@ Comandos:
                        o sha256, instala ao lado da atual e lista as fichas vencidas
   mcp                Servidor MCP por stdio (JSON-RPC): zig_doctor, zig_build, zig_test,
                      zig_fmt, zig_run, zig_search, zig_members, zig_scan, zig_langref,
-                     zig_cards, zig_notes, zig_hover";
+                     zig_cards, zig_notes, zig_hover, zig_definition, zig_references,
+                     zig_rename";
 
 fn usage() {
     eprintln!("{USAGE}");
+}
+
+/// Lê em `flags` a opção de compilação em `args[i]`, se for uma: devolve
+/// quantos argumentos ela ocupa (0 se não for).
+fn take_build_flag(args: &[String], i: usize, flags: &mut runner::BuildFlags) -> Result<usize, String> {
+    let arg = args[i].as_str();
+    if arg.len() > 2 && arg.starts_with("-D") {
+        flags.defines.push(arg.to_string());
+        return Ok(1);
+    }
+    let slot = match arg {
+        "--optimize" => &mut flags.optimize,
+        "--target" => &mut flags.target,
+        "--step" => &mut flags.step,
+        "--filter" => &mut flags.filter,
+        _ => return Ok(0),
+    };
+    let val = args.get(i + 1).ok_or_else(|| format!("Falta o valor de {arg}."))?;
+    *slot = Some(val.clone());
+    Ok(2)
 }
 
 /// Interpreta os argumentos de build/test: um caminho (arquivo, pasta ou
@@ -89,8 +113,14 @@ fn parse_build_args(args: &[String]) -> Result<(String, runner::Options), String
     let mut single = false;
     let mut libc = false;
     let mut timeout_ms: Option<u64> = None;
+    let mut flags = runner::BuildFlags::default();
     let mut i = 0;
     while i < args.len() {
+        let used = take_build_flag(args, i, &mut flags)?;
+        if used > 0 {
+            i += used;
+            continue;
+        }
         match args[i].as_str() {
             "--single" => {
                 single = true;
@@ -126,6 +156,7 @@ fn parse_build_args(args: &[String]) -> Result<(String, runner::Options), String
             single,
             libc,
             timeout: timeout_ms.map(std::time::Duration::from_millis),
+            flags,
         },
     ))
 }
@@ -142,7 +173,13 @@ fn parse_run_args(args: &[String]) -> Result<(String, runner::CliRunOptions), St
     let mut libc = false;
     let mut bin: Option<String> = None;
     let mut i = 0;
+    let mut flags = runner::BuildFlags::default();
     while i < head.len() {
+        let used = take_build_flag(head, i, &mut flags)?;
+        if used > 0 {
+            i += used;
+            continue;
+        }
         match head[i].as_str() {
             "--single" => {
                 single = true;
@@ -177,7 +214,10 @@ fn parse_run_args(args: &[String]) -> Result<(String, runner::CliRunOptions), St
     let path = path.ok_or_else(|| {
         "Falta o caminho (arquivo .zig, pasta do projeto ou build.zig).".to_string()
     })?;
-    Ok((path, runner::CliRunOptions { single, libc, bin, args: prog_args }))
+    if flags.step.is_some() || flags.filter.is_some() {
+        return Err("--step só vale no build e --filter só no test.".to_string());
+    }
+    Ok((path, runner::CliRunOptions { single, libc, bin, args: prog_args, flags }))
 }
 
 /// Interpreta os argumentos de `members`: `<tipo>` e a opção opcional `--grep <termo>`.
@@ -265,6 +305,12 @@ fn main() -> ExitCode {
         Some(cmd @ ("build" | "test")) => {
             let mode = if cmd == "build" { Mode::Build } else { Mode::Test };
             match parse_build_args(&args[1..]) {
+                Ok((_, opts)) if mode == Mode::Build && opts.flags.filter.is_some()
+                    || mode == Mode::Test && opts.flags.step.is_some() =>
+                {
+                    eprintln!("--step só vale no build e --filter só no test.");
+                    ExitCode::from(2)
+                }
                 Ok((path, opts)) => runner::run(mode, &path, opts),
                 Err(msg) => {
                     eprintln!("{msg}");

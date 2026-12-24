@@ -3,7 +3,7 @@
 //! toolchain real quando disponível.
 
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -11,9 +11,8 @@ use serde_json::{json, Value};
 
 const BIN: &str = env!("CARGO_BIN_EXE_anvil-zig");
 
-fn toolchain_home() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("toolchain")
-}
+mod comum;
+use comum::toolchain_home;
 
 fn toolchain_available() -> bool {
     toolchain_home().join("zig-0.17.1/zig").is_file()
@@ -30,7 +29,8 @@ fn zig_project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
     dir
 }
 
-/// Envia as mensagens (uma por linha), fecha o stdin e coleta as respostas.
+/// Envia as mensagens uma a uma, esperando a resposta de cada pedido como faz
+/// um cliente comum, fecha o stdin e coleta as respostas.
 fn mcp_session(messages: &[Value], home: &Path) -> Vec<Value> {
     let mut child = Command::new(BIN)
         .arg("mcp")
@@ -41,22 +41,26 @@ fn mcp_session(messages: &[Value], home: &Path) -> Vec<Value> {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    {
-        let mut stdin = child.stdin.take().unwrap();
-        for msg in messages {
-            writeln!(stdin, "{msg}").unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut responses = Vec::new();
+    let mut read_one = || -> Option<Value> {
+        let mut line = String::new();
+        (stdout.read_line(&mut line).unwrap() > 0)
+            .then(|| serde_json::from_str(&line).unwrap_or_else(|e| panic!("linha não é JSON: {e}\n{line}")))
+    };
+    for msg in messages {
+        writeln!(stdin, "{msg}").unwrap();
+        let batch = msg.as_array().is_some_and(|b| b.is_empty() || b.iter().any(|m| m.get("id").is_some()));
+        if batch || msg.get("id").is_some() {
+            responses.push(read_one().expect("o servidor encerrou sem responder"));
         }
-    } // stdin fechado → EOF → servidor encerra
+    }
+    drop(stdin); // EOF → servidor encerra
+    responses.extend(std::iter::from_fn(read_one));
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| {
-            serde_json::from_str(l).unwrap_or_else(|e| panic!("linha não é JSON: {e}\n{l}"))
-        })
-        .collect()
+    responses
 }
 
 fn initialize_msg() -> Value {
@@ -167,7 +171,7 @@ fn sessao_completa_initialize_list_e_calls() {
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["zig_doctor", "zig_build", "zig_test", "zig_fmt", "zig_run", "zig_search", "zig_members", "zig_scan", "zig_langref", "zig_cards", "zig_notes", "zig_hover"]
+        vec!["zig_doctor", "zig_build", "zig_test", "zig_fmt", "zig_run", "zig_search", "zig_members", "zig_scan", "zig_langref", "zig_cards", "zig_notes", "zig_hover", "zig_definition", "zig_references", "zig_rename"]
     );
 
     // zig_doctor

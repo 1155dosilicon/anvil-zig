@@ -9,6 +9,8 @@
 //! - falhas de teste em projeto (`zig build test`): cabeçalhos
 //!   `error: 'nome' failed:/leaked/logged/terminated/exited` com corpo indentado.
 
+use std::collections::HashMap;
+
 use serde::Serialize;
 
 const DETAIL_MAX_CHARS: usize = 2000;
@@ -116,6 +118,9 @@ pub fn parse_compile_errors(stderr: &str, tc_root: &str) -> Vec<Diagnostic> {
         }
     }
     let mut unique: Vec<Diagnostic> = Vec::with_capacity(out.len());
+    // Posições em `unique` por lugar e mensagem: comparar cada erro com todos
+    // os outros ficaria lento com milhares deles.
+    let mut by_place: HashMap<(String, u32, u32, String), Vec<usize>> = HashMap::new();
     for mut d in out {
         if in_std(&d.file) {
             let user_note = d.notes.iter().find(|n| !in_std(&n.file));
@@ -125,14 +130,34 @@ pub fn parse_compile_errors(stderr: &str, tc_root: &str) -> Vec<Diagnostic> {
         }
         // Vários pontos da std com o mesmo erro na mesma linha do usuário.
         let moved = d.notes.last().is_some_and(|n| n.message == RAISED_HERE);
-        let same = |u: &Diagnostic| {
-            (&u.file, u.line, u.column, &u.message) == (&d.file, d.line, d.column, &d.message)
-        };
-        if !(unique.contains(&d) || moved && unique.iter().any(same)) {
+        let same = by_place.entry((d.file.clone(), d.line, d.column, d.message.clone())).or_default();
+        if !(moved && !same.is_empty() || same.iter().any(|&i| unique[i] == d)) {
+            same.push(unique.len());
             unique.push(d);
         }
     }
     unique
+}
+
+/// Teto de diagnósticos em uma resposta: os primeiros bastam para corrigir, e
+/// milhares deles encheriam o contexto de quem lê.
+pub const MAX_DIAGNOSTICS: usize = 50;
+
+/// Deixa no máximo [`MAX_DIAGNOSTICS`] e devolve quantos ficaram de fora. O Zig
+/// lista os erros de um arquivo de baixo para cima: ao cortar, ordena por linha
+/// dentro de cada arquivo, para sobrarem os do começo.
+pub fn cap_diagnostics(diags: &mut Vec<Diagnostic>) -> usize {
+    let omitted = diags.len().saturating_sub(MAX_DIAGNOSTICS);
+    if omitted > 0 {
+        let mut order: HashMap<String, usize> = HashMap::new();
+        for d in diags.iter() {
+            let next = order.len();
+            order.entry(d.file.clone()).or_insert(next);
+        }
+        diags.sort_by_key(|d| (order[&d.file], d.line, d.column));
+        diags.truncate(MAX_DIAGNOSTICS);
+    }
+    omitted
 }
 
 /// Teto de erros sem localização devolvidos de uma vez.

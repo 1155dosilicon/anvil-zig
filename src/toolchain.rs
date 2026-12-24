@@ -155,6 +155,16 @@ impl Toolchain {
     }
 }
 
+/// Toolchain dos testes: `$ANVIL_ZIG_HOME` ou `toolchain/` do repositório.
+#[cfg(test)]
+pub fn test_home() -> PathBuf {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    match std::env::var_os("ANVIL_ZIG_HOME").filter(|h| !h.is_empty()) {
+        Some(home) => repo.join(home),
+        None => repo.join("toolchain"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

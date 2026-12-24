@@ -7,9 +7,8 @@ use std::process::{Command, Output};
 
 const BIN: &str = env!("CARGO_BIN_EXE_anvil-zig");
 
-fn toolchain_home() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("toolchain")
-}
+mod comum;
+use comum::toolchain_home;
 
 fn toolchain_available() -> bool {
     toolchain_home().join("zig-0.17.1/zig").is_file()
@@ -145,8 +144,26 @@ fn test_erro_de_compilacao_tambem_vira_json() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Sem a toolchain, os testes que dependem dela passam sem testar nada. Este
+/// falha no lugar deles, para isso não parecer sucesso.
+#[test]
+fn toolchain_dos_testes_esta_instalada() {
+    if std::env::var_os("ANVIL_ZIG_TESTES_SEM_TOOLCHAIN").is_some() {
+        return;
+    }
+    assert!(
+        toolchain_available() && toolchain_home().join("zls-0.17.1/zls").is_file(),
+        "faltam zig-0.17.1 e zls-0.17.1 em {}: defina ANVIL_ZIG_HOME ou crie a pasta toolchain/. \
+         Para rodar só os testes que não precisam deles, defina ANVIL_ZIG_TESTES_SEM_TOOLCHAIN=1.",
+        toolchain_home().display()
+    );
+}
+
 #[test]
 fn arquivo_inexistente_sai_com_2() {
+    if !toolchain_available() {
+        return;
+    }
     let home = toolchain_home();
     let out = run_bin(&["build", "/tmp/nao-existe-anvil-zig/x.zig"], &home);
     assert_eq!(out.status.code(), Some(2));
